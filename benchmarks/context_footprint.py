@@ -301,6 +301,7 @@ class FootprintRunner:
     )
 
   def _measure_passport(self, log_id: str) -> tuple[int, int]:
+    """Measures normalized passport and output payload sizes in characters."""
     passport_path = os.path.join(
         self.state_dir, f"lightflow_state_{log_id}", "passport.json"
     )
@@ -581,7 +582,10 @@ class FootprintRunner:
                 "--lightflow=examples/async_job_watcher",
                 f"--log_id={log_id}",
                 "--payload="
-                + json.dumps({"delay_seconds": 1.0, "status_file": status_file}),
+                + json.dumps({
+                    "delay_seconds": 1.0,
+                    "status_file": status_file,
+                }),
             ],
             expected_exit=0,
         ),

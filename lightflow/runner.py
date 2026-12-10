@@ -41,9 +41,10 @@ except ImportError:
   _OSS_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
   if _OSS_ROOT not in sys.path:
     sys.path.insert(0, _OSS_ROOT)
-  from lightflow import __version__ as _VERSION  # pyrefly: ignore[missing-import]
-  from lightflow import engine  # pyrefly: ignore[missing-import]
-  from lightflow import lib  # pyrefly: ignore[missing-import]
+  # Standalone fallback imports when running directly from a source checkout.
+  from lightflow import __version__ as _VERSION  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
+  from lightflow import engine  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
+  from lightflow import lib  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
 

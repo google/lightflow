@@ -47,13 +47,14 @@ try:
   from ..lightflow import state as state_lib
   from ..lightflow import visualizer
 except (ImportError, ValueError):
-  import lightflow as lightflow_pkg  # pyrefly: ignore[missing-import]
-  from lightflow import engine  # pyrefly: ignore[missing-import]
-  from lightflow import lib  # pyrefly: ignore[missing-import]
-  from lightflow import runner  # pyrefly: ignore[missing-import]
-  from lightflow import schema  # pyrefly: ignore[missing-import]
-  from lightflow import state as state_lib  # pyrefly: ignore[missing-import]
-  from lightflow import visualizer  # pyrefly: ignore[missing-import]
+  # Standalone fallback imports when running directly from a source checkout.
+  import lightflow as lightflow_pkg  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
+  from lightflow import engine  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
+  from lightflow import lib  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
+  from lightflow import runner  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
+  from lightflow import schema  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
+  from lightflow import state as state_lib  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
+  from lightflow import visualizer  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
 
@@ -1233,7 +1234,8 @@ stages:
       self,
   ) -> None:
     with self.assertRaisesRegex(
-        engine.EngineError, r"Expression result exceeds maximum length \(100000\)"
+        engine.EngineError,
+        r"Expression result exceeds maximum length \(100000\)",
     ):
       engine.evaluate_cel(
           "payload.s.replace('', 'x' * 9000).replace('', 'y' * 9000)",
@@ -1502,9 +1504,7 @@ stages:
       if path == lock_path:
         lstat_calls[0] += 1
         if lstat_calls[0] == 1:
-          return types.SimpleNamespace(
-              st_ino=res.st_ino + 1, st_dev=res.st_dev
-          )
+          return types.SimpleNamespace(st_ino=res.st_ino + 1, st_dev=res.st_dev)
       return res
 
     with (
@@ -1534,13 +1534,12 @@ stages:
     if os.path.exists(pyproject_path):
       with open(pyproject_path, "r", encoding="utf-8") as f:
         pyproject_text = f.read()
-      self.assertIn(
-          f'version = "{lightflow_pkg.__version__}"', pyproject_text
-      )
+      self.assertIn(f'version = "{lightflow_pkg.__version__}"', pyproject_text)
 
     calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
     class FakeCLI:
+      """Minimal CLI stub for testing `_dispatch_argv` flag parsing."""
 
       def resume(
           self,

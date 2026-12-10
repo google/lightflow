@@ -180,10 +180,14 @@ def fetch_metrics(
     write/mutate stages. Lightflow's `Passport` never re-runs `COMPLETED` stages
     on `resume`; make write stages safe to retry if they fail mid-execution
     (overwrite files instead of appending, or attach a `rollback_action`).
-2.  **Consistent Output Keys (`payload.outputs.<stage_name>`)**: Every return
-    path of an action (including any `offline` test mode for external APIs) must
-    return a JSON-serializable `(dict, str)` with the **exact same dictionary
-    keys** so downstream `run_if` and `instructions` expressions never crash.
+2.  **Consistent Delta Output Keys (`payload.outputs.<stage_name>`)**: Every
+    return path of an action (including any `offline` test mode for external
+    APIs) must return a JSON-serializable `(dict, str)` with the **exact same
+    dictionary keys** so downstream `run_if` and `instructions` expressions
+    never crash. Prefer returning a delta dict of only this stage's keys (or
+    mutating the input `payload` in place, which is tracked by `TrackedPayload`
+    so untouched pass-through keys are omitted from `payload.outputs.<stage>`);
+    avoid shallow copies like `{**payload, "k": v}`.
 3.  **Cross-Check `payload.outputs.<stage>` Against `run_after`**: Any stage
     whose `run_if` or `instructions` reads `payload.outputs.<upstream>.<key>`
     must list `<upstream>` (directly or transitively) in `run_after`.
@@ -205,6 +209,7 @@ def fetch_metrics(
       run_after: [submit_job]
       polling_policy:
         condition: "payload.outputs.await_job.status == 'READY'"
+        waiting_instructions: "'Check job status at ' + payload.outputs.await_job.url"
         interval_seconds: 5
         timeout_seconds: 600        # or max_attempts: 120
         poll_tick_action:
@@ -212,7 +217,11 @@ def fetch_metrics(
     ```
 
     Each tick's returned dict is merged into `payload.outputs.await_job` before
-    `condition` is evaluated, so a tick can read its own previous output.
+    `condition` and optional `waiting_instructions` are evaluated, so both can
+    read the stage's own tick output. Consecutive identical tick messages are
+    deduplicated with a 10-minute heartbeat, `waiting_instructions` is rendered
+    (redacted) on `status` and exit-`5` yield, and callers can bound foreground
+    polling with `--max_poll_wait_seconds=<N>`.
 5.  **Converging After a Conditional Branch**: Two stages with complementary
     `run_if` conditions leave one of them `SKIPPED`. A stage that `run_after`s
     both must set `trigger_rule: NONE_FAILED` to run (the default `ALL_SUCCESS`

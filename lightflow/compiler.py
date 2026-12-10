@@ -438,6 +438,24 @@ class CompilerMixin:
       parsed_expressions.setdefault(stage.name, []).append(
           ("polling_policy.condition", cond_tree)
       )
+      if policy.waiting_instructions:
+        if not policy.waiting_instructions.strip():
+          raise EngineError(
+              f"Stage '{stage.name}': polling_policy.waiting_instructions"
+              " cannot be an empty or whitespace-only expression."
+          )
+        try:
+          wait_instr_tree = parse_expression(policy.waiting_instructions)
+        except (SyntaxError, ValueError) as e:
+          raise EngineError(
+              f"Stage '{stage.name}': polling_policy.waiting_instructions is"
+              f" not a parseable expression: {e}. It is evaluated, not emitted"
+              " verbatim, so a constant has to be quoted inside the string"
+              ' -- "\'some text\'" rather than "some text".'
+          ) from e
+        parsed_expressions.setdefault(stage.name, []).append(
+            ("polling_policy.waiting_instructions", wait_instr_tree)
+        )
     if stage.run_if:
       if not stage.run_if.strip():
         raise EngineError(
@@ -562,9 +580,9 @@ class CompilerMixin:
                 f" 'payload.outputs.{ref_stage}', but '{ref_stage}' is not a"
                 " stage in this workflow."
             )
-          if (
-              ref_stage == stage.name
-              and field_label != "polling_policy.condition"
+          if ref_stage == stage.name and field_label not in (
+              "polling_policy.condition",
+              "polling_policy.waiting_instructions",
           ):
             raise EngineError(
                 f"Stage '{stage.name}' ({field_label}) cannot reference its"

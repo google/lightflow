@@ -86,6 +86,40 @@ _format_age = state_lib._format_age
 generate_status_mermaid = dry_run_lib.generate_status_mermaid
 
 
+def _parse_max_poll_wait_seconds(value: Optional[int | str]) -> Optional[int]:
+  """Parses and validates `--max_poll_wait_seconds` (int >= 0, or None)."""
+  if value is None:
+    return None
+  if isinstance(value, bool):
+    raise ValueError(
+        f"Invalid '--max_poll_wait_seconds' value {value!r}: expected a"
+        " non-negative integer."
+    )
+  if isinstance(value, str):
+    stripped = value.strip()
+    if not stripped:
+      return None
+    try:
+      parsed = int(stripped)
+    except ValueError as e:
+      raise ValueError(
+          f"Invalid '--max_poll_wait_seconds' value {value!r}: expected a"
+          " non-negative integer."
+      ) from e
+  elif isinstance(value, int):
+    parsed = value
+  else:
+    raise ValueError(
+        f"Invalid '--max_poll_wait_seconds' value {value!r}: expected a"
+        " non-negative integer."
+    )
+  if parsed < 0:
+    raise ValueError(
+        f"Invalid '--max_poll_wait_seconds' value {parsed}: must be >= 0."
+    )
+  return parsed
+
+
 class LightflowRunnerCLI:
   """CLI interface for executing, inspecting, and resuming Lightflow DAGs.
 
@@ -135,6 +169,7 @@ class LightflowRunnerCLI:
       *,
       payload_file: Optional[str] = None,
       workflow: Optional[str] = None,
+      max_poll_wait_seconds: Optional[int | str] = None,
   ) -> None:
     """Starts a new run, or continues an existing one for the same log ID.
 
@@ -153,6 +188,8 @@ class LightflowRunnerCLI:
       payload_file: Path to a JSON file with the initial payload (alternative to
         `--payload=@file.json`).
       workflow: Deprecated alias for `lightflow`.
+      max_poll_wait_seconds: Optional per-stage polling wait cap in seconds (`0`
+        runs one poll tick and yields immediately with exit 5 if unmet).
 
     Raises:
       LightflowAlreadyPausedError: The run is paused at a gate; use `resume`.
@@ -165,6 +202,7 @@ class LightflowRunnerCLI:
         manifest whose name differs from the run's recorded lightflow.
     """
     effective_payload = _resolve_payload_input(payload, payload_file)
+    poll_wait_cap = _parse_max_poll_wait_seconds(max_poll_wait_seconds)
     if dry_run:
       self.dry_run(
           lightflow=lightflow,
@@ -269,7 +307,13 @@ class LightflowRunnerCLI:
           )
         print(f"Resuming execution of lightflow '{workflow_proto.name}'...")
       print(f"Passport: {pm.passport_file}")
-      self._execute_engine_loop(runner, ordered_stages, passport, pm)
+      self._execute_engine_loop(
+          runner,
+          ordered_stages,
+          passport,
+          pm,
+          max_poll_wait_seconds=poll_wait_cap,
+      )
 
   def resume(
       self,
@@ -284,6 +328,7 @@ class LightflowRunnerCLI:
       *,
       payload_file: Optional[str] = None,
       workflow: Optional[str] = None,
+      max_poll_wait_seconds: Optional[int | str] = None,
   ) -> None:
     """Resolves a paused gate, or continues a failed/interrupted run.
 
@@ -314,6 +359,8 @@ class LightflowRunnerCLI:
         (default true).
       payload_file: Path to a JSON file with the payload.
       workflow: Deprecated alias for `lightflow`.
+      max_poll_wait_seconds: Optional per-stage polling wait cap in seconds (`0`
+        runs one poll tick and yields immediately with exit 5 if unmet).
 
     Raises:
       LightflowStateNotFoundError: No state exists for `log_id` (exit 3).
@@ -325,6 +372,7 @@ class LightflowRunnerCLI:
         unknown `--stage`, or a manifest of a different lightflow.
     """
     effective_payload = _resolve_payload_input(payload, payload_file)
+    poll_wait_cap = _parse_max_poll_wait_seconds(max_poll_wait_seconds)
     if not log_id:
       raise ValueError("Missing required '--log_id' run identifier.")
     pm = PassportManager(log_id)
@@ -484,6 +532,7 @@ class LightflowRunnerCLI:
             operator,
             payload=effective_payload,
             actor=actor,
+            max_poll_wait_seconds=poll_wait_cap,
         )
         return
 
@@ -559,7 +608,13 @@ class LightflowRunnerCLI:
 
         print(f"Resuming execution after rejection of stage '{stage}'...")
         print(f"Passport: {pm.passport_file}")
-        self._execute_engine_loop(runner, ordered_stages, passport, pm)
+        self._execute_engine_loop(
+            runner,
+            ordered_stages,
+            passport,
+            pm,
+            max_poll_wait_seconds=poll_wait_cap,
+        )
         return
 
       input_dict = _parse_payload_arg(
@@ -662,7 +717,13 @@ class LightflowRunnerCLI:
       print(f"Resuming execution of lightflow starting at stage '{stage}'...")
       print(f"Passport: {pm.passport_file}")
       _rearm_yielded_polls(ordered_stages, passport, actor)
-      self._execute_engine_loop(runner, ordered_stages, passport, pm)
+      self._execute_engine_loop(
+          runner,
+          ordered_stages,
+          passport,
+          pm,
+          max_poll_wait_seconds=poll_wait_cap,
+      )
 
   def _resume_execution(
       self,
@@ -678,6 +739,7 @@ class LightflowRunnerCLI:
       payload: str | dict[str, Any] = "{}",
       *,
       actor: str = "",
+      max_poll_wait_seconds: Optional[int] = None,
   ) -> None:
     """Re-arms failed stages, then runs whatever is left of the graph."""
     del log_id
@@ -750,7 +812,13 @@ class LightflowRunnerCLI:
       )
     print(f"Resuming execution of lightflow '{workflow_proto.name}'...")
     print(f"Passport: {pm.passport_file}")
-    self._execute_engine_loop(runner, ordered_stages, passport, pm)
+    self._execute_engine_loop(
+        runner,
+        ordered_stages,
+        passport,
+        pm,
+        max_poll_wait_seconds=max_poll_wait_seconds,
+    )
 
   def _rearm_failed_stages(
       self,
@@ -1059,6 +1127,26 @@ class LightflowRunnerCLI:
         print(f"  Resume with: {stamp.resume_command}")
         print(f"    {engine.resume_note(json_schema)}")
 
+    for stage_name in waiting:
+      stamp = latest[stage_name]
+      if stamp.instructions:
+        shown_instr = engine.redact_text(
+            stamp.instructions, payload_dict, secret_keys
+        )
+        print(f"\nWaiting on polling stage '{stage_name}':")
+        print(f"  Instructions: {shown_instr}")
+
+    if running:
+      for stage_name in ordered_stages:
+        if effective[stage_name] == "PENDING":
+          stamp = latest[stage_name]
+          if stamp.instructions:
+            shown_instr = engine.redact_text(
+                stamp.instructions, payload_dict, secret_keys
+            )
+            print(f"\nPolling stage '{stage_name}' (in progress):")
+            print(f"  Instructions: {shown_instr}")
+
     if verbose:
       print("\nPASSPORT PAYLOAD (JSON):")
       print(
@@ -1276,6 +1364,8 @@ class LightflowRunnerCLI:
       ordered_stages: list[str],
       passport: schema.Passport,
       pm: PassportManager,
+      *,
+      max_poll_wait_seconds: Optional[int] = None,
   ) -> None:
     """Iterates through topological stages, running executable steps.
 
@@ -1288,6 +1378,7 @@ class LightflowRunnerCLI:
       ordered_stages: Topological stage order.
       passport: The run's Passport (persisted after every stage).
       pm: Its PassportManager.
+      max_poll_wait_seconds: Optional per-stage polling wait cap in seconds.
 
     Raises:
       engine.OperatorActionSuspended: A gate paused the run (exit 2).
@@ -1322,7 +1413,10 @@ class LightflowRunnerCLI:
 
       try:
         passport = runner.execute_stage(
-            stage_name, passport, save_callback=pm.save_passport
+            stage_name,
+            passport,
+            save_callback=pm.save_passport,
+            max_poll_wait_seconds=max_poll_wait_seconds,
         )
         pm.save_passport(passport)
         if _latest_stamp_is_poll_yield(passport, stage_name):
@@ -1438,6 +1532,15 @@ class LightflowRunnerCLI:
         )
         self._send_status_notification(runner, passport, headline)
         print(f"\n{headline}")
+        for y_name in yielded:
+          y_stamp = latest_stamp_by_stage.get(y_name)
+          if y_stamp and y_stamp.instructions:
+            label = (
+                f"Instructions ({y_name}): "
+                if len(yielded) > 1
+                else "Instructions: "
+            )
+            print(f"{label}{_redact(y_stamp.instructions)}")
         print(
             "State is preserved. Once the external condition is satisfied,"
             f" continue with:\n  {resume_cmd}"

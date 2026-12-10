@@ -394,11 +394,14 @@ class PollingPolicy:
   timeout_seconds: Optional[int] = None
   max_attempts: Optional[int] = None
   poll_tick_action: Optional[PythonAction] = None
+  waiting_instructions: str = ""
 
   def HasField(self, name: str) -> bool:  # pylint: disable=invalid-name
     val = getattr(self, name, None)
     if name == "poll_tick_action":
       return val is not None and bool(val.action_id)
+    if name == "waiting_instructions":
+      return bool(val)
     return val is not None
 
   def to_dict(self) -> dict[str, Any]:
@@ -411,6 +414,8 @@ class PollingPolicy:
       res["max_attempts"] = self.max_attempts
     if self.poll_tick_action and self.poll_tick_action.action_id:
       res["poll_tick_action"] = self.poll_tick_action.to_dict()
+    if self.waiting_instructions:
+      res["waiting_instructions"] = self.waiting_instructions
     return res
 
   @classmethod
@@ -425,6 +430,7 @@ class PollingPolicy:
             "timeout_seconds",
             "max_attempts",
             "poll_tick_action",
+            "waiting_instructions",
         },
         "PollingPolicy",
     )
@@ -437,6 +443,7 @@ class PollingPolicy:
         poll_tick_action=(
             PythonAction.from_dict(tick) if isinstance(tick, dict) else None
         ),
+        waiting_instructions=str(data.get("waiting_instructions", "")),
     )
 
 

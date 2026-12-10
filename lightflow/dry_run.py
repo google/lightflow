@@ -572,6 +572,99 @@ def run_dry_run(
         counts["not_simulated"] += 1
         if not runner.action_accepts_dry_run(target_action.action_id):
           not_simulated_pairs.append((stage_name, target_action.action_id))
+      if (
+          stage_proto.HasField("polling_policy")
+          and stage_proto.polling_policy
+          and stage_proto.polling_policy.waiting_instructions
+      ):
+        wait_expr = stage_proto.polling_policy.waiting_instructions
+        wait_refs: list[str] = []
+        wait_top_refs: list[str] = []
+        if isinstance(wait_expr, str):
+          try:
+            wait_ast = engine.parse_expression(wait_expr)
+            wait_refs = engine.extract_payload_output_stage_refs(wait_ast)
+            wait_top_refs = engine.extract_top_level_payload_refs(wait_ast)
+          except (SyntaxError, ValueError):
+            wait_refs = []
+        outputs_ns = current_payload.get(engine.STAGE_OUTPUTS_KEY)
+        missing_wait_refs = [
+            ref
+            for ref in wait_refs
+            if ref in unsimulated_stages
+            and (not isinstance(outputs_ns, dict) or ref not in outputs_ns)
+        ]
+        missing_wait_seed = [
+            k for k in wait_top_refs if k not in current_payload
+        ]
+        if missing_wait_refs:
+          also = ""
+          if missing_wait_seed:
+            also = f"; --payload keys: {', '.join(missing_wait_seed)}"
+            for k in missing_wait_seed:
+              seed_keys.setdefault(k, []).append(stage_name)
+          print(
+              "    Waiting Instructions: [DEFERRED TO RUNTIME (awaits outputs"
+              f" of: {', '.join(missing_wait_refs)}{also})]"
+          )
+          deferred_stages.add(stage_name)
+        elif missing_wait_seed:
+          upstream = sorted(
+              u
+              for u in unsimulated_stages
+              if u == stage_name
+              or stage_name in runner.get_downstream_dependents(u)
+          )
+          if upstream:
+            source = (
+                f"payload keys {', '.join(missing_wait_seed)} from"
+                f" {', '.join(upstream)} or --payload"
+            )
+          else:
+            source = f"--payload keys: {', '.join(missing_wait_seed)}"
+          for k in missing_wait_seed:
+            seed_keys.setdefault(k, []).append(stage_name)
+          print(
+              "    Waiting Instructions: [DEFERRED TO RUNTIME (awaits"
+              f" {source})]"
+          )
+          deferred_stages.add(stage_name)
+        else:
+          try:
+            wait_instr = engine.evaluate_cel(
+                wait_expr,
+                current_payload,
+                strict=bool(workflow_proto.strict_expressions),
+            )
+            shown_wait = engine.redact_text(
+                str(wait_instr), current_payload, workflow_proto.secret_keys
+            )
+            print(f"    Waiting Instructions: {shown_wait}")
+          # User-authored CEL can raise varied runtime errors (TypeError,
+          # KeyError, ZeroDivisionError, MissingFieldError); defer or report
+          # cleanly instead of aborting dry-run.
+          except Exception as e:  # pylint: disable=broad-exception-caught
+            has_unsimulated = stage_name in unsimulated_stages or any(
+                stage_name in runner.get_downstream_dependents(u)
+                for u in unsimulated_stages
+            )
+            shown_err = engine.redact_text(
+                str(e), current_payload, workflow_proto.secret_keys
+            )
+            if _is_deferrable_dry_run_eval_error(e, wait_refs, has_unsimulated):
+              print(
+                  "    Waiting Instructions: [DEFERRED TO RUNTIME"
+                  f" ({shown_err})]"
+              )
+              deferred_stages.add(stage_name)
+            else:
+              print(f"    Waiting Instructions eval failed: {shown_err}")
+              print(
+                  "    ❌ At runtime this polling stage would FAIL when"
+                  " evaluating waiting_instructions."
+              )
+              counts["would_fail"] += 1
+              would_fail_stages.append(stage_name)
     elif (
         stage_proto.HasField("operator_action") and stage_proto.operator_action
     ):

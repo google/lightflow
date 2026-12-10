@@ -18,6 +18,8 @@ from __future__ import annotations
 
 # pylint: disable=missing-function-docstring,protected-access,unused-argument
 
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -967,6 +969,106 @@ class NoneFailedTriggerRuleTest(unittest.TestCase):
         mock.patch.dict(engine.sys.modules, {"__main__": object()}),
     ):
       self.assertEqual(eng.resume_target(), "python lightflow/runner.py")
+
+  def test_polling_deduplicates_and_persists_waiting_instructions(
+      self,
+  ) -> None:
+    wf = schema.Lightflow.from_dict({
+        "name": "poll_ergo_oss",
+        "strict_expressions": True,
+        "actions": [{"id": "tick", "python_import": "m.tick"}],
+        "stages": [{
+            "name": "wait_gate",
+            "polling_policy": {
+                "poll_tick_action": {"action_id": "tick"},
+                "condition": "payload.ready == true",
+                "waiting_instructions": (
+                    "'Approve ' + string(payload.outputs.wait_gate.url)"
+                ),
+                "interval_seconds": 1,
+                "timeout_seconds": 3600,
+                "max_attempts": 3,
+            },
+        }],
+    })
+    eng = engine.LightflowEngine(wf)
+    self.assertEqual(eng.compile(), ["wait_gate"])
+
+    def tick_fn(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+      payload["ready"] = False
+      payload["url"] = "https://example/p/1"
+      return payload, "Waiting for approval"
+
+    fake_mod = mock.NonCallableMock()
+    fake_mod.tick = tick_fn
+    passport = schema.Passport()
+    buf = io.StringIO()
+    with (
+        mock.patch.object(eng, "_import_action_module", return_value=fake_mod),
+        mock.patch.object(engine.time, "sleep"),
+        mock.patch.object(engine, "send_notification"),
+        contextlib.redirect_stdout(buf),
+    ):
+      eng.execute_stage("wait_gate", passport)
+
+    self.assertEqual(
+        buf.getvalue().count("⏳ [wait_gate] Waiting for approval"), 1
+    )
+    self.assertEqual(passport.stamps[-1].reason, schema.StampReason.POLL_YIELD)
+    self.assertEqual(
+        passport.stamps[-1].instructions, "Approve https://example/p/1"
+    )
+
+  def test_tracked_payload_omits_untouched_keys_and_keeps_same_value_writes(
+      self,
+  ) -> None:
+    wf = schema.Lightflow.from_dict({
+        "name": "delta_oss",
+        "actions": [
+            {"id": "s1", "python_import": "m.s1"},
+            {"id": "s2", "python_import": "m.s2"},
+        ],
+        "stages": [
+            {"name": "first", "python_action": {"action_id": "s1"}},
+            {
+                "name": "second",
+                "run_after": ["first"],
+                "python_action": {"action_id": "s2"},
+            },
+        ],
+    })
+
+    def s1(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+      payload["status"] = "OK"
+      payload["items"] = [1]
+      return payload, "first"
+
+    def s2(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+      payload["status"] = "OK"
+      payload["items"].append(2)
+      return payload, "second"
+
+    fake_mod = mock.NonCallableMock()
+    fake_mod.s1 = s1
+    fake_mod.s2 = s2
+
+    eng = engine.LightflowEngine(wf)
+    eng.compile()
+    passport = schema.Passport()
+    engine.set_payload(passport.payload, {"large": "Z" * 1024})
+    with (
+        mock.patch.object(eng, "_import_action_module", return_value=fake_mod),
+        mock.patch.object(engine, "send_notification"),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+      eng.execute_stage("first", passport)
+      eng.execute_stage("second", passport)
+
+    outputs = passport.payload["outputs"]
+    self.assertNotIn("large", outputs["first"])
+    self.assertEqual(outputs["first"], {"status": "OK", "items": [1]})
+    self.assertNotIn("large", outputs["second"])
+    self.assertEqual(outputs["second"], {"status": "OK", "items": [1, 2]})
 
 
 if __name__ == "__main__":

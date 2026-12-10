@@ -40,17 +40,20 @@ if _OSS_ROOT not in sys.path:
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
+  from ..examples.pypi_upgrade_guard import actions as pypi_actions
   from ..lightflow import engine
   from ..lightflow import lib
   from ..lightflow import runner as runner_mod
   from ..lightflow import schema
   from ..lightflow import visualizer
 except (ImportError, ValueError):
-  from lightflow import engine  # pyrefly: ignore[missing-import]
-  from lightflow import lib  # pyrefly: ignore[missing-import]
-  from lightflow import runner as runner_mod  # pyrefly: ignore[missing-import]
-  from lightflow import schema  # pyrefly: ignore[missing-import]
-  from lightflow import visualizer  # pyrefly: ignore[missing-import]
+  # Standalone fallback imports when running directly from a source checkout.
+  from examples.pypi_upgrade_guard import actions as pypi_actions  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
+  from lightflow import engine  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
+  from lightflow import lib  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
+  from lightflow import runner as runner_mod  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
+  from lightflow import schema  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
+  from lightflow import visualizer  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
 
 
 _EXEC_TRACE: list[str] = []
@@ -697,23 +700,20 @@ stages:
     case_req = os.path.join(self.temp_dir, "case_requirements.txt")
     with open(case_req, "w", encoding="utf-8") as f:
       f.write("requests==2.28.0\npyyaml==5.4.1\nmy_pkg==1.0\n")
-    from examples.pypi_upgrade_guard import actions as pypi_actions  # pylint: disable=g-import-not-at-top
 
-    out_payload, _ = pypi_actions.apply_and_smoke_test(
-        {
-            "requirements_path": case_req,
-            "outputs": {
-                "audit_pypi_versions": {
-                    "pinned": {"PyYAML": "6.0", "my-pkg": "1.0"},
-                    "upgrades": [
-                        {"package": "PyYAML", "from": "6.0", "to": "6.0.4"},
-                        {"package": "my-pkg", "from": "1.0", "to": "1.2"},
-                    ],
-                },
-                "approve_upgrades": {"approved": True},
+    out_payload, _ = pypi_actions.apply_and_smoke_test({
+        "requirements_path": case_req,
+        "outputs": {
+            "audit_pypi_versions": {
+                "pinned": {"PyYAML": "6.0", "my-pkg": "1.0"},
+                "upgrades": [
+                    {"package": "PyYAML", "from": "6.0", "to": "6.0.4"},
+                    {"package": "my-pkg", "from": "1.0", "to": "1.2"},
+                ],
             },
-        }
-    )
+            "approve_upgrades": {"approved": True},
+        },
+    })
     self.assertEqual(
         out_payload["updated_versions"],
         {"requests": "2.28.0", "pyyaml": "6.0.4", "my_pkg": "1.2"},
@@ -3774,6 +3774,51 @@ stages:
     self.assertIn(
         '--payload=\'{"ticket": "<string>"}\'', str(status_cm.exception)
     )
+
+  def test_max_poll_wait_seconds_and_waiting_instructions_cli(self):
+    manifest = self._write(
+        "work/poll_wait.yaml",
+        f"""
+name: poll_wait_oss_wf
+strict_expressions: true
+actions:
+  - id: wait_act
+    python_import: {__name__}.act_step_1
+stages:
+  - name: wait_gate
+    polling_policy:
+      poll_tick_action: {{"action_id": "wait_act"}}
+      condition: "payload.never_true == true"
+      waiting_instructions: "'Check ticket ' + string(payload.ticket)"
+      interval_seconds: 30
+      timeout_seconds: 18000
+""",
+    )
+    cli = lib.LightflowRunnerCLI()
+    start_buf = io.StringIO()
+    with (
+        mock.patch.object(engine, "send_notification"),
+        mock.patch.object(engine.time, "sleep") as mock_sleep,
+        contextlib.redirect_stdout(start_buf),
+    ):
+      with self.assertRaises(lib.LightflowWaitingError):
+        cli.start(
+            lightflow=manifest,
+            log_id="poll_wait_oss",
+            payload={"ticket": "BUG-42", "never_true": False},
+            max_poll_wait_seconds="0",
+        )
+    mock_sleep.assert_not_called()
+    self.assertIn("Instructions: Check ticket BUG-42", start_buf.getvalue())
+
+    status_buf = io.StringIO()
+    with contextlib.redirect_stdout(status_buf):
+      with self.assertRaises(lib.LightflowWaitingError):
+        cli.status(log_id="poll_wait_oss")
+    self.assertIn(
+        "Waiting on polling stage 'wait_gate':", status_buf.getvalue()
+    )
+    self.assertIn("Instructions: Check ticket BUG-42", status_buf.getvalue())
 
 
 if __name__ == "__main__":

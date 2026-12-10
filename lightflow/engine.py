@@ -48,6 +48,21 @@ EngineError = cel_lite.EngineError
 StageTimeoutError = cel_lite.StageTimeoutError
 
 
+_POLL_HEARTBEAT_INTERVAL_SECONDS = 600.0
+
+
+def _format_poll_elapsed(seconds: float) -> str:
+  """Formats elapsed polling duration compactly for console heartbeats."""
+  whole = max(0, int(seconds))
+  if whole < 60:
+    return f"{whole}s"
+  minutes, secs = divmod(whole, 60)
+  if minutes < 60:
+    return f"{minutes}m" if secs == 0 or minutes >= 5 else f"{minutes}m {secs}s"
+  hours, mins = divmod(minutes, 60)
+  return f"{hours}h {mins}m" if mins else f"{hours}h"
+
+
 def poll_tick_budget(
     stage_timeout: Optional[int], budget_left: Optional[float]
 ) -> tuple[Optional[int], bool]:
@@ -391,6 +406,8 @@ class LightflowEngine(
       payload_dict: dict[str, Any],
       pending_stamp: schema.Stamp,
       save_callback: Optional[Callable[[schema.Passport], None]] = None,
+      *,
+      max_poll_wait_seconds: Optional[int] = None,
   ) -> schema.Passport:
     """Executes a stage configured with a `polling_policy`."""
     policy = stage.polling_policy
@@ -407,6 +424,14 @@ class LightflowEngine(
         and policy.timeout_seconds is not None
         else 3600
     )
+    yield_after_first_tick = False
+    if max_poll_wait_seconds is not None:
+      if max_poll_wait_seconds <= 0:
+        yield_after_first_tick = True
+      elif timeout > 0:
+        timeout = min(timeout, max_poll_wait_seconds)
+      else:
+        timeout = max_poll_wait_seconds
     max_attempts = policy.max_attempts or 0
     tick_timeout = (
         stage.timeout_seconds if stage.HasField("timeout_seconds") else None
@@ -429,11 +454,16 @@ class LightflowEngine(
 
     start_time = time.monotonic()
     attempts = 0
+    last_printed_msg: Optional[str] = None
+    last_print_time = start_time
+    suppressed_ticks = 0
 
     while True:
       attempts += 1
       budget_left = (
-          timeout - (time.monotonic() - start_time) if timeout > 0 else None
+          timeout - (time.monotonic() - start_time)
+          if timeout > 0 and not yield_after_first_tick
+          else None
       )
       tick_budget, budget_bound = poll_tick_budget(tick_timeout, budget_left)
       try:
@@ -470,6 +500,7 @@ class LightflowEngine(
               f" while a poll tick was still running{progress_note}."
               " Yielding control back to operator/agent. State is"
               " preserved; the tick's worker thread ends with this process.",
+              waiting_instructions=pending_stamp.instructions,
           )
         failed_stamp = add_stamp(passport, stage_name, _FAILED)
         failed_stamp.message = (
@@ -540,24 +571,75 @@ class LightflowEngine(
         )
         return passport
 
-      # Echo tick progress before the threshold check so the final tick's
-      # message is still visible on the console when polling yields.
-      if message:
-        print(
-            f"  ⏳ [{stage_name}] {self._redact(message, payload_dict)}",
-            flush=True,
-        )
+      waiting_instr = ""
+      if policy.waiting_instructions:
+        try:
+          evaluated_wait = evaluate_cel(
+              policy.waiting_instructions,
+              payload_dict,
+              strict=self._strict_expressions,
+          )
+          waiting_instr = (
+              str(evaluated_wait).strip() if evaluated_wait is not None else ""
+          )
+        # User-authored CEL can raise varied runtime errors (TypeError,
+        # KeyError, ZeroDivisionError, MissingFieldError); record a FAILED
+        # stamp and trigger rollback rather than crashing the engine.
+        except Exception as e:  # pylint: disable=broad-exception-caught
+          failed_stamp = add_stamp(passport, stage_name, _FAILED)
+          failed_stamp.message = (
+              "Waiting instructions evaluation failed:"
+              f" {e}\n{traceback.format_exc()}"
+          )
+          _announce_failure(
+              stage_name, self._redact(failed_stamp.message, payload_dict)
+          )
+          self.run_rollback_if_defined(
+              stage_name, stage, passport, payload_dict, failed_stamp
+          )
+          return passport
+        if waiting_instr != pending_stamp.instructions:
+          pending_stamp.instructions = waiting_instr
+          if save_callback:
+            save_callback(passport)
 
-      elapsed = time.monotonic() - start_time
-      if (timeout > 0 and elapsed >= timeout) or (
-          max_attempts > 0 and attempts >= max_attempts
+      now = time.monotonic()
+      elapsed = now - start_time
+      if message:
+        redacted_msg = self._redact(message, payload_dict)
+        if attempts == 1 or redacted_msg != last_printed_msg:
+          if suppressed_ticks > 0:
+            print(
+                f"  ⏳ [{stage_name}] ({suppressed_ticks} identical tick(s)"
+                f" suppressed, {_format_poll_elapsed(elapsed)} elapsed)",
+                flush=True,
+            )
+            suppressed_ticks = 0
+          print(f"  ⏳ [{stage_name}] {redacted_msg}", flush=True)
+          last_printed_msg = redacted_msg
+          last_print_time = now
+        else:
+          suppressed_ticks += 1
+          if now - last_print_time >= _POLL_HEARTBEAT_INTERVAL_SECONDS:
+            print(
+                f"  ⏳ [{stage_name}] still waiting ({attempts} ticks,"
+                f" {_format_poll_elapsed(elapsed)} elapsed): {redacted_msg}",
+                flush=True,
+            )
+            suppressed_ticks = 0
+            last_print_time = now
+
+      if (
+          yield_after_first_tick
+          or (timeout > 0 and elapsed >= timeout)
+          or (max_attempts > 0 and attempts >= max_attempts)
       ):
         progress_note = (
             f" (last progress: {pending_stamp.message})"
             if pending_stamp.message
             else ""
         )
-        if timeout > 0 and elapsed >= timeout:
+        if yield_after_first_tick or (timeout > 0 and elapsed >= timeout):
           err_msg = (
               f"Stage '{stage_name}' polling timed out after {elapsed:.1f}s"
               f" waiting for external condition{progress_note}. Yielding"
@@ -571,10 +653,19 @@ class LightflowEngine(
           )
 
         return self._yield_polling_stage(
-            stage_name, passport, payload_dict, err_msg
+            stage_name,
+            passport,
+            payload_dict,
+            err_msg,
+            waiting_instructions=waiting_instr,
         )
 
-      time.sleep(interval)
+      sleep_for = (
+          min(interval, max(0.0, timeout - elapsed))
+          if timeout > 0
+          else interval
+      )
+      time.sleep(sleep_for)
 
   def _yield_polling_stage(
       self,
@@ -582,6 +673,8 @@ class LightflowEngine(
       passport: schema.Passport,
       payload_dict: dict[str, Any],
       err_msg: str,
+      *,
+      waiting_instructions: str = "",
   ) -> schema.Passport:
     """Stamps a POLL_YIELD and hands control back to the operator/agent.
 
@@ -593,17 +686,21 @@ class LightflowEngine(
       passport: Passport to stamp.
       payload_dict: Current payload, used to redact the console line.
       err_msg: Yield message recorded on the stamp and echoed.
+      waiting_instructions: Optional operator/agent guidance evaluated from
+        `polling_policy.waiting_instructions` to persist on the yield stamp.
 
     Returns:
       The stamped passport.
     """
-    add_stamp(
+    yield_stamp = add_stamp(
         passport,
         stage_name,
         _FAILED,
         err_msg,
         reason=schema.Stamp.POLL_YIELD,
     )
+    if waiting_instructions:
+      yield_stamp.instructions = waiting_instructions
     print(
         f"  ⏳ [{stage_name}] {self._redact(err_msg, payload_dict)}",
         flush=True,
@@ -804,6 +901,8 @@ class LightflowEngine(
       stage_name: str,
       passport: schema.Passport,
       save_callback: Optional[Callable[[schema.Passport], None]] = None,
+      *,
+      max_poll_wait_seconds: Optional[int] = None,
   ) -> schema.Passport:
     """Executes a single workflow stage, updating the Passport state."""
     stage = self._stages_by_name.get(stage_name)
@@ -901,6 +1000,7 @@ class LightflowEngine(
           payload_dict,
           pending_stamp,
           save_callback,
+          max_poll_wait_seconds=max_poll_wait_seconds,
       )
     if stage.HasField("python_action") and stage.python_action:
       return self._execute_python_stage(

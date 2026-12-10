@@ -17,7 +17,7 @@ This document covers the manifest schema, CEL-lite expression language, `passpor
 | `actions` | `list[ActionDefinition]` | No | Registry mapping `id` to `python_import` (`pkg.module.func` or manifest-relative `actions.func`). |
 | `stages` | `list[Stage]` | Yes | Ordered or DAG-linked stages to execute. |
 | `secret_keys` | `list[string]` | No | Payload keys (matched at any depth, including `outputs.<stage>.<key>`) whose values and string occurrences are scrubbed as `<redacted>` in console output, `status`, `dry_run`, and `visualizer.html`. |
-| `strict_expressions` | `bool` | No | When `true`, selecting a missing key in a `run_if`, `condition`, or `instructions` expression fails the stage (naming the closest key match) instead of returning `null`. Guard optional fields with `has()`. |
+| `strict_expressions` | `bool` | No | When `true`, selecting a missing key in a `run_if`, `condition`, `instructions`, or `waiting_instructions` expression fails the stage (naming the closest key match) instead of returning `null`. Guard optional fields with `has()`. |
 | `runner_target` | `string` | No | Optional custom CLI command prefix echoed in printed `Resume with:` hints. |
 
 ### Stage Fields
@@ -33,7 +33,7 @@ Each stage defines **exactly one** execution mechanism (`python_action`, `operat
 | `trigger_rule` | `ALL_SUCCESS` (default: runs when all upstreams succeeded), `NONE_FAILED` (runs once upstreams finished and none failed — used for join stages after complementary `run_if` branches), or `ALL_DONE` (runs even after an upstream failure or rejection — used for cleanup stages). |
 | `python_action` | Calls a registered Python function (`action_id`, optional `static_kwargs` dict). |
 | `operator_action` | Suspends the process with `exit 2` (`instructions` CEL-like string expression, optional `json_schema` object). |
-| `polling_policy` | Repeatedly runs `poll_tick_action` until `condition` evaluates to `true` (`interval_seconds`: integer `1`–`3600`, default `30`; `timeout_seconds`: integer `0`–`86400`, default `3600`; optional `max_attempts`: integer `0`–`1000`, where `0` disables the attempt cap; setting `timeout_seconds: 0` requires a positive `max_attempts`; stage-level `python_action` is also accepted as a backwards-compatible fallback for `poll_tick_action`). Each tick's output dict is merged into `payload` and `payload.outputs.<stage>` before `condition` is checked, and tick progress messages are saved to `passport.json`. |
+| `polling_policy` | Repeatedly runs `poll_tick_action` until `condition` evaluates to `true` (`interval_seconds`: integer `1`–`3600`, default `30`; `timeout_seconds`: integer `0`–`86400`, default `3600`; optional `max_attempts`: integer `0`–`1000`, where `0` disables the attempt cap; optional `waiting_instructions`: CEL string expression rendered redacted on `status` and exit-`5` yield to surface unblock links or next actions; setting `timeout_seconds: 0` requires a positive `max_attempts`; stage-level `python_action` is also accepted as a backwards-compatible fallback for `poll_tick_action`). Each tick's output dict is merged into `payload` and `payload.outputs.<stage>` before `condition` and `waiting_instructions` are checked; consecutive identical tick messages are deduplicated in console logs with a 10-minute heartbeat, and tick progress is saved to `passport.json`. |
 | `retry_policy` | Opt-in retry for `python_action` exceptions and timeouts (`max_attempts`: integer `1`–`20`, default `1`; `initial_backoff_seconds`: integer `1`–`3600` whole seconds, default `5`; `backoff_multiplier`: float `1.0`–`10.0`, default `2.0`, capped at `300`s) with ±10% random jitter. Syntax, import, and signature errors fail immediately without retry. |
 | `rollback_action` | Compensating `python_action` invoked automatically after a stage exhausts its retries or when an `operator_action` gate is rejected (`--resolution=REJECT`). Its returned dict delta is merged into `payload`. |
 | `timeout_seconds` | Bounds how long the engine waits per attempt (`0`–`86400`s; `0` disables the bound). See [Timeouts, Retries & Rollbacks](#timeouts-retries--rollbacks) below. |
@@ -45,6 +45,8 @@ When stage `fetch` returns `({"count": 500}, "Fetched 500 rows")`, Lightflow wri
 2. **Top-level `payload.count`** — flat convenience view (last writer wins; `outputs` is a reserved top-level key).
 
 If a later stage overwrites a top-level key set by an earlier stage *and* any expression in the manifest reads `payload.<key>` directly, the engine prints a warning (`⚠️ [stage] overwrote top-level payload.<key>`) and advises switching to `payload.outputs.<stage>.<key>`. Run `lightflow status --log_id=<id> --verbose` to inspect per-key provenance.
+
+Action input payloads are wrapped in `TrackedPayload`: actions that mutate and return the input `payload` dict only mirror keys they wrote or mutated in place into `payload.outputs.<stage>` (preventing repeated copies of large untouched blobs in `passport.json`). Prefer returning a small delta dict or mutating `payload` in place rather than returning a shallow copy (`{**payload, "k": v}`), which bypasses key tracking and mirrors every inherited key.
 
 ### Timeouts, Retries & Rollbacks
 
@@ -66,7 +68,7 @@ Listing key names in top-level `secret_keys` (e.g., `secret_keys: [api_token, db
 
 ## 2. CEL-Lite Expression Reference
 
-`run_if`, `polling_policy.condition`, and `operator_action.instructions` use a safe, pure-Python AST evaluator supporting a subset of [Common Expression Language (CEL)](https://cel.dev) syntax (no `eval()` or native C/Go dependencies).
+`run_if`, `polling_policy.condition`, `polling_policy.waiting_instructions`, and `operator_action.instructions` use a safe, pure-Python AST evaluator supporting a subset of [Common Expression Language (CEL)](https://cel.dev) syntax (no `eval()` or native C/Go dependencies).
 
 - **Logical & Comparison Operators**: `&&` (or `and`), `||` (or `or`), `!` (or `not`), `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, ternary `cond ? a : b`
 - **Arithmetic & String Concatenation**: `+` (auto-coerces primitives when concatenated onto a string), `-`, `*`, `/`, `%` (numeric modulo only)
@@ -126,16 +128,17 @@ stateDiagram-v2
 # Preview DAG topology, expressions, schemas, and dry_run-capable actions
 lightflow dry_run --lightflow=<dir_or_manifest> [--payload='{...}']
 
-# Start a run (accepts inline JSON, --payload=@file.json, --payload=@-, or --payload_file=file.json)
-lightflow start --lightflow=<dir_or_manifest> --log_id=<id> [--payload='{...}'] [--force]
+# Start a run (accepts inline JSON, --payload=@file.json, --payload=@-, or --payload_file=file.json;
+# --max_poll_wait_seconds=N bounds foreground polling wait per stage, 0 probes 1 tick and yields exit 5 if unmet)
+lightflow start --lightflow=<dir_or_manifest> --log_id=<id> [--payload='{...}'] [--max_poll_wait_seconds=<N>] [--force]
 
 # Resolve a paused operator_action gate (--lightflow is remembered from start;
 # --resolution and --comment require --stage and are refused without it)
 lightflow resume --log_id=<id> --stage=<gate> --resolution=APPROVE [--payload='{...}']
 lightflow resume --log_id=<id> --stage=<gate> --resolution=REJECT [--comment="..."]
 
-# Retry failed stages without repeating completed upstream stages
-lightflow resume --log_id=<id> [--payload='{...}']
+# Retry failed stages or re-probe waiting polling stages without repeating completed upstream stages
+lightflow resume --log_id=<id> [--payload='{...}'] [--max_poll_wait_seconds=<N>]
 
 # Inspect run status (exits with the run's own status code; --verbose adds payload, provenance, stamps, Mermaid)
 lightflow status --log_id=<id> [--verbose]
@@ -164,7 +167,7 @@ Both `start`/`resume` and `status` exit with the code corresponding to the run's
 | `2` | Suspended at one or more `operator_action` gates awaiting human/agent input. | Follow the printed `Instructions` and run the printed `lightflow resume --stage=<name> --resolution=APPROVE ...` command. |
 | `3` | No saved state found for `--log_id` (`status`, `resume`). | Check `lightflow list` or start a new run with `lightflow start`. |
 | `4` | Another process currently holds the run's advisory lock. | Wait for the active process to finish, then check `lightflow status`. |
-| `5` | Waiting: a `polling_policy` stage yielded (timeout / `max_attempts`) before its condition was met. | Once the external condition holds, run `lightflow resume --log_id=<id>`. |
+| `5` | Waiting: a `polling_policy` stage yielded (timeout, `--max_poll_wait_seconds`, or `max_attempts`) before its condition was met. | Follow any printed `Waiting Instructions`, then run `lightflow resume --log_id=<id>` once the condition holds (add `--max_poll_wait_seconds=0` to probe once). |
 
 ### Actionable `dry_run` Diagnostics
 

@@ -144,6 +144,7 @@ def send_notification(title: str, content: str) -> None:
           stdout=subprocess.DEVNULL,
           stderr=subprocess.DEVNULL,
           check=False,
+          timeout=15,
       )
     except Exception:  # pylint: disable=broad-exception-caught
       pass

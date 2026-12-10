@@ -143,7 +143,10 @@ def analyze_variances(
   regional_breakdown: list[dict[str, Any]] = []
   flagged_items: list[str] = []
   table_lines = [
-      "| Region | Q2 Actual ($M) | Q3 Plan ($M) | Q3 Actual ($M) | QoQ % | vs Plan % |",
+      (
+          "| Region | Q2 Actual ($M) | Q3 Plan ($M) | Q3 Actual ($M) |"
+          " QoQ % | vs Plan % |"
+      ),
       "| :--- | ---: | ---: | ---: | ---: | ---: |",
   ]
   for r in rows:

@@ -509,6 +509,20 @@ class PassportManager:
       )
     self._validate_path_safety(self.resolved_path)
     if os.path.exists(self.resolved_path):
+      base_name = os.path.basename(self.resolved_path)
+      if not base_name.startswith("lightflow_state_"):
+        unexpected = [
+            entry
+            for entry in os.listdir(self.resolved_path)
+            if entry != "passport.json"
+            and not entry.startswith("passport.json.tmp-")
+        ]
+        if unexpected:
+          raise ValueError(
+              "Refusing to delete non-lightflow_state_ directory"
+              f" '{self.resolved_path}' containing unexpected files:"
+              f" {unexpected}"
+          )
       shutil.rmtree(self.resolved_path)
     if remove_lock:
       lock_path = self.resolved_path + ".lock"

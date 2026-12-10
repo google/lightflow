@@ -332,7 +332,10 @@ class ActionExecutorMixin:
     func = self._resolve_action_callable(action_id)
     static_kwargs = static_kwargs_dict(action)
 
-    res = func(copy.deepcopy(payload_dict), **static_kwargs)
+    res = func(
+        payload_lib.TrackedPayload(copy.deepcopy(payload_dict)),
+        **static_kwargs,
+    )
     payload_res = res[0] if isinstance(res, tuple) and len(res) == 2 else res
     message_res = (
         str(res[1]).strip()
@@ -385,8 +388,9 @@ class ActionExecutorMixin:
     try:
       static_kwargs = static_kwargs_dict(action)
       static_kwargs["dry_run"] = True
-      sim_payload = copy.deepcopy(payload_dict)
-      sim_payload["dry_run"] = True
+      sim_copy = copy.deepcopy(payload_dict)
+      sim_copy["dry_run"] = True
+      sim_payload = payload_lib.TrackedPayload(sim_copy)
       res = func(sim_payload, **static_kwargs)
       payload_res = res[0] if isinstance(res, tuple) and len(res) == 2 else res
       message_res = (
@@ -396,7 +400,12 @@ class ActionExecutorMixin:
       )
       if isinstance(payload_res, dict):
         if "dry_run" not in payload_dict and "dry_run" in payload_res:
-          payload_res = {k: v for k, v in payload_res.items() if k != "dry_run"}
+          if isinstance(payload_res, payload_lib.TrackedPayload):
+            payload_res.pop("dry_run", None)
+          else:
+            payload_res = {
+                k: v for k, v in payload_res.items() if k != "dry_run"
+            }
         return payload_res, message_res
     except Exception:  # pylint: disable=broad-exception-caught
       return None

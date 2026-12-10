@@ -86,15 +86,14 @@ def fetch_usgs_feed(
         "dry_run" if (dry_run or payload.get("dry_run")) else "offline_fixture"
     )
 
-  strongest = (
-      events[0]
-      if events
-      else {
-          "magnitude": 0.0,
-          "place": "None",
-          "url": "https://earthquake.usgs.gov",
-      }
-  )
+  if events:
+    strongest = events[0]
+  else:
+    strongest = {
+        "magnitude": 0.0,
+        "place": "None",
+        "url": "https://earthquake.usgs.gov",
+    }
   return (
       {
           "events": events,

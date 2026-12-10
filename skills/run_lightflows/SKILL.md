@@ -27,15 +27,15 @@ and `cleanup` need only `--log_id`; if the manifest file moved, pass
 `--lightflow=<new path>` once and it is re-recorded.
 
 ```bash
-lightflow start --lightflow=<dir_or_manifest> --log_id=<run_id> [--payload='{...}' | --payload=@file.json]
+lightflow start --lightflow=<dir_or_manifest> --log_id=<run_id> [--payload='{...}' | --payload=@file.json] [--max_poll_wait_seconds=<N>]
 lightflow start ... --dry_run      # only when asked to preview; ends with a Summary: line and a 💡 --payload seed hint
 
 # Resolve a paused gate once its Instructions are satisfied (APPROVE sets approved=true itself)
 lightflow resume --log_id=<id> --stage=<gate_stage> --resolution=APPROVE --payload='{...}'
 lightflow resume --log_id=<id> --stage=<gate_stage> --resolution=REJECT --comment="..."   # runs rollback_action; dependents are blocked
 
-# After fixing a failed stage: re-arms only failed stages, keeps completed work
-lightflow resume --log_id=<id> [--payload='{...}']
+# After fixing a failed stage or re-probing a waiting poll (--max_poll_wait_seconds=0 runs 1 tick and yields exit 5 if unmet)
+lightflow resume --log_id=<id> [--payload='{...}'] [--max_poll_wait_seconds=<N>]
 
 lightflow status --log_id=<id>     # one line per stage + any paused gate's Instructions, Schema, resume command; --verbose adds payload + stamp log
 lightflow list                     # every saved run: log ID, lightflow, state, last activity, manifest
@@ -60,6 +60,7 @@ lightflow cleanup --log_id=<id>    # deletes the run's state only; workflow arti
 -   **`status` exits like the run**: `0` completed · `1` failed, rejected, or
     interrupted · `2` paused · `3` no saved state · `4` running in another
     process (wait; don't `resume`) · `5` waiting: a `polling_policy` stage
-    yielded before its condition was met, nothing is broken, `resume` once it
-    holds. Use `--verbose` only when you need the payload, stamp log, or Mermaid
-    diagram.
+    yielded before its condition was met, nothing is broken — surface any
+    printed `Waiting Instructions` and `resume` once it holds (use
+    `--max_poll_wait_seconds=0` to probe once without blocking). Use `--verbose`
+    only when you need the payload, stamp log, or Mermaid diagram.

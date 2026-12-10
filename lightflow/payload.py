@@ -166,6 +166,51 @@ _FAILED = schema.StampStatus.FAILED
 _PAUSED = schema.StampStatus.PAUSED
 
 
+class TrackedPayload(dict):
+  """A dict passed to Python actions that tracks explicitly written keys.
+
+  Actions commonly mutate and return the input payload whole
+  (`payload["x"] = 1; return payload, msg`). Tracking top-level assignments
+  lets `merge_stage_payload` record only the keys a stage actually wrote or
+  mutated under `payload.outputs.<stage>`, preventing large untouched blobs
+  from being duplicated into every stage's output mirror while still recording
+  keys explicitly written with the same value they already held.
+  """
+
+  def __init__(self, *args: Any, **kwargs: Any):
+    super().__init__(*args, **kwargs)
+    self._touched_keys: set[str] = set()
+
+  @property
+  def touched_keys(self) -> frozenset[str]:
+    """Top-level keys explicitly assigned on this payload since creation."""
+    return frozenset(self._touched_keys)
+
+  def __setitem__(self, key: Any, value: Any) -> None:
+    self._touched_keys.add(key)
+    super().__setitem__(key, value)
+
+  def setdefault(self, key: Any, default: Any = None) -> Any:
+    if key not in self:
+      self._touched_keys.add(key)
+    return super().setdefault(key, default)
+
+  def update(self, *args: Any, **kwargs: Any) -> None:
+    other = dict(*args, **kwargs)
+    self._touched_keys.update(other.keys())
+    super().update(other)
+
+  def __ior__(self, other: Any) -> "TrackedPayload":
+    other_dict = dict(other)
+    self._touched_keys.update(other_dict.keys())
+    return super().__ior__(other_dict)
+
+  def copy(self) -> "TrackedPayload":
+    copied = TrackedPayload(super().copy())
+    copied._touched_keys = set(self._touched_keys)  # pylint: disable=protected-access
+    return copied
+
+
 def record_stage_outputs(
     payload_dict: dict[str, Any],
     stage_name: str,
@@ -197,12 +242,15 @@ def merge_stage_payload(
 ) -> list[tuple[str, str]]:
   """Merges stage output into the payload and records it under `outputs`.
 
-  Every key of `stage_output` (except the reserved `outputs`) is written to
-  the top level of the payload *and* mirrored under
-  `payload.outputs.<stage_name>`. The top level is last-writer-wins, so a
-  later stage returning the same key as an earlier one silently changes what
-  `payload.<key>` means for everything downstream. Such overwrites are
-  detected here and returned so callers can surface them.
+  Every key written or changed by `stage_output` (except the reserved
+  `outputs`) is written to the top level of the payload *and* mirrored under
+  `payload.outputs.<stage_name>`. When `stage_output` is a `TrackedPayload`
+  (an action mutated and returned the full input payload), untouched
+  pass-through keys are omitted from `payload.outputs.<stage_name>` to avoid
+  duplicating upstream blobs across every stage. The top level is
+  last-writer-wins, so a later stage returning the same key as an earlier one
+  silently changes what `payload.<key>` means for everything downstream. Such
+  overwrites are detected here and returned so callers can surface them.
 
   Args:
     payload_dict: The live payload, mutated in place.
@@ -214,10 +262,27 @@ def merge_stage_payload(
     value this merge changed, where `previous_owner` is the stage that last
     produced the prior value or `"initial payload"` if no stage did.
   """
+  if isinstance(stage_output, TrackedPayload):
+    touched = stage_output.touched_keys
+    effective_output = {
+        key: value
+        for key, value in stage_output.items()
+        if key != STAGE_OUTPUTS_KEY
+        and (
+            key in touched
+            or key not in payload_dict
+            or payload_dict[key] != value
+        )
+    }
+  else:
+    effective_output = {
+        key: value
+        for key, value in stage_output.items()
+        if key != STAGE_OUTPUTS_KEY
+    }
+
   collisions: list[tuple[str, str]] = []
-  for key, value in stage_output.items():
-    if key == STAGE_OUTPUTS_KEY:
-      continue
+  for key, value in effective_output.items():
     if key in payload_dict and payload_dict[key] != value:
       previous_owner = _top_level_key_owner(
           payload_dict, key, prefer=stage_name
@@ -227,7 +292,7 @@ def merge_stage_payload(
       if previous_owner != stage_name:
         collisions.append((key, previous_owner))
     payload_dict[key] = value
-  record_stage_outputs(payload_dict, stage_name, stage_output)
+  record_stage_outputs(payload_dict, stage_name, effective_output)
   return collisions
 
 
