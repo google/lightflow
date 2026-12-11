@@ -24,6 +24,10 @@ env/
 .lightflow/
 lightflow_state_*/
 
+# Static docs build
+_docs_stage/
+_site/
+
 # Editors / OS
 .idea/
 .vscode/

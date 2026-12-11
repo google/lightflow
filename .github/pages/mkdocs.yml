@@ -1,0 +1,54 @@
+site_name: Lightflow
+site_url: https://google.github.io/lightflow/
+site_description: >-
+  Local-first DAG workflow compiler and execution engine for Python with
+  human-in-the-loop checkpoints for AI agents (lightflow-dag).
+repo_name: google/lightflow
+repo_url: https://github.com/google/lightflow
+docs_dir: ../../_docs_stage
+copyright: "Apache 2.0 License · This is not an officially supported Google product."
+
+theme:
+  name: material
+  font: false
+  features:
+    - navigation.instant
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+markdown_extensions:
+  - tables
+  - admonition
+  - attr_list
+  - md_in_html
+  - toc:
+      permalink: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+
+nav:
+  - Home: index.md
+  - Technical Reference: reference.md
+  - Benchmarks: benchmarks.md
+  - Agent Skills:
+      - Run Workflows (run_lightflows): skills/run_lightflows.md
+      - Create Workflows (create_lightflows): skills/create_lightflows.md

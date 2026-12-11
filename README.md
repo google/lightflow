@@ -1,6 +1,8 @@
 <!-- mdformat global-off -->
 
-# Lightflow: Deterministic DAG Workflow Engine for AI Agents
+# Lightflow: Deterministic DAG Workflow Engine for Python and AI Agents
+
+> 📖 **Documentation:** [google.github.io/lightflow](https://google.github.io/lightflow/) · **Package:** `lightflow-dag` · **License:** Apache 2.0
 
 Agent skills (`SKILL.md`) are typically written as prose checklists: run a query, analyze the output, ask the user to review, render an artifact, ask before sending. When an agent executes a multi-step procedure from prose alone, every intermediate output has to round-trip through the model's context window to parameterize the next command, failed runs risk repeating earlier side effects, and nothing in the runtime enforces stage order or parameter schemas.
 
@@ -109,7 +111,7 @@ Look elsewhere when:
 
 ## Installation
 
-Install the `lightflow` CLI and Python package directly from GitHub:
+Install the `lightflow` CLI and `lightflow-dag` Python package directly from GitHub:
 
 ```bash
 # Into your current Python environment (pinned to a release tag)
