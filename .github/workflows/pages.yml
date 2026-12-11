@@ -28,13 +28,14 @@ jobs:
         run: python -B .github/pages/prepare_docs.py
       - name: Build static site
         run: mkdocs build --strict -f .github/pages/mkdocs.yml -d "$GITHUB_WORKSPACE/_site"
-      - name: Add robots.txt
+      - name: Add robots.txt and Search Console verification file
         run: |
           cat <<'EOF' > _site/robots.txt
           User-agent: *
           Allow: /
           Sitemap: https://google.github.io/lightflow/sitemap.xml
           EOF
+          printf 'google-site-verification: google2a56f578e95a9409.html' > _site/google2a56f578e95a9409.html
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
