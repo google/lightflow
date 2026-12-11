@@ -148,7 +148,7 @@ def main() -> None:
   (STAGE / "benchmarks.md").write_text(
       _with_frontmatter(
           "Benchmarks",
-          "Controlled N=20 matched-pair benchmark comparing Lightflow DAG execution against prose SKILL.md runbooks (-23% turns, -30% context tokens, -26% wall-clock time).",
+          "Controlled N=20 matched-pair benchmark comparing Lightflow DAG execution against prose SKILL.md runbooks (-18% turns, -23% context tokens, -21% wall-clock time).",
           _rewrite_benchmarks((ROOT / "benchmarks" / "README.md").read_text(encoding="utf-8")),
       ),
       encoding="utf-8",
