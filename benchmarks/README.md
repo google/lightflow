@@ -201,13 +201,13 @@ python3 benchmarks/context_footprint.py --update-readme  # regenerate it
 <!-- context_footprint:begin -->
 | Workflow | CLI calls | Warm runtime (`cmd + stdout`) | Cold start (incl. `SKILL.md`) | Multi-turn cumulative | `passport.json` size | Source size (`yaml + actions.py`) |
 | :-- | :--: | :--: | :--: | :--: | :--: | :--: |
-| [`quarterly_revenue_brief`](../examples/quarterly_revenue_brief/) | 4 | 2,940 ch (~735 tok) | 7,120 ch (~1,780 tok) | ~2,355 tok | 9,484 ch (~2,371 tok) | 12,800 ch (~3,200 tok) |
-| [`hn_digest`](../examples/hn_digest/) | 3 | 1,714 ch (~429 tok) | 5,894 ch (~1,474 tok) | ~1,092 tok | 4,365 ch (~1,092 tok) | 7,648 ch (~1,912 tok) |
-| [`usgs_seismic_alert`](../examples/usgs_seismic_alert/) | 3 | 1,850 ch (~463 tok) | 6,030 ch (~1,508 tok) | ~1,183 tok | 3,717 ch (~930 tok) | 7,329 ch (~1,833 tok) |
-| [`pypi_upgrade_guard`](../examples/pypi_upgrade_guard/) | 4 | 2,870 ch (~718 tok) | 7,050 ch (~1,763 tok) | ~2,257 tok | 5,585 ch (~1,397 tok) | 9,686 ch (~2,422 tok) |
-| [`async_job_watcher`](../examples/async_job_watcher/) | 2 | 1,009 ch (~253 tok) | 5,189 ch (~1,298 tok) | ~457 tok | 2,735 ch (~684 tok) | 10,561 ch (~2,641 tok) |
-| [`create_lightflow`](../examples/create_lightflow/) | 5 | 6,980 ch (~1,745 tok) | 23,386 ch (~5,847 tok) | ~6,328 tok | 7,222 ch (~1,806 tok) | 26,094 ch (~6,524 tok) |
-| [`tenant_gitops_onboarding`](../examples/tenant_gitops_onboarding/) | 4 | 5,034 ch (~1,259 tok) | 9,214 ch (~2,304 tok) | ~3,569 tok | 15,191 ch (~3,798 tok) | 37,899 ch (~9,475 tok) |
+| [`quarterly_revenue_brief`](../examples/quarterly_revenue_brief/) | 4 | 2,940 ch (~735 tok) | 7,113 ch (~1,779 tok) | ~2,355 tok | 9,484 ch (~2,371 tok) | 12,800 ch (~3,200 tok) |
+| [`hn_digest`](../examples/hn_digest/) | 3 | 1,714 ch (~429 tok) | 5,887 ch (~1,472 tok) | ~1,092 tok | 4,365 ch (~1,092 tok) | 7,648 ch (~1,912 tok) |
+| [`usgs_seismic_alert`](../examples/usgs_seismic_alert/) | 3 | 1,850 ch (~463 tok) | 6,023 ch (~1,506 tok) | ~1,183 tok | 3,717 ch (~930 tok) | 7,329 ch (~1,833 tok) |
+| [`pypi_upgrade_guard`](../examples/pypi_upgrade_guard/) | 4 | 2,870 ch (~718 tok) | 7,043 ch (~1,761 tok) | ~2,257 tok | 5,585 ch (~1,397 tok) | 9,686 ch (~2,422 tok) |
+| [`async_job_watcher`](../examples/async_job_watcher/) | 2 | 1,009 ch (~253 tok) | 5,182 ch (~1,296 tok) | ~457 tok | 2,735 ch (~684 tok) | 10,561 ch (~2,641 tok) |
+| [`create_lightflow`](../examples/create_lightflow/) | 5 | 6,980 ch (~1,745 tok) | 23,379 ch (~5,845 tok) | ~6,328 tok | 7,222 ch (~1,806 tok) | 26,094 ch (~6,524 tok) |
+| [`tenant_gitops_onboarding`](../examples/tenant_gitops_onboarding/) | 4 | 5,034 ch (~1,259 tok) | 9,207 ch (~2,302 tok) | ~3,569 tok | 15,191 ch (~3,798 tok) | 37,899 ch (~9,475 tok) |
 | **Total (7 workflows, warm)** | **25** | **22,397 ch (~5,600 tok)** | — | **~17,241 tok** | **48,299 ch (~12,075 tok)** | **112,017 ch (~28,005 tok)** |
 <!-- context_footprint:end -->
 

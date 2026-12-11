@@ -61,6 +61,6 @@ lightflow cleanup --log_id=<id>    # deletes the run's state only; workflow arti
     interrupted · `2` paused · `3` no saved state · `4` running in another
     process (wait; don't `resume`) · `5` waiting: a `polling_policy` stage
     yielded before its condition was met, nothing is broken — surface any
-    printed `Waiting Instructions` and `resume` once it holds (use
+    printed `Instructions:` and `resume` once it holds (use
     `--max_poll_wait_seconds=0` to probe once without blocking). Use `--verbose`
     only when you need the payload, stamp log, or Mermaid diagram.

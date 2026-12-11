@@ -167,7 +167,7 @@ Both `start`/`resume` and `status` exit with the code corresponding to the run's
 | `2` | Suspended at one or more `operator_action` gates awaiting human/agent input. | Follow the printed `Instructions` and run the printed `lightflow resume --stage=<name> --resolution=APPROVE ...` command. |
 | `3` | No saved state found for `--log_id` (`status`, `resume`). | Check `lightflow list` or start a new run with `lightflow start`. |
 | `4` | Another process currently holds the run's advisory lock. | Wait for the active process to finish, then check `lightflow status`. |
-| `5` | Waiting: a `polling_policy` stage yielded (timeout, `--max_poll_wait_seconds`, or `max_attempts`) before its condition was met. | Follow any printed `Waiting Instructions`, then run `lightflow resume --log_id=<id>` once the condition holds (add `--max_poll_wait_seconds=0` to probe once). |
+| `5` | Waiting: a `polling_policy` stage yielded (timeout, `--max_poll_wait_seconds`, or `max_attempts`) before its condition was met. | Follow any printed `Instructions:`, then run `lightflow resume --log_id=<id>` once the condition holds (add `--max_poll_wait_seconds=0` to probe once). |
 
 ### Actionable `dry_run` Diagnostics
 

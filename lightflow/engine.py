@@ -425,13 +425,13 @@ class LightflowEngine(
         else 3600
     )
     yield_after_first_tick = False
+    wait_cap_active = False
     if max_poll_wait_seconds is not None:
       if max_poll_wait_seconds <= 0:
         yield_after_first_tick = True
-      elif timeout > 0:
-        timeout = min(timeout, max_poll_wait_seconds)
-      else:
+      elif timeout <= 0 or max_poll_wait_seconds < timeout:
         timeout = max_poll_wait_seconds
+        wait_cap_active = True
     max_attempts = policy.max_attempts or 0
     tick_timeout = (
         stage.timeout_seconds if stage.HasField("timeout_seconds") else None
@@ -487,16 +487,30 @@ class LightflowEngine(
           # still running, so yield rather than fail (and never roll back).
           # The tick's thread cannot be killed; it ends with the process.
           elapsed = time.monotonic() - start_time
+          if suppressed_ticks > 0:
+            print(
+                f"  ⏳ [{stage_name}] ({suppressed_ticks} identical tick(s)"
+                f" suppressed, {_format_poll_elapsed(elapsed)} elapsed)",
+                flush=True,
+            )
+            suppressed_ticks = 0
           progress_note = (
               f" (last progress: {pending_stamp.message})"
               if pending_stamp.message
               else ""
           )
+          if wait_cap_active:
+            reason_text = (
+                f"reached --max_poll_wait_seconds={max_poll_wait_seconds} after"
+                f" {elapsed:.1f}s"
+            )
+          else:
+            reason_text = f"polling timed out after {elapsed:.1f}s"
           return self._yield_polling_stage(
               stage_name,
               passport,
               payload_dict,
-              f"Stage '{stage_name}' polling timed out after {elapsed:.1f}s"
+              f"Stage '{stage_name}' {reason_text}"
               f" while a poll tick was still running{progress_note}."
               " Yielding control back to operator/agent. State is"
               " preserved; the tick's worker thread ends with this process.",
@@ -634,17 +648,38 @@ class LightflowEngine(
           or (timeout > 0 and elapsed >= timeout)
           or (max_attempts > 0 and attempts >= max_attempts)
       ):
+        if suppressed_ticks > 0:
+          print(
+              f"  ⏳ [{stage_name}] ({suppressed_ticks} identical tick(s)"
+              f" suppressed, {_format_poll_elapsed(elapsed)} elapsed)",
+              flush=True,
+          )
+          suppressed_ticks = 0
         progress_note = (
             f" (last progress: {pending_stamp.message})"
             if pending_stamp.message
             else ""
         )
-        if yield_after_first_tick or (timeout > 0 and elapsed >= timeout):
+        if yield_after_first_tick:
           err_msg = (
-              f"Stage '{stage_name}' polling timed out after {elapsed:.1f}s"
-              f" waiting for external condition{progress_note}. Yielding"
-              " control back to operator/agent. State is preserved."
+              f"Stage '{stage_name}' reached --max_poll_wait_seconds=0 after 1"
+              f" probe{progress_note}. Yielding control back to"
+              " operator/agent. State is preserved."
           )
+        elif timeout > 0 and elapsed >= timeout:
+          if wait_cap_active:
+            err_msg = (
+                f"Stage '{stage_name}' reached"
+                f" --max_poll_wait_seconds={max_poll_wait_seconds} after"
+                f" {elapsed:.1f}s{progress_note}. Yielding control back to"
+                " operator/agent. State is preserved."
+            )
+          else:
+            err_msg = (
+                f"Stage '{stage_name}' polling timed out after {elapsed:.1f}s"
+                f" waiting for external condition{progress_note}. Yielding"
+                " control back to operator/agent. State is preserved."
+            )
         else:
           err_msg = (
               f"Stage '{stage_name}' polling exceeded max attempts"

@@ -1085,11 +1085,12 @@ class LightflowRunnerCLI:
           # Lead with what the operator needs: the last progress seen.
           m = _LAST_PROGRESS_RE.search(message)
           progress = m.group(1) if m else ""
-          why = (
-              "polling timed out"
-              if "timed out" in message
-              else "polling exhausted max attempts"
-          )
+          if "max_poll_wait_seconds" in message:
+            why = "polling reached wait cap"
+          elif "timed out" in message:
+            why = "polling timed out"
+          else:
+            why = "polling exhausted max attempts"
           summary = f"{why}; last progress: {progress}" if progress else why
         else:
           summary = engine.summarise(message).removeprefix("Skipped: ")
