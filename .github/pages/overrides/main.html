@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+
+{% block extrahead %}
+  {% set page_title = page.meta.title if page and page.meta and page.meta.title else (page.title ~ " - " ~ config.site_name if page and page.title else config.site_name) %}
+  {% set page_desc = page.meta.description if page and page.meta and page.meta.description else config.site_description %}
+  {% set page_url = page.canonical_url if page and page.canonical_url else config.site_url %}
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="{{ config.site_name }}">
+  <meta property="og:title" content="{{ page_title }}">
+  <meta property="og:description" content="{{ page_desc }}">
+  <meta property="og:url" content="{{ page_url }}">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="{{ page_title }}">
+  <meta name="twitter:description" content="{{ page_desc }}">
+  {% if page and page.is_homepage %}
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "Lightflow",
+    "alternateName": ["lightflow-dag", "google/lightflow"],
+    "description": "Local-first deterministic DAG workflow compiler and execution engine for Python with human-in-the-loop checkpoints for AI agents.",
+    "programmingLanguage": "Python",
+    "runtimePlatform": "Python 3.10+",
+    "codeRepository": "https://github.com/google/lightflow",
+    "url": "https://google.github.io/lightflow/",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "keywords": "python, dag, workflow engine, ai agents, human-in-the-loop, cli, lightflow-dag"
+  }
+  </script>
+  {% endif %}
+{% endblock %}

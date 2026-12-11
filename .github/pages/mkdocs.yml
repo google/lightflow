@@ -1,8 +1,8 @@
 site_name: Lightflow
 site_url: https://google.github.io/lightflow/
 site_description: >-
-  Local-first DAG workflow compiler and execution engine for Python with
-  human-in-the-loop checkpoints for AI agents (lightflow-dag).
+  Local-first deterministic DAG workflow compiler and execution engine for
+  Python with human-in-the-loop checkpoints for AI agents (lightflow-dag).
 repo_name: google/lightflow
 repo_url: https://github.com/google/lightflow
 docs_dir: ../../_docs_stage
@@ -10,6 +10,7 @@ copyright: "Apache 2.0 License · This is not an officially supported Google pro
 
 theme:
   name: material
+  custom_dir: overrides
   font: false
   features:
     - navigation.instant
@@ -43,12 +44,24 @@ markdown_extensions:
       permalink: true
   - pymdownx.highlight:
       anchor_linenums: true
-  - pymdownx.superfences
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
 
 nav:
   - Home: index.md
   - Technical Reference: reference.md
   - Benchmarks: benchmarks.md
+  - Examples:
+      - Quarterly Revenue Brief: examples/quarterly_revenue_brief.md
+      - Hacker News Digest: examples/hn_digest.md
+      - USGS Seismic Alert: examples/usgs_seismic_alert.md
+      - PyPI Upgrade Guard: examples/pypi_upgrade_guard.md
+      - Async Job Watcher: examples/async_job_watcher.md
+      - Create Lightflow (Meta-Workflow): examples/create_lightflow.md
+      - Tenant GitOps Onboarding: examples/tenant_gitops_onboarding.md
   - Agent Skills:
       - Run Workflows (run_lightflows): skills/run_lightflows.md
       - Create Workflows (create_lightflows): skills/create_lightflows.md
