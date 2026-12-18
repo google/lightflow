@@ -42,7 +42,13 @@ except ImportError:
   yaml = None
 
 
-def _opt_int(data: dict[str, Any], key: str, context: str) -> Optional[int]:
+def _opt_int(
+    data: dict[str, Any],
+    key: str,
+    context: str,
+    *,
+    expected: str = "a whole number of seconds/attempts (an integer)",
+) -> Optional[int]:
   """Reads an optional whole-number field, rejecting fractional values.
 
   `int(0.2)` would silently become 0 and then fail a later range check with a
@@ -53,6 +59,7 @@ def _opt_int(data: dict[str, Any], key: str, context: str) -> Optional[int]:
     data: The policy mapping from the manifest.
     key: Field name to read.
     context: Policy name for the error message.
+    expected: Human-readable description of the expected integer unit.
 
   Returns:
     The integer value, or None when the key is absent or null.
@@ -73,8 +80,8 @@ def _opt_int(data: dict[str, Any], key: str, context: str) -> Optional[int]:
   if isinstance(raw, str) and raw.strip().lstrip("-").isdigit():
     return int(raw.strip())
   raise ValueError(
-      f"{context}.{key} must be a whole number of seconds/attempts (an"
-      f" integer), got {raw!r}. Fractional values are not supported."
+      f"{context}.{key} must be {expected}, got {raw!r}. Fractional values are"
+      " not supported."
   )
 
 
@@ -164,12 +171,18 @@ class StampStatus(enum.IntEnum):
 
 
 class StampReason(enum.IntEnum):
-  """Why a FAILED stamp was written when the stage's own action did not fail."""
+  """Why a stamp was written when it represents a control-flow transition.
+
+  Valid StampStatus pairings: REJECTED/UPSTREAM_FAILED/POLL_YIELD pair with
+  FAILED; REARMED/POLL_RESUME pair with PENDING.
+  """
 
   REASON_UNSPECIFIED = 0
-  REJECTED = 1  # An operator declined the gate
-  UPSTREAM_FAILED = 2  # Never ran: a dependency failed or was rejected
-  POLL_YIELD = 3  # A polling stage gave control back; not broken
+  REJECTED = 1  # FAILED: an operator declined the gate
+  UPSTREAM_FAILED = 2  # FAILED: a dependency failed or was rejected
+  POLL_YIELD = 3  # FAILED: a polling stage yielded control back
+  REARMED = 4  # PENDING: re-armed for retry/cascade (outputs stale)
+  POLL_RESUME = 5  # PENDING: queued to continue a yielded poll
 
   @classmethod
   def Name(cls, val: int | str) -> str:  # pylint: disable=invalid-name
@@ -182,13 +195,19 @@ class StampReason(enum.IntEnum):
     if isinstance(val, StampReason):
       return val
     if isinstance(val, int) and not isinstance(val, bool):
-      return cls(val)
+      try:
+        return cls(val)
+      except ValueError:
+        return cls.REASON_UNSPECIFIED
     if isinstance(val, str):
       norm = val.strip().upper()
       if norm in cls.__members__:
         return cls[norm]
       if norm.isdigit():
-        return cls(int(norm))
+        try:
+          return cls(int(norm))
+        except ValueError:
+          return cls.REASON_UNSPECIFIED
     return cls.REASON_UNSPECIFIED
 
 
@@ -264,8 +283,9 @@ class StructDict(dict):
     self.clear()
 
   def CopyFrom(self, other: dict[str, Any]) -> None:  # pylint: disable=invalid-name
+    copied = copy.deepcopy(dict(other))
     self.clear()
-    self.update(copy.deepcopy(dict(other)))
+    self.update(copied)
 
   def to_dict(self) -> dict[str, Any]:
     return copy.deepcopy(dict(self))
@@ -617,6 +637,13 @@ class Lightflow:
   runner_target: str = ""
   strict_expressions: bool = False
   secret_keys: list[str] = field(default_factory=list)
+  max_concurrency: Optional[int] = None
+
+  def HasField(self, name: str) -> bool:  # pylint: disable=invalid-name
+    val = getattr(self, name, None)
+    if name == "max_concurrency":
+      return val is not None
+    return bool(val)
 
   def to_dict(self) -> dict[str, Any]:
     res: dict[str, Any] = {"name": self.name}
@@ -634,6 +661,8 @@ class Lightflow:
       res["strict_expressions"] = True
     if self.secret_keys:
       res["secret_keys"] = list(self.secret_keys)
+    if self.max_concurrency is not None:
+      res["max_concurrency"] = self.max_concurrency
     return res
 
   @classmethod
@@ -651,6 +680,7 @@ class Lightflow:
             "runner_target",
             "strict_expressions",
             "secret_keys",
+            "max_concurrency",
         },
         "Lightflow",
     )
@@ -704,6 +734,12 @@ class Lightflow:
         runner_target=str(data.get("runner_target", "")),
         strict_expressions=bool(data.get("strict_expressions", False)),
         secret_keys=[str(k) for k in raw_secret_keys],
+        max_concurrency=_opt_int(
+            data,
+            "max_concurrency",
+            "Lightflow",
+            expected="a whole number (an integer)",
+        ),
     )
 
 
@@ -723,6 +759,8 @@ class Stamp:
   REJECTED = StampReason.REJECTED
   UPSTREAM_FAILED = StampReason.UPSTREAM_FAILED
   POLL_YIELD = StampReason.POLL_YIELD
+  REARMED = StampReason.REARMED
+  POLL_RESUME = StampReason.POLL_RESUME
 
   stage_name: str = ""
   status: StampStatus = StampStatus.STATUS_UNSPECIFIED

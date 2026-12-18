@@ -110,6 +110,9 @@ resolves relative to the workflow's directory (e.g. `actions.fetch_metrics` for
 ```yaml
 name: release_verification_pipeline
 description: Fetch metrics, pause for operator review, and publish report.
+strict_expressions: true
+# Optional: run independent branches concurrently (2..64; requires strict_expressions: true).
+# max_concurrency: 4
 # Optional: payload keys (any depth) shown as <redacted> in the visualizer,
 # status --verbose and dry-run output. passport.json keeps the real values.
 secret_keys: [api_token]
@@ -234,12 +237,25 @@ def fetch_metrics(
     `has()` never raises.
 7.  **Strict Expressions \& Explicit Namespaces**: Set top-level
     `strict_expressions: true` on new lightflows so a misspelled or
-    not-yet-populated key in `run_if` / `condition` / `instructions` fails the
-    stage instead of silently evaluating to `null` (guard optional keys with
-    `has(...)`). Read upstream values as `payload.outputs.<stage>.<key>` rather
-    than the top-level mirror, which is last-writer-wins across stages; the
+    not-yet-populated key in `run_if` / `condition` / `waiting_instructions` /
+    `instructions` fails the stage instead of silently evaluating to `null`
+    (guard optional keys with `has(...)`). Read upstream values as
+    `payload.outputs.<stage>.<key>`: in sequential (`max_concurrency: 1`)
+    workflows the top-level mirror is last-writer-wins across stages (and the
     engine warns when a stage overwrites a top-level key that an expression
-    reads. `outputs` is a reserved top-level key (`--payload` may not set it).
+    reads); in parallel (`max_concurrency > 1`) workflows stages write strictly
+    to `payload.outputs.<stage>`. `outputs` is a reserved top-level key
+    (`--payload` may not set it).
+8.  **Parallel Fan-Out (`max_concurrency`)**: Set `max_concurrency` (`2`–`64`,
+    default `1`) with `strict_expressions: true` to run independent branches on
+    bounded worker threads with serialized `Passport` commits. Parallel
+    manifests are **outputs-only**: stages write only to
+    `payload.outputs.<stage>`, read only `run_after` ancestors under
+    `payload.outputs`, and must reference `payload.outputs.<self>` in
+    `polling_policy.condition`. Keep actions thread-safe and return small
+    deltas; pass `--max_concurrency=<1..N>` to throttle down (e.g. `1` to debug
+    sequentially; values above the manifest ceiling are rejected). See
+    `examples/parallel_release_checks/`.
 
 ## 4. Validating Your New Workflow
 

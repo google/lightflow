@@ -62,6 +62,7 @@ nav:
       - Async Job Watcher: examples/async_job_watcher.md
       - Create Lightflow (Meta-Workflow): examples/create_lightflow.md
       - Tenant GitOps Onboarding: examples/tenant_gitops_onboarding.md
+      - Parallel Release Checks: examples/parallel_release_checks.md
   - Agent Skills:
       - Run Workflows (run_lightflows): skills/run_lightflows.md
       - Create Workflows (create_lightflows): skills/create_lightflows.md

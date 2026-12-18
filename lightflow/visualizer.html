@@ -142,6 +142,7 @@
     .status-dot[data-status="PAUSED"] { background-color: #f59e0b; animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
     .status-dot[data-status="WAITING"] { background-color: #f59e0b; }
     .status-dot[data-status="FAILED"], .status-dot[data-status="REJECTED"] { background-color: #f43f5e; }
+    .status-dot[data-status="BLOCKED"], .status-dot[data-status="SKIPPED"], .status-dot[data-status="REARMED"] { background-color: #475569; }
     .status-badge { background-color: #1e293b; color: #94a3b8; border: 1px solid transparent; }
     .status-badge[data-status="COMPLETED"] { background-color: #022c22; color: #6ee7b7; border-color: #065f46; font-weight: 600; }
     .status-badge[data-status="PENDING"], .status-badge[data-status="RUNNING"] { background-color: #082f49; color: #7dd3fc; border-color: #075985; }
@@ -149,6 +150,7 @@
     .status-badge[data-status="WAITING"] { background-color: #451a03; color: #fcd34d; border-color: #92400e; font-weight: 600; }
     .status-badge[data-status="FAILED"], .status-badge[data-status="REJECTED"] { background-color: #4c0519; color: #fda4af; border-color: #9f1239; font-weight: 600; }
     .status-badge[data-status="SKIPPED"], .status-badge[data-status="BLOCKED"] { background-color: #0f172a; color: #64748b; }
+    .status-badge[data-status="REARMED"] { background-color: #1e293b; color: #cbd5e1; border-color: #475569; }
     .stage-card { outline: 2px solid transparent; outline-offset: 0; } /* outline, not ring: combines with box-shadow */
     .stage-card[data-status="COMPLETED"] { outline-color: rgba(16, 185, 129, 0.5); border-color: rgba(16, 185, 129, 0.6); }
     .stage-card[data-status="PAUSED"] { outline-color: rgba(245, 158, 11, 0.6); border-color: #f59e0b; animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
@@ -156,6 +158,7 @@
     .stage-card[data-status="WAITING"] { outline-color: rgba(245, 158, 11, 0.5); border-color: rgba(245, 158, 11, 0.6); }
     .stage-card[data-status="FAILED"], .stage-card[data-status="REJECTED"] { outline-color: #f43f5e; border-color: #e11d48; }
     .stage-card[data-status="SKIPPED"], .stage-card[data-status="BLOCKED"] { border-style: dashed; border-color: #334155; opacity: 0.6; }
+    .stage-card[data-status="REARMED"] { border-style: dashed; border-color: #475569; }
     .stage-card.selected { outline-color: #38bdf8; box-shadow: 0 10px 15px -3px rgba(14, 165, 233, 0.2); }
     .border-slate-700 { border-color: #334155; }
     .border-slate-800 { border-color: #1e293b; }
@@ -296,6 +299,7 @@
           <div class="flex items-center gap-2 flex-wrap">
             <h1 id="wf-name" class="text-base font-bold tracking-tight text-[var(--app-foreground,#f1f5f9)] truncate font-mono">Lightflow DAG</h1>
             <span id="wf-status-badge" class="text-[10px] px-2 py-0.5 rounded-full font-medium bg-slate-800 text-slate-300 border border-slate-700">STATIC</span>
+            <span id="wf-concurrency-badge" class="hidden text-[10px] px-2 py-0.5 rounded-full font-medium font-mono bg-sky-500/15 text-sky-300 border border-sky-500/30"></span>
           </div>
           <p id="wf-desc" class="text-xs text-[var(--app-muted-foreground,#94a3b8)] truncate max-w-2xl"></p>
         </div>
@@ -543,7 +547,7 @@
       renderPayload();
       renderRawManifest();
       setupPanZoom();
-      setTimeout(() => focusStart(), 50);
+      setTimeout(() => fitView(), 50);
     }
 
     if (document.readyState === 'loading') {
@@ -556,7 +560,14 @@
       document.getElementById("wf-name").textContent = WORKFLOW_DATA.name || "Unnamed Workflow";
       document.getElementById("wf-desc").textContent = WORKFLOW_DATA.description || "No description provided.";
       document.getElementById("stage-count-badge").textContent = (WORKFLOW_DATA.stages || []).length;
-      
+
+      const mcBadge = document.getElementById("wf-concurrency-badge");
+      const maxConc = Number(WORKFLOW_DATA.max_concurrency || 1);
+      if (mcBadge && maxConc > 1) {
+        mcBadge.textContent = `⚡ max_concurrency: ${maxConc}`;
+        mcBadge.classList.remove("hidden");
+      }
+
       const badge = document.getElementById("wf-status-badge");
       const runState = PASSPORT_DATA && (
         PASSPORT_DATA.run_state ||
@@ -579,8 +590,8 @@
         if (t === tab) {
           btn.className = "px-2.5 py-1.5 rounded-lg font-medium transition bg-[var(--app-primary,#38bdf8)] text-[var(--app-primary-foreground,#0f172a)] shadow-sm";
           view.classList.remove('hidden');
-          if (t === 'graph') {
-            setTimeout(() => focusStart(), 30);
+          if (t === 'graph' && !selectedStageName) {
+            setTimeout(() => fitView(), 30);
           }
         } else {
           btn.className = "px-2.5 py-1.5 rounded-lg font-medium transition text-[var(--app-muted-foreground,#94a3b8)] hover:text-[var(--app-foreground,#f1f5f9)]";
@@ -601,7 +612,8 @@
         tbBtn.className = "px-2 py-1.5 rounded-lg font-medium transition text-[var(--app-muted-foreground,#94a3b8)] hover:text-[var(--app-foreground,#f1f5f9)]";
       }
       renderDag();
-      setTimeout(() => focusStart(), 40);
+      applyFilters();
+      setTimeout(() => fitView(), 40);
     }
 
     function setInspector(visible) {
@@ -641,12 +653,52 @@
       return levels;
     }
 
-    // Returns the latest stamp status, or "" when the stage has not run yet.
+    const CARD_BADGE_LABELS = new Map([
+      ["COMPLETED", "DONE"],
+      ["PENDING", "STARTED"],
+      ["REARMED", "RE-ARMED"],
+    ]);
+
+    const INSPECTOR_STATUS_LABELS = new Map([
+      ["REARMED", "RE-ARMED"],
+    ]);
+
+    const TIMELINE_FALLBACKS = new Map([
+      ["COMPLETED", "Executed successfully."],
+      ["PENDING", "Started."],
+      ["REARMED", "Re-armed for resume."],
+      ["PAUSED", "Paused."],
+      ["WAITING", "Polling yielded."],
+      ["REJECTED", "Rejected."],
+      ["BLOCKED", "Blocked by upstream failure."],
+      ["FAILED", "Failed."],
+      ["SKIPPED", "Skipped."],
+    ]);
+
+    function getDisplayStatus(stamp) {
+      if (!stamp) return "";
+      const st = stamp.status || "";
+      if (st === "PENDING") {
+        const reason = stamp.reason || "";
+        const msg = stamp.message || "";
+        if (
+          reason === "REARMED" ||
+          reason === "POLL_RESUME" ||
+          msg.startsWith("Re-armed by ") ||
+          msg.startsWith("Re-armed for retry by ")
+        ) {
+          return "REARMED";
+        }
+      }
+      return st;
+    }
+
+    // Returns the latest stamp display status, or "" when the stage has not run yet.
     function getStageStatus(stageName) {
       if (!PASSPORT_DATA || !PASSPORT_DATA.stamps) return "";
       const stamps = PASSPORT_DATA.stamps.filter(st => st.stage_name === stageName);
       if (stamps.length === 0) return "";
-      return stamps[stamps.length - 1].status || "";
+      return getDisplayStatus(stamps[stamps.length - 1]);
     }
 
     function renderDag() {
@@ -721,10 +773,18 @@
         const targetPos = nodePositions.get(stage.name);
         if (!targetPos) return;
 
-        (stage.run_after || []).forEach((parentName, edgeIdx) => {
-          const sourcePos = nodePositions.get(parentName);
-          if (!sourcePos) return;
+        const uniqueParents = Array.from(new Set(stage.run_after || []));
+        const validParents = uniqueParents
+          .map(parentName => ({ parentName, sourcePos: nodePositions.get(parentName) }))
+          .filter(entry => !!entry.sourcePos);
+        validParents.sort((a, b) =>
+          layoutOrientation === 'TB'
+            ? a.sourcePos.x - b.sourcePos.x
+            : a.sourcePos.y - b.sourcePos.y
+        );
+        const parentCount = validParents.length;
 
+        validParents.forEach(({ parentName, sourcePos }, edgeIdx) => {
           let x1 = 0;
           let y1 = 0;
           let x2 = 0;
@@ -736,9 +796,11 @@
 
           if (layoutOrientation === 'TB') {
             // Top to Bottom
+            const spread = parentCount > 1 ? Math.min(nodeWidth * 0.6, (parentCount - 1) * 36) : 0;
+            const fanOffset = parentCount > 1 ? -spread / 2 + (edgeIdx * spread) / (parentCount - 1) : 0;
             x1 = sourcePos.x + nodeWidth / 2;
             y1 = sourcePos.y + nodeHeight;
-            x2 = targetPos.x + nodeWidth / 2;
+            x2 = targetPos.x + nodeWidth / 2 + fanOffset;
             y2 = targetPos.y;
             const midY = y1 + (y2 - y1) / 2;
             cx1 = x1;
@@ -747,10 +809,12 @@
             cy2 = midY;
           } else {
             // Left to Right
+            const spread = parentCount > 1 ? Math.min(nodeHeight * 0.6, (parentCount - 1) * 20) : 0;
+            const fanOffset = parentCount > 1 ? -spread / 2 + (edgeIdx * spread) / (parentCount - 1) : 0;
             x1 = sourcePos.x + nodeWidth;
             y1 = sourcePos.y + nodeHeight / 2;
             x2 = targetPos.x;
-            y2 = targetPos.y + nodeHeight / 2;
+            y2 = targetPos.y + nodeHeight / 2 + fanOffset;
             const midX = x1 + (x2 - x1) / 2;
             cx1 = midX;
             cy1 = y1;
@@ -772,28 +836,27 @@
             path.setAttribute("marker-end", "url(#arrow)");
           }
           edgesGroup.appendChild(path);
-
-          if (stage.run_if && edgeIdx === 0) {
-            const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
-            text.dataset.source = parentName;
-            text.dataset.target = stage.name;
-            const labelX = layoutOrientation === 'TB' ? x2 : x1 + (x2 - x1) * 0.72;
-            const labelY = layoutOrientation === 'TB' ? y2 - 12 : y1 + (y2 - y1) * 0.72 - 8;
-            text.setAttribute("x", labelX);
-            text.setAttribute("y", labelY);
-            text.setAttribute("fill", "#f59e0b");
-            text.setAttribute("font-size", "10");
-            text.setAttribute("font-family", "monospace");
-            text.setAttribute("text-anchor", "middle");
-            const rawCond = String(stage.run_if);
-            const shortCond = rawCond.length > 34 ? `${rawCond.slice(0, 31)}...` : rawCond;
-            text.textContent = `if: ${shortCond}`;
-            const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
-            title.textContent = `if: ${rawCond}`;
-            text.appendChild(title);
-            edgesGroup.appendChild(text);
-          }
         });
+
+        if (stage.run_if && parentCount > 0) {
+          const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
+          text.dataset.runIfTarget = stage.name;
+          const labelX = layoutOrientation === 'TB' ? targetPos.x + nodeWidth / 2 : targetPos.x + 8;
+          const labelY = layoutOrientation === 'TB' ? targetPos.y - 12 : targetPos.y - 8;
+          text.setAttribute("x", labelX);
+          text.setAttribute("y", labelY);
+          text.setAttribute("fill", "#f59e0b");
+          text.setAttribute("font-size", "10");
+          text.setAttribute("font-family", "monospace");
+          text.setAttribute("text-anchor", layoutOrientation === 'TB' ? "middle" : "start");
+          const rawCond = String(stage.run_if);
+          const shortCond = rawCond.length > 34 ? `${rawCond.slice(0, 31)}...` : rawCond;
+          text.textContent = `if: ${shortCond}`;
+          const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
+          title.textContent = `if: ${rawCond}`;
+          text.appendChild(title);
+          edgesGroup.appendChild(text);
+        }
       });
 
       // Draw HTML Node Cards
@@ -821,7 +884,7 @@
         }
 
         const safeStatus = escapeHtml(status);
-        const badgeLabel = { COMPLETED: "DONE", PENDING: "STARTED" }[status] || safeStatus || "PENDING";
+        const badgeLabel = CARD_BADGE_LABELS.get(status) || safeStatus || "NOT STARTED";
         const statusBadge = `<span class="status-badge text-[9px] px-1.5 py-0.5 rounded font-mono" data-status="${safeStatus}">${badgeLabel}</span>`;
         const isSelected = selectedStageName === stageName;
 
@@ -834,7 +897,12 @@
         card.style.height = `${nodeHeight}px`;
 
         const safeName = escapeHtml(stage.name);
-        const safeAction = escapeHtml(stage.python_action ? stage.python_action.action_id : kindLabel);
+        const actionLabel = (stage.polling_policy && stage.polling_policy.poll_tick_action && stage.polling_policy.poll_tick_action.action_id)
+          ? stage.polling_policy.poll_tick_action.action_id
+          : stage.python_action
+            ? stage.python_action.action_id
+            : kindLabel;
+        const safeAction = escapeHtml(actionLabel);
 
         card.innerHTML = `
           <div data-status="${safeStatus}" class="stage-card w-full h-full bg-[var(--app-card,#131b2e)] border ${borderColor} rounded-2xl p-3 shadow-lg hover:shadow-2xl flex flex-col justify-between">
@@ -885,20 +953,32 @@
       document.getElementById("inspect-desc").textContent = stage.description || "No description provided.";
 
       const status = getStageStatus(stageName);
+      const statusLabel = INSPECTOR_STATUS_LABELS.get(status) || status || "NOT STARTED";
       const statusBadge = document.getElementById("inspect-status-badge");
-      statusBadge.textContent = status || "PENDING";
+      statusBadge.textContent = statusLabel;
       statusBadge.className = "status-badge text-[10px] px-2 py-0.5 rounded-full font-medium";
       statusBadge.dataset.status = status;
-      document.getElementById("inspect-status").textContent = status || "PENDING";
+      document.getElementById("inspect-status").textContent = statusLabel;
 
       let kind = "Python Action";
       let icon = "⚡";
       let detailsHtml = "";
 
-      if (stage.python_action) {
-        kind = "Python Action";
-        icon = "⚡";
+      if (stage.operator_action) {
+        kind = "Operator Action";
+        icon = "👤";
         detailsHtml = `
+          <div class="mt-1.5"><span class="text-slate-400 font-semibold">Instructions:</span> <div class="bg-slate-900 p-2 rounded text-amber-200 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(stage.operator_action.instructions || "None")}</div></div>
+          <div class="mt-1.5"><span class="text-slate-400">Output Namespace:</span> <span class="font-mono text-sky-300">payload.outputs.${escapeHtml(stage.name)}</span></div>
+          ${stage.operator_action.json_schema ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">Payload Schema:</span> <div class="bg-slate-900 p-2 rounded text-sky-200 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(stage.operator_action.json_schema)}</div></div>` : ''}
+        `;
+      } else if (stage.polling_policy) {
+        kind = "Polling Policy";
+        icon = "↻";
+      }
+
+      if (stage.python_action) {
+        detailsHtml += `
           <div><span class="text-slate-400">Action ID:</span> <span class="font-mono text-emerald-400 font-bold">${escapeHtml(stage.python_action.action_id)}</span></div>
         `;
         if (stage.python_action.static_kwargs) {
@@ -909,23 +989,23 @@
             </div>
           `;
         }
-      } else if (stage.operator_action) {
-        kind = "Operator Action";
-        icon = "👤";
-        detailsHtml = `
-          <div class="mt-1.5"><span class="text-slate-400 font-semibold">Instructions:</span> <div class="bg-slate-900 p-2 rounded text-amber-200 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(stage.operator_action.instructions || "None")}</div></div>
-          <div class="mt-1.5"><span class="text-slate-400">Output Namespace:</span> <span class="font-mono text-sky-300">payload.outputs.${escapeHtml(stage.name)}</span></div>
-          ${stage.operator_action.json_schema ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">Payload Schema:</span> <div class="bg-slate-900 p-2 rounded text-sky-200 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(stage.operator_action.json_schema)}</div></div>` : ''}
-        `;
       }
 
       if (stage.polling_policy) {
+        const pollDivider = detailsHtml ? "mt-2 pt-2 border-t border-slate-800" : "";
+        const tickAction = stage.polling_policy.poll_tick_action;
+        const tickActionId = tickAction && tickAction.action_id;
+        const pollTimeout = stage.polling_policy.timeout_seconds;
+        const pollTimeoutText = pollTimeout === 0 ? "disabled (0s)" : `${escapeHtml(pollTimeout ?? 3600)}s`;
         detailsHtml += `
-          <div class="mt-2 pt-2 border-t border-slate-800">
+          <div class="${pollDivider}">
             <span class="text-sky-400 font-bold">↻ Polling Policy:</span>
             <div class="text-[10px] space-y-0.5 mt-1 text-slate-300">
+              ${tickActionId ? `<div>Poll Tick Action: <span class="font-mono text-sky-300 font-bold">${escapeHtml(tickActionId)}</span></div>` : ''}
+              ${tickAction && tickAction.static_kwargs ? `<div class="mt-1"><span class="text-slate-400 font-semibold">Static Kwargs:</span><pre class="bg-slate-900 p-2 rounded text-[10px] text-slate-300 font-mono mt-1 overflow-x-auto">${escapeHtml(JSON.stringify(tickAction.static_kwargs, null, 2))}</pre></div>` : ''}
               <div>Condition: <code class="text-amber-300 font-mono">${escapeHtml(stage.polling_policy.condition || "None")}</code></div>
-              <div>Interval: ${escapeHtml(stage.polling_policy.interval_seconds ?? 30)}s | Timeout: ${escapeHtml(stage.polling_policy.timeout_seconds ?? 3600)}s</div>
+              <div>Interval: ${escapeHtml(stage.polling_policy.interval_seconds ?? 30)}s | Timeout: ${pollTimeoutText}${stage.polling_policy.max_attempts ? ` | Max Attempts: ${escapeHtml(stage.polling_policy.max_attempts)}` : ''}</div>
+              ${stage.polling_policy.waiting_instructions ? `<div class="mt-1">Waiting Instructions: <div class="bg-slate-900 p-2 rounded text-sky-200 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(stage.polling_policy.waiting_instructions)}</div></div>` : ''}
             </div>
           </div>
         `;
@@ -983,10 +1063,26 @@
       if (stamps.length > 0) {
         stampBox.classList.remove("hidden");
         const s = stamps[stamps.length - 1];
-        stampMsg.textContent = `[${s.timestamp || "N/A"}] Status: ${s.status}\n${s.message || "No execution message."}`;
+        const sDisplay = getDisplayStatus(s);
+        const sLabel = INSPECTOR_STATUS_LABELS.get(sDisplay) || sDisplay || "UNKNOWN";
+        stampMsg.textContent = `[${s.timestamp || "N/A"}] Status: ${sLabel}\n${s.message || "No execution message."}`;
       } else {
         stampBox.classList.add("hidden");
       }
+    }
+
+    function formatDuration(deltaMs) {
+      if (deltaMs < 1000) return `${(deltaMs / 1000).toFixed(2)}s`;
+      const totalTenths = Math.round(deltaMs / 100);
+      if (totalTenths < 600) return `${(totalTenths / 10).toFixed(1)}s`;
+      if (totalTenths >= 36000) {
+        const hrs = Math.floor(totalTenths / 36000);
+        const mins = Math.floor((totalTenths % 36000) / 600);
+        return `${hrs}h ${mins}m`;
+      }
+      const mins = Math.floor(totalTenths / 600);
+      const secs = ((totalTenths % 600) / 10).toFixed(1);
+      return `${mins}m ${secs}s`;
     }
 
     function renderTimeline() {
@@ -997,31 +1093,57 @@
         return;
       }
 
+      const lastStartMs = new Map();
       PASSPORT_DATA.stamps.forEach((stamp, index) => {
         const item = document.createElement("div");
         item.className = "flex gap-3 items-start";
-        const fallback = {
-          COMPLETED: "Executed successfully.",
-          PENDING: "Started.",
-          PAUSED: "Paused.",
-          WAITING: "Polling yielded.",
-          REJECTED: "Rejected.",
-          BLOCKED: "Blocked by upstream failure.",
-          FAILED: "Failed.",
-          SKIPPED: "Skipped.",
-        }[stamp.status] || stamp.status || "";
+        const displayStatus = getDisplayStatus(stamp);
+        const safeStatus = escapeHtml(displayStatus);
+        const statusLabel = CARD_BADGE_LABELS.get(displayStatus) || safeStatus || "PENDING";
+        const tsMs = stamp.timestamp ? Date.parse(stamp.timestamp) : NaN;
+        let durationSuffix = "";
+        if (displayStatus === "PENDING" && !Number.isNaN(tsMs)) {
+          lastStartMs.set(stamp.stage_name, tsMs);
+        } else if (
+          ["COMPLETED", "FAILED", "REJECTED", "PAUSED", "WAITING"].includes(displayStatus) &&
+          !Number.isNaN(tsMs) &&
+          lastStartMs.has(stamp.stage_name)
+        ) {
+          const deltaMs = tsMs - lastStartMs.get(stamp.stage_name);
+          if (deltaMs >= 0) {
+            durationSuffix = ` (took ${formatDuration(deltaMs)})`;
+          }
+          lastStartMs.delete(stamp.stage_name);
+        } else {
+          lastStartMs.delete(stamp.stage_name);
+        }
+
+        const fallback = TIMELINE_FALLBACKS.get(displayStatus) || displayStatus || "";
         // First line only; the inspector shows the full message with breaks.
-        const firstLine = (stamp.message || fallback).split("\n")[0];
+        const rawMsg = stamp.message || "";
+        let firstLine = (rawMsg || fallback).split("\n")[0];
+        if (displayStatus === "FAILED" || displayStatus === "REJECTED") {
+          if (/(?:^|\n)Rollback executed successfully/.test(rawMsg) && !firstLine.includes("rolled back")) {
+            firstLine = `${firstLine} · rolled back`;
+          } else if (/(?:^|\n)Rollback action '[^']+' failed:/.test(rawMsg) && !firstLine.includes("rollback FAILED")) {
+            firstLine = `${firstLine} · rollback FAILED`;
+          } else if (/(?:^|\n)Rollback '[^']+' skipped:/.test(rawMsg) && !firstLine.includes("rollback SKIPPED")) {
+            firstLine = `${firstLine} · rollback SKIPPED`;
+          }
+        }
 
         item.innerHTML = `
           <div class="flex flex-col items-center">
-            <span class="status-dot w-3 h-3 rounded-full mt-1" data-status="${escapeHtml(stamp.status || "")}"></span>
+            <span class="status-dot w-3 h-3 rounded-full mt-1" data-status="${safeStatus}"></span>
             ${index < PASSPORT_DATA.stamps.length - 1 ? '<span class="w-0.5 h-12 bg-slate-800"></span>' : ''}
           </div>
           <div class="flex-1 bg-[var(--app-card,#131b2e)] border border-[var(--app-border,#334155)] rounded-2xl p-3.5 shadow-sm">
-            <div class="flex items-center justify-between">
-              <span class="font-bold text-xs text-[var(--app-foreground,#f1f5f9)] font-mono">${escapeHtml(stamp.stage_name)}</span>
-              <span class="text-[10px] font-mono text-[var(--app-muted-foreground,#94a3b8)]">${escapeHtml(stamp.timestamp || "")}</span>
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="font-bold text-xs text-[var(--app-foreground,#f1f5f9)] font-mono">${escapeHtml(stamp.stage_name)}</span>
+                <span class="status-badge text-[9px] px-1.5 py-0.5 rounded font-mono" data-status="${safeStatus}">${statusLabel}</span>
+              </div>
+              <span class="text-[10px] font-mono text-[var(--app-muted-foreground,#94a3b8)]">${escapeHtml(stamp.timestamp || "")}${escapeHtml(durationSuffix)}</span>
             </div>
             <div class="text-xs text-slate-300 mt-1 leading-relaxed">${escapeHtml(firstLine)}</div>
           </div>
@@ -1056,24 +1178,42 @@
       if (zoomBadge) zoomBadge.textContent = `${Math.round(currentScale * 100)}%`;
     }
 
+    function getAvailableGraphWidth(vpWidth) {
+      const drawer = document.getElementById("inspector-drawer");
+      const drawerW = (inspectorVisible && drawer && drawer.offsetWidth && vpWidth > drawer.offsetWidth + 160)
+        ? drawer.offsetWidth
+        : 0;
+      return vpWidth - drawerW;
+    }
+
     function focusStart() {
       const viewport = document.getElementById("view-graph");
       const vpWidth = (viewport && viewport.clientWidth) ? viewport.clientWidth : 800;
+      const vpHeight = (viewport && viewport.clientHeight) ? viewport.clientHeight : 600;
+      const availWidth = getAvailableGraphWidth(vpWidth);
       currentScale = 0.9;
 
-      let firstRoot = null;
-      for (const [name, pos] of nodePositions) {
+      const roots = [];
+      for (const [, pos] of nodePositions) {
         if (!pos.stage.run_after || pos.stage.run_after.length === 0) {
-          firstRoot = pos;
-          break;
+          roots.push(pos);
         }
       }
 
-      if (firstRoot) {
-        panX = (vpWidth - 280 * currentScale) / 2 - firstRoot.x * currentScale;
-        panY = 30;
+      if (roots.length > 0) {
+        const rootMinX = Math.min(...roots.map(r => r.x));
+        const rootMaxX = Math.max(...roots.map(r => r.x + 280));
+        const rootMinY = Math.min(...roots.map(r => r.y));
+        const rootMaxY = Math.max(...roots.map(r => r.y + 88));
+        if (layoutOrientation === 'LR') {
+          panX = 30 - rootMinX * currentScale;
+          panY = (vpHeight - (rootMaxY - rootMinY) * currentScale) / 2 - rootMinY * currentScale;
+        } else {
+          panX = (availWidth - (rootMaxX - rootMinX) * currentScale) / 2 - rootMinX * currentScale;
+          panY = 30 - rootMinY * currentScale;
+        }
       } else {
-        panX = (vpWidth - 280 * currentScale) / 2;
+        panX = (availWidth - 280 * currentScale) / 2;
         panY = 30;
       }
       updateTransform();
@@ -1083,16 +1223,16 @@
       const viewport = document.getElementById("view-graph");
       const vpWidth = (viewport && viewport.clientWidth) ? viewport.clientWidth : 800;
       const vpHeight = (viewport && viewport.clientHeight) ? viewport.clientHeight : 600;
+      const availWidth = getAvailableGraphWidth(vpWidth);
 
-      const graphWidth = Math.max(graphBounds.maxX - graphBounds.minX, 300);
-      const graphHeight = Math.max(graphBounds.maxY - graphBounds.minY, 300);
-
-      const scaleX = (vpWidth - 60) / graphWidth;
-      const scaleY = (vpHeight - 60) / graphHeight;
+      const actualW = Math.max(graphBounds.maxX - graphBounds.minX, 1);
+      const actualH = Math.max(graphBounds.maxY - graphBounds.minY, 1);
+      const scaleX = (availWidth - 60) / Math.max(actualW, 300);
+      const scaleY = (vpHeight - 60) / Math.max(actualH, 300);
       currentScale = Math.min(Math.max(Math.min(scaleX, scaleY), 0.1), 1.0);
 
-      panX = (vpWidth - graphWidth * currentScale) / 2 - graphBounds.minX * currentScale;
-      panY = (vpHeight - graphHeight * currentScale) / 2 - graphBounds.minY * currentScale;
+      panX = (availWidth - actualW * currentScale) / 2 - graphBounds.minX * currentScale;
+      panY = (vpHeight - actualH * currentScale) / 2 - graphBounds.minY * currentScale;
 
       updateTransform();
     }
@@ -1159,7 +1299,7 @@
         clearTimeout(resizeTimeout);
         resizeTimeout = setTimeout(() => {
           if (document.getElementById("view-graph") && !selectedStageName) {
-            focusStart();
+            fitView();
           }
         }, 150);
       });
@@ -1184,10 +1324,12 @@
 
         let matchesSearch = s.name.toLowerCase().includes(searchQuery) ||
           (s.description && s.description.toLowerCase().includes(searchQuery)) ||
-          (s.python_action && s.python_action.action_id.toLowerCase().includes(searchQuery));
+          (s.python_action && s.python_action.action_id && s.python_action.action_id.toLowerCase().includes(searchQuery)) ||
+          (s.polling_policy && s.polling_policy.poll_tick_action && s.polling_policy.poll_tick_action.action_id &&
+            s.polling_policy.poll_tick_action.action_id.toLowerCase().includes(searchQuery));
 
         let matchesType = true;
-        if (typeFilter === "python_action") matchesType = !!s.python_action;
+        if (typeFilter === "python_action") matchesType = !!s.python_action && !s.polling_policy;
         else if (typeFilter === "operator_action") matchesType = !!s.operator_action;
         else if (typeFilter === "polling_policy") matchesType = !!s.polling_policy;
 
@@ -1198,8 +1340,14 @@
           node.style.display = "none";
         }
       });
+      const visibleEdgeTargets = new Set();
       document.querySelectorAll("#edges-group [data-source]").forEach(el => {
         const show = visibleStages.has(el.dataset.source) && visibleStages.has(el.dataset.target);
+        el.style.display = show ? "" : "none";
+        if (show) visibleEdgeTargets.add(el.dataset.target);
+      });
+      document.querySelectorAll("#edges-group [data-run-if-target]").forEach(el => {
+        const show = visibleEdgeTargets.has(el.dataset.runIfTarget);
         el.style.display = show ? "" : "none";
       });
     }

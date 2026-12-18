@@ -190,6 +190,67 @@ def resume_note(json_schema: Any) -> str:
   )
 
 
+MAX_CONCURRENCY_LIMIT = 64
+
+
+def effective_max_concurrency(
+    lightflow: schema.Lightflow,
+    override: Optional[int] = None,
+) -> int:
+  """Resolves and validates `max_concurrency` from override or manifest."""
+  if (
+      lightflow.HasField("max_concurrency")
+      and lightflow.max_concurrency is not None
+  ):
+    manifest_mc: Any = lightflow.max_concurrency
+    if (
+        isinstance(manifest_mc, bool)
+        or not isinstance(manifest_mc, int)
+        or not (1 <= manifest_mc <= MAX_CONCURRENCY_LIMIT)
+    ):
+      raise EngineError(
+          "Workflow max_concurrency must be between 1 and"
+          f" {MAX_CONCURRENCY_LIMIT}, got {manifest_mc}."
+      )
+  else:
+    manifest_mc = 1
+
+  if override is None:
+    return manifest_mc
+
+  if (
+      isinstance(override, bool)
+      or not isinstance(override, int)
+      or not (1 <= override <= MAX_CONCURRENCY_LIMIT)
+  ):
+    raise EngineError(
+        "max_concurrency override must be between 1 and"
+        f" {MAX_CONCURRENCY_LIMIT}, got {override}."
+    )
+  if override > manifest_mc:
+    if manifest_mc <= 1:
+      raise EngineError(
+          f"Cannot raise max_concurrency to {override} on sequential workflow"
+          f" '{lightflow.name}' (manifest max_concurrency=1). Parallel"
+          " execution isolates stage outputs under `payload.outputs.<stage>`"
+          " (never top-level `payload.<key>`); set `max_concurrency` and"
+          " `strict_expressions: true` in the manifest to opt in."
+      )
+    raise EngineError(
+        f"Cannot raise max_concurrency to {override} above manifest ceiling"
+        f" max_concurrency={manifest_mc} on workflow '{lightflow.name}'. CLI"
+        f" `--max_concurrency` can only throttle down (1..{manifest_mc});"
+        " raise `max_concurrency` in the manifest if higher parallelism is"
+        " safe."
+    )
+  return override
+
+
+def is_outputs_only_lightflow(lightflow: schema.Lightflow) -> bool:
+  """True when `lightflow` opts into parallel outputs-only payload mode."""
+  return effective_max_concurrency(lightflow) > 1
+
+
 class CompilerMixin:
   """Mixin providing DAG validation, expression checking, and compilation."""
 
@@ -198,10 +259,16 @@ class CompilerMixin:
   _action_imports: dict[str, str]
   _stages_by_name: dict[str, schema.Stage]
   _top_level_keys_read: set[str]
+  _ancestors_by_stage: Optional[dict[str, set[str]]]
+  _compiled_order: Optional[list[str]]
+
+  def is_outputs_only_mode(self) -> bool:
+    """True when the manifest declares `max_concurrency > 1`."""
+    return is_outputs_only_lightflow(self.lightflow)
 
   @property
   def top_level_keys_read(self) -> frozenset[str]:
-    """Top-level keys read by an expression (`payload.<key>`), per `compile()`."""
+    """Top-level keys read by expressions (`payload.<key>` and optional checks like `has()`/`in`), per `compile()`."""
     return frozenset(self._top_level_keys_read)
 
   @property
@@ -527,11 +594,57 @@ class CompilerMixin:
             f" 86400, got {stage.timeout_seconds}."
         )
 
+  def _build_topological_sorter(self) -> graphlib.TopologicalSorter[str]:
+    """Builds a fresh `TopologicalSorter` over the workflow DAG."""
+    ts: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
+    for stage in self.workflow.stages:
+      ts.add(stage.name, *stage.run_after)
+    return ts
+
+  def _compute_ancestors_by_stage(self) -> dict[str, set[str]]:
+    """Computes transitive `run_after` ancestors for every stage."""
+    direct_parents = {
+        stage.name: set(stage.run_after) for stage in self.workflow.stages
+    }
+    ancestors_by_stage: dict[str, set[str]] = {}
+    for stage in self.workflow.stages:
+      visited: set[str] = set()
+      stack = list(direct_parents.get(stage.name, ()))
+      while stack:
+        parent = stack.pop()
+        if parent not in visited:
+          visited.add(parent)
+          stack.extend(direct_parents.get(parent, ()))
+      ancestors_by_stage[stage.name] = visited
+    return ancestors_by_stage
+
+  def get_ancestors(self, stage_name: str) -> frozenset[str]:
+    """Returns transitive `run_after` ancestors of `stage_name`."""
+    if self._ancestors_by_stage is None:
+      self._ancestors_by_stage = self._compute_ancestors_by_stage()
+    return frozenset(self._ancestors_by_stage.get(stage_name, ()))
+
+  def _ensure_compiled(self) -> list[str]:
+    """Compiles the workflow on first use so DAG metadata is populated."""
+    if self._compiled_order is None:
+      return self.compile()
+    return list(self._compiled_order)
+
   def compile(self) -> list[str]:
     """Sorts the workflow stages topologically and returns execution order."""
     self._validate_actions_and_stage_names()
+    manifest_mc = effective_max_concurrency(self.lightflow)
+    if manifest_mc > 1 and not self._strict_expressions:
+      raise EngineError(
+          f"Workflow '{self.lightflow.name}' sets"
+          f" max_concurrency={manifest_mc} without `strict_expressions: true`."
+          " Parallel workflows store stage outputs only under"
+          " `payload.outputs.<stage>` and require `strict_expressions: true` so"
+          " accidental top-level `payload.<key>` reads fail loudly instead of"
+          " silently evaluating to null."
+      )
 
-    ts = graphlib.TopologicalSorter()
+    ts: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
     parsed_expressions: dict[
         str, list[tuple[str, Optional[ast.Expression]]]
     ] = {}
@@ -548,7 +661,10 @@ class CompilerMixin:
     self._top_level_keys_read = set()
     for trees in parsed_expressions.values():
       for _, tree in trees:
-        self._top_level_keys_read.update(extract_top_level_payload_refs(tree))
+        self._top_level_keys_read.update(
+            extract_top_level_payload_refs(tree, include_optional=True)
+        )
+    self._compiled_order = list(execution_order)
     return execution_order
 
   def _validate_payload_output_dependencies(
@@ -556,24 +672,15 @@ class CompilerMixin:
       parsed_expressions: dict[str, list[tuple[str, Optional[ast.Expression]]]],
   ) -> None:
     """Validates `payload.outputs.<stage>` references against `run_after`."""
-    direct_parents = {
-        stage.name: set(stage.run_after) for stage in self.workflow.stages
-    }
-    ancestors_by_stage: dict[str, set[str]] = {}
-    for stage in self.workflow.stages:
-      visited: set[str] = set()
-      stack = list(direct_parents.get(stage.name, ()))
-      while stack:
-        parent = stack.pop()
-        if parent not in visited:
-          visited.add(parent)
-          stack.extend(direct_parents.get(parent, ()))
-      ancestors_by_stage[stage.name] = visited
+    ancestors_by_stage = self._compute_ancestors_by_stage()
+    self._ancestors_by_stage = ancestors_by_stage
+    outputs_only = self.is_outputs_only_mode()
 
     for stage in self.workflow.stages:
       ancestors = ancestors_by_stage.get(stage.name, set())
       for field_label, tree in parsed_expressions.get(stage.name, ()):
-        for ref_stage in extract_payload_output_stage_refs(tree):
+        output_refs = extract_payload_output_stage_refs(tree)
+        for ref_stage in output_refs:
           if ref_stage not in self._stages_by_name:
             raise EngineError(
                 f"Stage '{stage.name}' ({field_label}) references"
@@ -594,3 +701,25 @@ class CompilerMixin:
                 f" 'payload.outputs.{ref_stage}', but '{ref_stage}' is not an"
                 " upstream dependency in `run_after`."
             )
+        if outputs_only and field_label == "polling_policy.condition":
+          top_refs = extract_top_level_payload_refs(tree, include_optional=True)
+          if stage.name not in output_refs:
+            if top_refs:
+              raise EngineError(
+                  f"Stage '{stage.name}' (polling_policy.condition) reads"
+                  f" top-level payload key(s) {sorted(top_refs)!r} without"
+                  f" referencing 'payload.outputs.{stage.name}'. Under"
+                  " max_concurrency > 1, polling ticks write only to"
+                  " `payload.outputs.<stage>`, so top-level keys never change"
+                  " between ticks and this poll would wait until timeout. Use"
+                  f" `payload.outputs.{stage.name}.<key>` instead."
+              )
+            if output_refs:
+              raise EngineError(
+                  f"Stage '{stage.name}' (polling_policy.condition) reads only"
+                  f" upstream stage output(s) {sorted(output_refs)!r} without"
+                  f" referencing 'payload.outputs.{stage.name}'. Upstream"
+                  " stage outputs never change between polling ticks, so this"
+                  " poll cannot converge. Reference"
+                  f" `payload.outputs.{stage.name}.<key>` instead."
+              )

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import copy
 import html
 import json
 import re
@@ -68,10 +69,13 @@ def generate_status_mermaid(
     msg = stage_messages.get(name, "")
     rollback_suffix = ""
     if passport is not None and status in ("FAILED", "REJECTED"):
-      if "Rollback executed successfully" in msg:
+      rb_outcome = state.rollback_outcome(msg)
+      if rb_outcome == "rolled_back":
         rollback_suffix = " [rolled back]"
-      elif "Rollback action " in msg and " failed:" in msg:
+      elif rb_outcome == "failed":
         rollback_suffix = " [rollback failed]"
+      elif rb_outcome == "skipped":
+        rollback_suffix = " [rollback skipped]"
 
     if stage.HasField("python_action") and stage.python_action:
       node_str = (
@@ -260,11 +264,8 @@ def _print_not_simulated_note(
     runner: Any,
 ) -> None:
   """Explains in a dry-run trace why a stage produced no simulated output."""
-  upstream = sorted(
-      u
-      for u in unsimulated_stages
-      if u != stage_name and stage_name in runner.get_downstream_dependents(u)
-  )
+  ancestors = runner.get_ancestors(stage_name)
+  upstream = sorted(u for u in unsimulated_stages if u in ancestors)
   if upstream:
     note = f"awaits outputs of: {', '.join(upstream)}"
   else:
@@ -279,6 +280,7 @@ def run_dry_run(
     *,
     payload_file: Optional[str] = None,
     workflow: Optional[str] = None,
+    max_concurrency: Optional[int | str] = None,
 ) -> None:
   """Traces the DAG without side effects and reports what would happen.
 
@@ -301,13 +303,21 @@ def run_dry_run(
     log_id: Optional; only used to render concrete `resume` commands.
     payload_file: Path to a JSON file with the seed payload.
     workflow: Deprecated alias for `lightflow`.
+    max_concurrency: Optional override for the manifest's `max_concurrency`.
 
   Raises:
     state.LightflowRunFailedError: At least one stage would fail at runtime
       (the trace is printed first; exit 1).
     engine.EngineError: The manifest does not compile.
-    ValueError: The manifest path does not exist or the payload is invalid.
+    ValueError: The manifest path does not exist, the payload is invalid, or
+      `max_concurrency` override is out of range.
   """
+  parsed_mc = state._parse_bounded_int_flag(
+      "--max_concurrency",
+      max_concurrency,
+      min_value=1,
+      max_value=engine.MAX_CONCURRENCY_LIMIT,
+  )
   effective_payload = state._resolve_payload_input(payload, payload_file)
   resolved_lightflow = lightflow or workflow
   if not resolved_lightflow:
@@ -323,10 +333,12 @@ def run_dry_run(
       effective_payload, context_label="--payload", allow_outputs=True
   )
   current_payload = engine.normalize_struct_numbers(dict(initial_payload))
+  initial_base = copy.deepcopy(current_payload)
 
   print(f"=== DRY RUN: {workflow_proto.name} ===")
   shown = engine.redact_payload(current_payload, workflow_proto.secret_keys)
   print(f"Initial Payload: {json.dumps(shown, default=str)}\n")
+  current_payload.setdefault("operator", state._current_operator())
 
   preview_log_id = str(log_id).strip() if log_id else "<log_id>"
   runner = engine.LightflowEngine(
@@ -338,7 +350,21 @@ def run_dry_run(
     ordered_stages = runner.compile()
   except Exception as e:
     raise engine.EngineError(f"Compilation Error: {e}") from e
+  manifest_mc = engine.effective_max_concurrency(workflow_proto)
+  mc = engine.effective_max_concurrency(workflow_proto, parsed_mc)
+  outputs_only = manifest_mc > 1
 
+  if outputs_only:
+    override_note = (
+        f" (overriding manifest max_concurrency={manifest_mc})"
+        if parsed_mc is not None and mc != manifest_mc
+        else ""
+    )
+    print(
+        f"Concurrency: max_concurrency={mc}{override_note}"
+        " (outputs-only mode: stage outputs live under"
+        " payload.outputs.<stage>)\n"
+    )
   print("Simulated Execution Trace:")
   referenced_actions: set[str] = set()
   for st in workflow_proto.stages:
@@ -363,6 +389,110 @@ def run_dry_run(
   seed_keys: dict[str, list[str]] = {}  # key -> stages that need it
   sim_passport = schema.Passport()
   unsimulated_stages: set[str] = set()
+
+  def _inspect_dry_run_expr(
+      stage_name: str,
+      expr: str,
+      snap: dict[str, Any],
+      *,
+      include_self_unsim: bool = False,
+      record_seed: bool = True,
+  ) -> tuple[str, Any, str]:
+    """Evaluates, defers, or flags a dry-run CEL expression."""
+    output_refs: list[str] = []
+    top_refs: list[str] = []
+    if isinstance(expr, str):
+      try:
+        expr_ast = engine.parse_expression(expr)
+        output_refs = engine.extract_payload_output_stage_refs(expr_ast)
+        top_refs = engine.extract_top_level_payload_refs(expr_ast)
+      except Exception:  # pylint: disable=broad-exception-caught
+        output_refs = []
+    outputs_ns = snap.get(engine.STAGE_OUTPUTS_KEY)
+    missing_refs = [
+        ref
+        for ref in output_refs
+        if ref in unsimulated_stages
+        and (not isinstance(outputs_ns, dict) or ref not in outputs_ns)
+    ]
+    missing_seed = [k for k in top_refs if k not in snap]
+    if outputs_only:
+      # Keys present in ancestor `payload.outputs` are not `--payload` seeds;
+      # let `evaluate_cel(..., strict=True)` run so guarded reads evaluate
+      # cleanly and unguarded flat reads fail with the real runtime hint.
+      missing_seed = [
+          k for k in missing_seed if not engine.find_output_locations(snap, k)
+      ]
+    if missing_refs:
+      also = ""
+      if missing_seed:
+        also = f"; --payload keys: {', '.join(missing_seed)}"
+        if record_seed:
+          for k in missing_seed:
+            seed_keys.setdefault(k, []).append(stage_name)
+      return (
+          "deferred",
+          None,
+          f"awaits outputs of: {', '.join(missing_refs)}{also}",
+      )
+    if missing_seed:
+      if outputs_only:
+        upstream: list[str] = []
+      else:
+        ancestors = runner.get_ancestors(stage_name)
+        upstream = sorted(
+            u
+            for u in unsimulated_stages
+            if (include_self_unsim and u == stage_name) or u in ancestors
+        )
+      if upstream:
+        source = (
+            f"payload keys {', '.join(missing_seed)} from"
+            f" {', '.join(upstream)} or --payload"
+        )
+      else:
+        source = f"--payload keys: {', '.join(missing_seed)}"
+      if record_seed:
+        for k in missing_seed:
+          seed_keys.setdefault(k, []).append(stage_name)
+      return "deferred", None, f"awaits {source}"
+    try:
+      val = engine.evaluate_cel(
+          expr,
+          snap,
+          strict=bool(workflow_proto.strict_expressions),
+      )
+      return "ok", val, ""
+    # User-authored CEL can raise varied runtime errors (TypeError, KeyError,
+    # ZeroDivisionError, MissingFieldError); defer or report cleanly instead of
+    # aborting dry-run.
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      ancestors = runner.get_ancestors(stage_name)
+      has_unsimulated = not outputs_only and (
+          (include_self_unsim and stage_name in unsimulated_stages)
+          or any(u in ancestors for u in unsimulated_stages)
+      )
+      shown_err = engine.redact_text(
+          str(e), current_payload, workflow_proto.secret_keys
+      )
+      if _is_deferrable_dry_run_eval_error(e, output_refs, has_unsimulated):
+        return "deferred", None, shown_err
+      return "failed", shown_err, ""
+
+  def _record_would_fail(
+      stage_name: str, err_msg: str = "", *, mark_unsimulated: bool = False
+  ) -> None:
+    if err_msg:
+      print(f"    ❌ {err_msg}")
+    print("  Status: [WOULD FAIL] ❌\n")
+    counts["would_fail"] += 1
+    would_fail_stages.append(stage_name)
+    if mark_unsimulated:
+      unsimulated_stages.add(stage_name)
+    failed_stamp = sim_passport.stamps.add()
+    failed_stamp.stage_name = stage_name
+    failed_stamp.status = schema.StampStatus.FAILED
+
   for stage_name in ordered_stages:
     stage_proto = runner.get_stage(stage_name)
     if not stage_proto:
@@ -408,101 +538,31 @@ def run_dry_run(
         sim_stamp.status = target_status
         continue
 
+    stage_input = runner.stage_payload_view(current_payload, stage_name)
     should_run = True
     would_fail = False
     if stage_proto.run_if:
-      output_refs: list[str] = []
-      top_refs: list[str] = []
-      if isinstance(stage_proto.run_if, str):
-        try:
-          ast_tree = engine.parse_expression(stage_proto.run_if)
-          output_refs = engine.extract_payload_output_stage_refs(ast_tree)
-          top_refs = engine.extract_top_level_payload_refs(ast_tree)
-        except Exception:  # pylint: disable=broad-exception-caught
-          output_refs = []
-      outputs_ns = current_payload.get(engine.STAGE_OUTPUTS_KEY)
-      missing_refs = [
-          ref
-          for ref in output_refs
-          if ref in unsimulated_stages
-          and (not isinstance(outputs_ns, dict) or ref not in outputs_ns)
-      ]
-      missing_seed = [k for k in top_refs if k not in current_payload]
-      if missing_refs:
-        also = ""
-        if missing_seed:
-          also = f"; --payload keys: {', '.join(missing_seed)}"
-          for k in missing_seed:
-            seed_keys.setdefault(k, []).append(stage_name)
+      run_kind, run_val, run_reason = _inspect_dry_run_expr(
+          stage_name, stage_proto.run_if, stage_input
+      )
+      if run_kind == "failed":
+        print(f"  Condition evaluation failed: {run_val}")
+        would_fail = True
+      elif run_kind == "deferred":
         print(
             f"  Condition '{stage_proto.run_if}' -> [DEFERRED TO RUNTIME"
-            f" (awaits outputs of: {', '.join(missing_refs)}{also})]"
-        )
-        deferred_stages.add(stage_name)
-        should_run = True
-      elif missing_seed:
-        # The branch reads top-level keys that nothing has set yet. Either
-        # an unsimulated upstream stage will populate them at runtime, or
-        # they must come from --payload; either way, trace through rather
-        # than pruning the rest of the DAG on a guess.
-        upstream = sorted(
-            u
-            for u in unsimulated_stages
-            if stage_name in runner.get_downstream_dependents(u)
-        )
-        if upstream:
-          source = (
-              f"payload keys {', '.join(missing_seed)} from"
-              f" {', '.join(upstream)} or --payload"
-          )
-        else:
-          source = f"--payload keys: {', '.join(missing_seed)}"
-        for k in missing_seed:
-          seed_keys.setdefault(k, []).append(stage_name)
-        print(
-            f"  Condition '{stage_proto.run_if}' -> [DEFERRED TO RUNTIME"
-            f" (awaits {source})]"
+            f" ({run_reason})]"
         )
         deferred_stages.add(stage_name)
         should_run = True
       else:
-        try:
-          should_run = engine.evaluate_cel(
-              stage_proto.run_if,
-              current_payload,
-              strict=bool(workflow_proto.strict_expressions),
-          )
-          print(f"  Condition '{stage_proto.run_if}' -> {should_run}")
-        except engine.EngineError as e:
-          has_unsimulated_ancestor = any(
-              stage_name in runner.get_downstream_dependents(u)
-              for u in unsimulated_stages
-          )
-          shown_err = engine.redact_text(
-              str(e), current_payload, workflow_proto.secret_keys
-          )
-          if _is_deferrable_dry_run_eval_error(
-              e, output_refs, has_unsimulated_ancestor
-          ):
-            print(
-                f"  Condition '{stage_proto.run_if}' -> [DEFERRED TO RUNTIME"
-                f" ({shown_err})]"
-            )
-            deferred_stages.add(stage_name)
-            should_run = True
-          else:
-            print(f"  Condition evaluation failed: {shown_err}")
-            would_fail = True
+        should_run = run_val
+        print(f"  Condition '{stage_proto.run_if}' -> {should_run}")
 
     if would_fail:
       # At runtime this stage is stamped FAILED, not SKIPPED: say so, and
       # keep tracing so downstream collateral is visible too.
-      print("  Status: [WOULD FAIL] ❌\n")
-      counts["would_fail"] += 1
-      would_fail_stages.append(stage_name)
-      sim_stamp = sim_passport.stamps.add()
-      sim_stamp.stage_name = stage_name
-      sim_stamp.status = schema.StampStatus.FAILED
+      _record_would_fail(stage_name)
       continue
 
     if not should_run:
@@ -537,22 +597,27 @@ def run_dry_run(
         print(f"    Static Args: {static_args}")
       action_err = runner.validate_action_for_dry_run(target_action.action_id)
       if isinstance(action_err, str) and action_err:
-        print(f"    ❌ {action_err}")
-        print("  Status: [WOULD FAIL] ❌\n")
-        counts["would_fail"] += 1
-        would_fail_stages.append(stage_name)
-        unsimulated_stages.add(stage_name)
-        sim_stamp = sim_passport.stamps.add()
-        sim_stamp.stage_name = stage_name
-        sim_stamp.status = schema.StampStatus.FAILED
+        _record_would_fail(stage_name, action_err, mark_unsimulated=True)
         continue
+      is_polling_stage = bool(
+          stage_proto.HasField("polling_policy") and stage_proto.polling_policy
+      )
+      if is_polling_stage:
+        sim_input = runner.stage_payload_view(
+            current_payload, stage_name, include_self=True
+        )
+      else:
+        sim_input = stage_input
       simulated = runner.simulate_dry_run_action(
-          stage_name, target_action, current_payload
+          stage_name, target_action, sim_input
       )
       if isinstance(simulated, tuple) and len(simulated) == 2:
         sim_payload, sim_msg = simulated
-        collisions = engine.merge_stage_payload(
-            current_payload, stage_name, sim_payload
+        collisions = runner.apply_stage_result(
+            current_payload,
+            stage_name,
+            sim_payload,
+            replace=not is_polling_stage,
         )
         shown_msg = engine.redact_text(
             sim_msg, current_payload, workflow_proto.secret_keys
@@ -572,205 +637,122 @@ def run_dry_run(
         counts["not_simulated"] += 1
         if not runner.action_accepts_dry_run(target_action.action_id):
           not_simulated_pairs.append((stage_name, target_action.action_id))
-      if (
-          stage_proto.HasField("polling_policy")
-          and stage_proto.polling_policy
-          and stage_proto.polling_policy.waiting_instructions
-      ):
-        wait_expr = stage_proto.polling_policy.waiting_instructions
-        wait_refs: list[str] = []
-        wait_top_refs: list[str] = []
-        if isinstance(wait_expr, str):
-          try:
-            wait_ast = engine.parse_expression(wait_expr)
-            wait_refs = engine.extract_payload_output_stage_refs(wait_ast)
-            wait_top_refs = engine.extract_top_level_payload_refs(wait_ast)
-          except (SyntaxError, ValueError):
-            wait_refs = []
-        outputs_ns = current_payload.get(engine.STAGE_OUTPUTS_KEY)
-        missing_wait_refs = [
-            ref
-            for ref in wait_refs
-            if ref in unsimulated_stages
-            and (not isinstance(outputs_ns, dict) or ref not in outputs_ns)
-        ]
-        missing_wait_seed = [
-            k for k in wait_top_refs if k not in current_payload
-        ]
-        if missing_wait_refs:
-          also = ""
-          if missing_wait_seed:
-            also = f"; --payload keys: {', '.join(missing_wait_seed)}"
-            for k in missing_wait_seed:
-              seed_keys.setdefault(k, []).append(stage_name)
-          print(
-              "    Waiting Instructions: [DEFERRED TO RUNTIME (awaits outputs"
-              f" of: {', '.join(missing_wait_refs)}{also})]"
+      if is_polling_stage:
+        wait_input = runner.stage_payload_view(
+            current_payload, stage_name, include_self=True
+        )
+        poll_failed = False
+        poll_policy = stage_proto.polling_policy
+        assert poll_policy is not None
+        if poll_policy.condition:
+          cond_kind, cond_val, _ = _inspect_dry_run_expr(
+              stage_name,
+              poll_policy.condition,
+              wait_input,
+              include_self_unsim=True,
+              record_seed=False,
           )
-          deferred_stages.add(stage_name)
-        elif missing_wait_seed:
-          upstream = sorted(
-              u
-              for u in unsimulated_stages
-              if u == stage_name
-              or stage_name in runner.get_downstream_dependents(u)
-          )
-          if upstream:
-            source = (
-                f"payload keys {', '.join(missing_wait_seed)} from"
-                f" {', '.join(upstream)} or --payload"
+          if cond_kind == "failed":
+            print(f"    Poll Condition eval failed: {cond_val}")
+            print(
+                "    ❌ At runtime this polling stage would FAIL when"
+                " evaluating polling_policy.condition."
             )
+            poll_failed = True
+        if poll_policy.waiting_instructions:
+          wait_kind, wait_val, wait_reason = _inspect_dry_run_expr(
+              stage_name,
+              poll_policy.waiting_instructions,
+              wait_input,
+              include_self_unsim=True,
+          )
+          if wait_kind == "failed":
+            print(f"    Waiting Instructions eval failed: {wait_val}")
+            print(
+                "    ❌ At runtime this polling stage would FAIL when"
+                " evaluating waiting_instructions."
+            )
+            poll_failed = True
+          elif wait_kind == "deferred":
+            print(
+                "    Waiting Instructions: [DEFERRED TO RUNTIME"
+                f" ({wait_reason})]"
+            )
+            deferred_stages.add(stage_name)
           else:
-            source = f"--payload keys: {', '.join(missing_wait_seed)}"
-          for k in missing_wait_seed:
-            seed_keys.setdefault(k, []).append(stage_name)
-          print(
-              "    Waiting Instructions: [DEFERRED TO RUNTIME (awaits"
-              f" {source})]"
-          )
-          deferred_stages.add(stage_name)
-        else:
-          try:
-            wait_instr = engine.evaluate_cel(
-                wait_expr,
-                current_payload,
-                strict=bool(workflow_proto.strict_expressions),
-            )
             shown_wait = engine.redact_text(
-                str(wait_instr), current_payload, workflow_proto.secret_keys
+                str(wait_val), current_payload, workflow_proto.secret_keys
             )
             print(f"    Waiting Instructions: {shown_wait}")
-          # User-authored CEL can raise varied runtime errors (TypeError,
-          # KeyError, ZeroDivisionError, MissingFieldError); defer or report
-          # cleanly instead of aborting dry-run.
-          except Exception as e:  # pylint: disable=broad-exception-caught
-            has_unsimulated = stage_name in unsimulated_stages or any(
-                stage_name in runner.get_downstream_dependents(u)
-                for u in unsimulated_stages
-            )
-            shown_err = engine.redact_text(
-                str(e), current_payload, workflow_proto.secret_keys
-            )
-            if _is_deferrable_dry_run_eval_error(e, wait_refs, has_unsimulated):
-              print(
-                  "    Waiting Instructions: [DEFERRED TO RUNTIME"
-                  f" ({shown_err})]"
-              )
-              deferred_stages.add(stage_name)
-            else:
-              print(f"    Waiting Instructions eval failed: {shown_err}")
-              print(
-                  "    ❌ At runtime this polling stage would FAIL when"
-                  " evaluating waiting_instructions."
-              )
-              counts["would_fail"] += 1
-              would_fail_stages.append(stage_name)
+        if poll_failed:
+          _record_would_fail(stage_name)
+          continue
     elif (
         stage_proto.HasField("operator_action") and stage_proto.operator_action
     ):
       operator_action = stage_proto.operator_action
-      counts["gates"] += 1
-      instr_refs: list[str] = []
-      instr_top_refs: list[str] = []
-      if isinstance(operator_action.instructions, str):
-        try:
-          instr_ast = engine.parse_expression(operator_action.instructions)
-          instr_refs = engine.extract_payload_output_stage_refs(instr_ast)
-          instr_top_refs = engine.extract_top_level_payload_refs(instr_ast)
-        except Exception:  # pylint: disable=broad-exception-caught
-          instr_refs = []
-      outputs_ns = current_payload.get(engine.STAGE_OUTPUTS_KEY)
-      missing_instr_refs = [
-          ref
-          for ref in instr_refs
-          if ref in unsimulated_stages
-          and (not isinstance(outputs_ns, dict) or ref not in outputs_ns)
-      ]
-      missing_instr_seed = [
-          k for k in instr_top_refs if k not in current_payload
-      ]
-      if missing_instr_seed and not missing_instr_refs:
-        upstream = sorted(
-            u
-            for u in unsimulated_stages
-            if stage_name in runner.get_downstream_dependents(u)
-        )
-        if upstream:
-          source = (
-              f"payload keys {', '.join(missing_instr_seed)} from"
-              f" {', '.join(upstream)} or --payload"
-          )
-        else:
-          source = f"--payload keys: {', '.join(missing_instr_seed)}"
-        for k in missing_instr_seed:
-          seed_keys.setdefault(k, []).append(stage_name)
-        print("  Action: [SUSPEND] waits at operator_action")
-        print(f"    Instructions: [DEFERRED TO RUNTIME (awaits {source})]")
-        deferred_stages.add(stage_name)
-      elif missing_instr_refs:
-        also = ""
-        if missing_instr_seed:
-          also = f"; --payload keys: {', '.join(missing_instr_seed)}"
-          for k in missing_instr_seed:
-            seed_keys.setdefault(k, []).append(stage_name)
-        print("  Action: [SUSPEND] waits at operator_action")
-        print(
-            "    Instructions: [DEFERRED TO RUNTIME (awaits outputs of:"
-            f" {', '.join(missing_instr_refs)}{also})]"
-        )
-        deferred_stages.add(stage_name)
-      else:
-        try:
-          instructions = engine.evaluate_cel(
-              operator_action.instructions,
-              current_payload,
-              strict=bool(workflow_proto.strict_expressions),
-          )
-          print("  Action: [SUSPEND] waits at operator_action")
-          shown_instr = engine.redact_text(
-              str(instructions), current_payload, workflow_proto.secret_keys
-          )
-          print(f"    Instructions: {shown_instr}")
-        except Exception as e:  # pylint: disable=broad-exception-caught
-          has_unsimulated_ancestor = any(
-              stage_name in runner.get_downstream_dependents(u)
-              for u in unsimulated_stages
-          )
-          shown_err = engine.redact_text(
-              str(e), current_payload, workflow_proto.secret_keys
-          )
-          if _is_deferrable_dry_run_eval_error(
-              e, instr_refs, has_unsimulated_ancestor
-          ):
-            print("  Action: [SUSPEND] waits at operator_action")
-            print(f"    Instructions: [DEFERRED TO RUNTIME ({shown_err})]")
-            deferred_stages.add(stage_name)
-          else:
-            print(
-                "  Action: [SUSPEND] waits at operator_action (instructions"
-                f" eval failed: {shown_err})"
-            )
-            print("    ❌ At runtime this stage would FAIL before pausing.")
-            counts["would_fail"] += 1
-            would_fail_stages.append(stage_name)
-      print(
-          f"    Output Namespace: payload.outputs.{stage_name}"
-          " (and top-level payload)"
+      instr_failed = False
+      instr_kind, instr_val, instr_reason = _inspect_dry_run_expr(
+          stage_name, operator_action.instructions, stage_input
       )
+      if instr_kind == "failed":
+        print(
+            "  Action: [SUSPEND] waits at operator_action (instructions"
+            f" eval failed: {instr_val})"
+        )
+        print("    ❌ At runtime this stage would FAIL before pausing.")
+        instr_failed = True
+      elif instr_kind == "deferred":
+        print("  Action: [SUSPEND] waits at operator_action")
+        print(f"    Instructions: [DEFERRED TO RUNTIME ({instr_reason})]")
+        deferred_stages.add(stage_name)
+      elif not str(instr_val or "").strip():
+        print(
+            "  Action: [SUSPEND] waits at operator_action (instructions"
+            " evaluated to an empty or whitespace-only string)"
+        )
+        print("    ❌ At runtime this stage would FAIL before pausing.")
+        instr_failed = True
+      else:
+        print("  Action: [SUSPEND] waits at operator_action")
+        shown_instr = engine.redact_text(
+            str(instr_val), current_payload, workflow_proto.secret_keys
+        )
+        print(f"    Instructions: {shown_instr}")
+      if instr_failed:
+        _record_would_fail(stage_name, mark_unsimulated=True)
+        continue
+      if outputs_only:
+        print(f"    Output Namespace: payload.outputs.{stage_name}")
+      else:
+        print(
+            f"    Output Namespace: payload.outputs.{stage_name}"
+            " (and top-level payload)"
+        )
       if operator_action.json_schema:
         print(f"    Payload Schema: {operator_action.json_schema}")
       resume_command = runner.build_resume_command(stage_name, operator_action)
       if resume_command:
         print(f"    Resume With: {resume_command}")
       mock_gate = _synthesize_mock_gate_payload(operator_action)
-      existing_outputs = current_payload.get("outputs")
+      mock_gate.setdefault("operator", current_payload.get("operator", ""))
+      existing_outputs = initial_base.get(engine.STAGE_OUTPUTS_KEY)
       if isinstance(existing_outputs, dict) and isinstance(
           existing_outputs.get(stage_name), dict
       ):
         mock_gate.update(existing_outputs[stage_name])
-      for k, v in mock_gate.items():
-        current_payload.setdefault(k, v)
-      engine.record_stage_outputs(current_payload, stage_name, mock_gate)
+      counts["gates"] += 1
+      if outputs_only:
+        engine.record_stage_outputs(
+            current_payload, stage_name, mock_gate, replace=True
+        )
+      else:
+        # Preserve explicit `--payload` seeds while letting higher-order gates
+        # overwrite earlier stage values (matching runtime top-level rules).
+        for k, v in mock_gate.items():
+          if k != engine.STAGE_OUTPUTS_KEY and k not in initial_base:
+            current_payload[k] = copy.deepcopy(v)
+        engine.record_stage_outputs(current_payload, stage_name, mock_gate)
     sim_stamp = sim_passport.stamps.add()
     sim_stamp.stage_name = stage_name
     sim_stamp.status = schema.StampStatus.COMPLETED
@@ -794,7 +776,7 @@ def run_dry_run(
   if would_fail_stages:
     print(
         f"❌ Would fail at runtime: {', '.join(would_fail_stages)}. Fix the"
-        " expression(s) above before starting."
+        " issue(s) above before starting."
     )
     dry_fail = state.LightflowRunFailedError(
         f"Dry run: {len(would_fail_stages)} stage(s) would fail at runtime:"
@@ -812,11 +794,17 @@ def run_dry_run(
     for stages in seed_keys.values():
       needing.update(stages)
     needed_by = ", ".join(sorted(needing))
-    print(
-        "💡 Seed these keys to trace the deferred branches (skip any that an"
-        f" upstream stage sets at runtime): --payload='{seed}'  (needed by:"
-        f" {needed_by})"
-    )
+    if outputs_only:
+      print(
+          "💡 Seed these top-level --payload keys to trace the deferred"
+          f" branches: --payload='{seed}'  (needed by: {needed_by})"
+      )
+    else:
+      print(
+          "💡 Seed these keys to trace the deferred branches (skip any that an"
+          f" upstream stage sets at runtime): --payload='{seed}'  (needed by:"
+          f" {needed_by})"
+      )
   if deferred_stages and not_simulated_pairs:
     pairs = ", ".join(
         f"{stage} (action '{action_id}')"

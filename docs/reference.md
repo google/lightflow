@@ -17,7 +17,8 @@ This document covers the manifest schema, CEL-lite expression language, `passpor
 | `actions` | `list[ActionDefinition]` | No | Registry mapping `id` to `python_import` (`pkg.module.func` or manifest-relative `actions.func`). |
 | `stages` | `list[Stage]` | Yes | Ordered or DAG-linked stages to execute. |
 | `secret_keys` | `list[string]` | No | Payload keys (matched at any depth, including `outputs.<stage>.<key>`) whose values and string occurrences are scrubbed as `<redacted>` in console output, `status`, `dry_run`, and `visualizer.html`. |
-| `strict_expressions` | `bool` | No | When `true`, selecting a missing key in a `run_if`, `condition`, `instructions`, or `waiting_instructions` expression fails the stage (naming the closest key match) instead of returning `null`. Guard optional fields with `has()`. |
+| `strict_expressions` | `bool` | No | When `true`, selecting a missing key in a `run_if`, `condition`, `instructions`, or `waiting_instructions` expression fails the stage (naming the closest key match or pointing to `payload.outputs.<stage>.<key>`) instead of returning `null`. Guard optional fields with `has()`. Required when `max_concurrency > 1`. |
+| `max_concurrency` | `int` | No | Maximum independent DAG stages executed concurrently (`1`–`64`, default `1` for sequential execution). Values `> 1` require `strict_expressions: true`, schedule ready branches concurrently in one Python process (actions must be thread-safe) with serialized `Passport` commits, and enable **outputs-only isolation** (stages write only to `payload.outputs.<stage>` and read only ancestor entries under `payload.outputs`). Acts as a ceiling: throttle down for a single CLI invocation with `--max_concurrency=<1..N>` (including `--max_concurrency=1` for sequential debugging; raising above the manifest ceiling via CLI is rejected). |
 | `runner_target` | `string` | No | Optional custom CLI command prefix echoed in printed `Resume with:` hints. |
 
 ### Stage Fields
@@ -33,20 +34,22 @@ Each stage defines **exactly one** execution mechanism (`python_action`, `operat
 | `trigger_rule` | `ALL_SUCCESS` (default: runs when all upstreams succeeded), `NONE_FAILED` (runs once upstreams finished and none failed — used for join stages after complementary `run_if` branches), or `ALL_DONE` (runs even after an upstream failure or rejection — used for cleanup stages). |
 | `python_action` | Calls a registered Python function (`action_id`, optional `static_kwargs` dict). |
 | `operator_action` | Suspends the process with `exit 2` (`instructions` CEL-like string expression, optional `json_schema` object). |
-| `polling_policy` | Repeatedly runs `poll_tick_action` until `condition` evaluates to `true` (`interval_seconds`: integer `1`–`3600`, default `30`; `timeout_seconds`: integer `0`–`86400`, default `3600`; optional `max_attempts`: integer `0`–`1000`, where `0` disables the attempt cap; optional `waiting_instructions`: CEL string expression rendered redacted on `status` and exit-`5` yield to surface unblock links or next actions; setting `timeout_seconds: 0` requires a positive `max_attempts`; stage-level `python_action` is also accepted as a backwards-compatible fallback for `poll_tick_action`). Each tick's output dict is merged into `payload` and `payload.outputs.<stage>` before `condition` and `waiting_instructions` are checked; consecutive identical tick messages are deduplicated in console logs with a 10-minute heartbeat, and tick progress is saved to `passport.json`. |
+| `polling_policy` | Repeatedly runs `poll_tick_action` until `condition` evaluates to `true` (`interval_seconds`: integer `1`–`3600`, default `30`; `timeout_seconds`: integer `0`–`86400`, default `3600`; optional `max_attempts`: integer `0`–`1000`, where `0` disables the attempt cap; optional `waiting_instructions`: CEL string expression rendered redacted on `status` and exit-`5` yield to surface unblock links or next actions; setting `timeout_seconds: 0` requires a positive `max_attempts`; stage-level `python_action` is also accepted as a backwards-compatible fallback for `poll_tick_action`). Each tick's output dict is merged into `payload.outputs.<stage>` (and top-level `payload` in sequential `max_concurrency: 1` mode) before `condition` and `waiting_instructions` are checked; consecutive identical tick messages are deduplicated in console logs with a 10-minute heartbeat, and tick progress is saved to `passport.json`. |
 | `retry_policy` | Opt-in retry for `python_action` exceptions and timeouts (`max_attempts`: integer `1`–`20`, default `1`; `initial_backoff_seconds`: integer `1`–`3600` whole seconds, default `5`; `backoff_multiplier`: float `1.0`–`10.0`, default `2.0`, capped at `300`s) with ±10% random jitter. Syntax, import, and signature errors fail immediately without retry. |
-| `rollback_action` | Compensating `python_action` invoked automatically after a stage exhausts its retries or when an `operator_action` gate is rejected (`--resolution=REJECT`). Its returned dict delta is merged into `payload`. |
+| `rollback_action` | Compensating `python_action` invoked automatically after a stage exhausts its retries or when an `operator_action` gate is rejected (`--resolution=REJECT`). Its returned dict delta is recorded under `payload.outputs.<stage>` (and merged into top-level `payload` in sequential `max_concurrency: 1` mode). |
 | `timeout_seconds` | Bounds how long the engine waits per attempt (`0`–`86400`s; `0` disables the bound). See [Timeouts, Retries & Rollbacks](#timeouts-retries--rollbacks) below. |
 
-### Stage Output Namespacing & Collision Detection
+### Stage Output Namespacing & Parallel Isolation
 
-When stage `fetch` returns `({"count": 500}, "Fetched 500 rows")`, Lightflow writes the delta to two places:
-1. **Per-stage namespace (`payload.outputs.fetch.count`)** — immutable snapshot of that stage's output, immune to later stages returning the same key name.
-2. **Top-level `payload.count`** — flat convenience view (last writer wins; `outputs` is a reserved top-level key).
+- **Sequential workflows (`max_concurrency: 1`, default):** When stage `fetch` returns `({"count": 500}, "Fetched 500 rows")`, Lightflow writes the delta to two places:
+  1. **Per-stage namespace (`payload.outputs.fetch.count`)** — immutable snapshot of that stage's output, immune to later stages returning the same key name.
+  2. **Top-level `payload.count`** — flat convenience view (last writer wins; `outputs` is a reserved top-level key). If a later stage overwrites a top-level key set by an earlier stage *and* any expression reads `payload.<key>`, the engine prints `⚠️ [stage] overwrote top-level payload.<key>`. Run `lightflow status --log_id=<id> --verbose` to inspect per-key provenance.
+- **Parallel workflows (`max_concurrency > 1`):** Require `strict_expressions: true` and run in **outputs-only mode**:
+  1. Every stage (`python_action`, `polling_policy` ticks, `operator_action` decisions, and `rollback_action`) writes **only** to `payload.outputs.<stage>`. Top-level `payload` holds only initial `--payload` inputs, `resume --payload` overrides, and `operator`.
+  2. Each stage receives an isolated snapshot whose `payload.outputs` is filtered to its transitive `run_after` ancestors (plus itself while polling), guaranteeing 100% thread-order-independent determinism across both expressions and Python actions.
+  3. Accidental top-level reads (`payload.approved`) of keys produced by an ancestor fail loudly in both `dry_run` and runtime with an exact `payload.outputs.<stage>.<key>` suggestion, and `polling_policy.condition` must reference `payload.outputs.<self>` rather than top-level keys.
 
-If a later stage overwrites a top-level key set by an earlier stage *and* any expression in the manifest reads `payload.<key>` directly, the engine prints a warning (`⚠️ [stage] overwrote top-level payload.<key>`) and advises switching to `payload.outputs.<stage>.<key>`. Run `lightflow status --log_id=<id> --verbose` to inspect per-key provenance.
-
-Action input payloads are wrapped in `TrackedPayload`: actions that mutate and return the input `payload` dict only mirror keys they wrote or mutated in place into `payload.outputs.<stage>` (preventing repeated copies of large untouched blobs in `passport.json`). Prefer returning a small delta dict or mutating `payload` in place rather than returning a shallow copy (`{**payload, "k": v}`), which bypasses key tracking and mirrors every inherited key.
+Action input payloads are wrapped in `TrackedPayload`: actions that mutate and return the input `payload` dict only record keys they wrote or mutated in place under `payload.outputs.<stage>` (preventing repeated copies of large untouched blobs in `passport.json`). Prefer returning a small delta dict or mutating `payload` in place rather than returning a shallow copy (`{**payload, "k": v}`). See [`examples/parallel_release_checks/`](../examples/parallel_release_checks/README.md) for a complete runnable fan-out / fan-in walkthrough.
 
 ### Timeouts, Retries & Rollbacks
 
@@ -125,22 +128,23 @@ stateDiagram-v2
 ### CLI Commands
 
 ```bash
-# Preview DAG topology, expressions, schemas, and dry_run-capable actions
-lightflow dry_run --lightflow=<dir_or_manifest> [--payload='{...}']
+# Preview DAG topology, expressions, schemas, output-isolation rules, and dry_run-capable actions
+lightflow dry_run --lightflow=<dir_or_manifest> [--payload='{...}'] [--max_concurrency=<1..64>]
 
 # Start a run (accepts inline JSON, --payload=@file.json, --payload=@-, or --payload_file=file.json;
-# --max_poll_wait_seconds=N bounds foreground polling wait per stage, 0 probes 1 tick and yields exit 5 if unmet)
-lightflow start --lightflow=<dir_or_manifest> --log_id=<id> [--payload='{...}'] [--max_poll_wait_seconds=<N>] [--force]
+# --max_poll_wait_seconds=N bounds foreground polling wait per stage, 0 probes 1 tick and yields exit 5 if unmet;
+# --max_concurrency=N throttles worker count down (1..manifest max_concurrency) for this CLI invocation only (raising above the manifest ceiling is rejected)
+lightflow start --lightflow=<dir_or_manifest> --log_id=<id> [--payload='{...}'] [--max_poll_wait_seconds=<N>] [--max_concurrency=<1..64>] [--force]
 
 # Resolve a paused operator_action gate (--lightflow is remembered from start;
 # --resolution and --comment require --stage and are refused without it)
-lightflow resume --log_id=<id> --stage=<gate> --resolution=APPROVE [--payload='{...}']
-lightflow resume --log_id=<id> --stage=<gate> --resolution=REJECT [--comment="..."]
+lightflow resume --log_id=<id> --stage=<gate> --resolution=APPROVE [--payload='{...}'] [--max_concurrency=<1..64>]
+lightflow resume --log_id=<id> --stage=<gate> --resolution=REJECT [--comment="..."] [--max_concurrency=<1..64>]
 
 # Retry failed stages or re-probe waiting polling stages without repeating completed upstream stages
-lightflow resume --log_id=<id> [--payload='{...}'] [--max_poll_wait_seconds=<N>]
+lightflow resume --log_id=<id> [--payload='{...}'] [--max_poll_wait_seconds=<N>] [--max_concurrency=<1..64>]
 
-# Inspect run status (exits with the run's own status code; --verbose adds payload, provenance, stamps, Mermaid)
+# Inspect run status (exits with the run's own status code; --verbose adds payload, sequential provenance, stamps, Mermaid)
 lightflow status --log_id=<id> [--verbose]
 
 # List all saved runs under $LIGHTFLOW_STATE_DIR
@@ -172,7 +176,7 @@ Both `start`/`resume` and `status` exit with the code corresponding to the run's
 ### Actionable `dry_run` Diagnostics
 
 If a Python action function accepts `dry_run: bool = False` in its signature, `lightflow dry_run` invokes it with `dry_run=True` so downstream expressions and gate instructions can be previewed with simulated data. At the end of a preview, `dry_run` prints:
-- A `Summary:` line (`N simulated, M static, K would fail`).
+- A `Summary:` line (`N simulated, M not simulated`, plus gates, skipped, deferred, and would-fail counts).
 - A copy-pasteable `💡 --payload='{...}'` seed hint when `run_if` branches read top-level keys that were not supplied.
 - Any `stage→action` pairs whose Python functions do not yet accept `dry_run: bool = False`.
 

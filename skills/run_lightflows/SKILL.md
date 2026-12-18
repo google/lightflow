@@ -24,18 +24,19 @@ description: Executes, inspects, and resumes existing Lightflow DAG workflows vi
 `python3 -m lightflow` is equivalent to `lightflow` when the console script is
 not on `PATH`. Runs remember their manifest, so `status`, `resume`, `visualize`,
 and `cleanup` need only `--log_id`; if the manifest file moved, pass
-`--lightflow=<new path>` once and it is re-recorded.
+`--lightflow=<new path>` once to `status` or `resume` and it is re-recorded.
 
 ```bash
-lightflow start --lightflow=<dir_or_manifest> --log_id=<run_id> [--payload='{...}' | --payload=@file.json] [--max_poll_wait_seconds=<N>]
-lightflow start ... --dry_run      # only when asked to preview; ends with a Summary: line and a 💡 --payload seed hint
+lightflow start --lightflow=<dir_or_manifest> --log_id=<run_id> [--payload='{...}' | --payload=@file.json] [--max_concurrency=<1..64>] [--max_poll_wait_seconds=<N>]
+lightflow dry_run --lightflow=<dir_or_manifest> [--payload='{...}'] [--max_concurrency=<1..64>]  # preview DAG, expressions, schemas, and outputs-only isolation (or `start ... --dry_run`)
 
-# Resolve a paused gate once its Instructions are satisfied (APPROVE sets approved=true itself)
-lightflow resume --log_id=<id> --stage=<gate_stage> --resolution=APPROVE --payload='{...}'
+# Resolve a paused gate once its Instructions are satisfied (APPROVE sets approved=true itself;
+# pass --max_concurrency=<1..N> on parallel manifests to throttle down, 1 to serialize; cannot exceed manifest ceiling)
+lightflow resume --log_id=<id> --stage=<gate_stage> --resolution=APPROVE --payload='{...}' [--max_concurrency=<1..64>]
 lightflow resume --log_id=<id> --stage=<gate_stage> --resolution=REJECT --comment="..."   # runs rollback_action; dependents are blocked
 
 # After fixing a failed stage or re-probing a waiting poll (--max_poll_wait_seconds=0 runs 1 tick and yields exit 5 if unmet)
-lightflow resume --log_id=<id> [--payload='{...}'] [--max_poll_wait_seconds=<N>]
+lightflow resume --log_id=<id> [--payload='{...}'] [--max_concurrency=<1..64>] [--max_poll_wait_seconds=<N>]
 
 lightflow status --log_id=<id>     # one line per stage + any paused gate's Instructions, Schema, resume command; --verbose adds payload + stamp log
 lightflow list                     # every saved run: log ID, lightflow, state, last activity, manifest

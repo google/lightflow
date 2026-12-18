@@ -1,0 +1,100 @@
+name: parallel_release_checks
+description: >-
+  Fan-out / fan-in release verification workflow demonstrating bounded local
+  DAG parallelism (max_concurrency: 3), collision-free per-stage output
+  namespacing under strict_expressions: true, partial-branch failure rollback,
+  and selective resume.
+strict_expressions: true
+max_concurrency: 3
+
+actions:
+  - id: prepare_release
+    python_import: examples.parallel_release_checks.actions.prepare_release
+  - id: run_unit_tests
+    python_import: examples.parallel_release_checks.actions.run_unit_tests
+  - id: run_security_scan
+    python_import: examples.parallel_release_checks.actions.run_security_scan
+  - id: rollback_security_scan
+    python_import: examples.parallel_release_checks.actions.rollback_security_scan
+  - id: run_schema_compat
+    python_import: examples.parallel_release_checks.actions.run_schema_compat
+  - id: publish_release
+    python_import: examples.parallel_release_checks.actions.publish_release
+  - id: cleanup_staging
+    python_import: examples.parallel_release_checks.actions.cleanup_staging
+
+stages:
+  - name: prepare_release
+    description: Stage release manifest before launching parallel checks
+    python_action:
+      action_id: prepare_release
+      static_kwargs:
+        default_release_id: v2026.12.1
+
+  # Three independent branches execute concurrently under max_concurrency: 3.
+  # Parallel manifests run in outputs-only mode (never writing stage deltas to
+  # top-level payload), so all three return "status" cleanly under
+  # payload.outputs.<stage>.status.
+  - name: check_unit_tests
+    description: Run unit test suite (parallel branch 1)
+    run_after: [prepare_release]
+    python_action:
+      action_id: run_unit_tests
+      static_kwargs:
+        delay_seconds: 0.6
+
+  - name: check_security_scan
+    description: Run security scanner with rollback on failure (parallel branch 2)
+    run_after: [prepare_release]
+    python_action:
+      action_id: run_security_scan
+      static_kwargs:
+        delay_seconds: 0.6
+    rollback_action:
+      action_id: rollback_security_scan
+
+  - name: check_schema_compat
+    description: Verify schema backward compatibility (parallel branch 3)
+    run_after: [prepare_release]
+    python_action:
+      action_id: run_schema_compat
+      static_kwargs:
+        delay_seconds: 0.6
+
+  - name: release_gate
+    description: Human/agent release approval after all 3 parallel checks pass
+    run_after:
+      - check_unit_tests
+      - check_security_scan
+      - check_schema_compat
+    operator_action:
+      instructions: >-
+        'All 3 parallel checks finished for ' +
+        payload.outputs.prepare_release.release_id +
+        ' — unit_tests=' + payload.outputs.check_unit_tests.status +
+        ' (' + string(payload.outputs.check_unit_tests.checks_passed) + ' passed), ' +
+        'security_scan=' + payload.outputs.check_security_scan.status +
+        ' (' + string(payload.outputs.check_security_scan.findings) + ' findings), ' +
+        'schema_compat=' + payload.outputs.check_schema_compat.status +
+        ' (' + string(payload.outputs.check_schema_compat.breaking_changes) +
+        ' breaking). Approve release publication?'
+      json_schema:
+        type: object
+        required: [approved]
+        properties:
+          approved:
+            type: boolean
+
+  - name: publish_release
+    description: Write final release receipt with fan-out timing summary
+    run_after: [release_gate]
+    run_if: "payload.outputs.release_gate.approved == true"
+    python_action:
+      action_id: publish_release
+
+  - name: cleanup_staging
+    description: Remove intermediate check files (ALL_DONE cleanup)
+    run_after: [publish_release]
+    trigger_rule: ALL_DONE
+    python_action:
+      action_id: cleanup_staging

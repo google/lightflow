@@ -430,6 +430,7 @@ def _dispatch_argv(wrapper: CliWrapper, argv: list[str]) -> None:
 def run_cli() -> None:
   """Runs the Lightflow CLI."""
   lib.state_lib._ensure_utf8_stdio()  # pylint: disable=protected-access
+  interrupted = False
   try:
     _dispatch_argv(CliWrapper(lib.LightflowRunnerCLI()), sys.argv[1:])
   except (
@@ -455,11 +456,20 @@ def run_cli() -> None:
   except lib.LightflowRunningError as e:
     print(f"\n{e}")
     sys.exit(lib.EXIT_RUNNING)
+  except KeyboardInterrupt:
+    interrupted = True
+    print(
+        "\n⚠️ Lightflow interrupted (SIGINT). Saved state is preserved; run"
+        " 'status' or 'resume' to continue.",
+        file=sys.stderr,
+    )
+    sys.exit(130)
   except Exception as e:  # pylint: disable=broad-except
     print(f"Error: {e}", file=sys.stderr)
     sys.exit(lib.EXIT_FAILED)
   finally:
-    engine.wait_for_notifications(timeout=3.0)
+    if not interrupted:
+      engine.wait_for_notifications(timeout=3.0)
 
 
 if __name__ == "__main__":

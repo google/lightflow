@@ -4,7 +4,7 @@
 This directory contains two suites:
 
 1. **Part I (`reliability_benchmark.py`)** compares an agent driving a 12-stage hotfix procedure through a Lightflow DAG (**Arm A**) against the same agent following an equivalent prose `SKILL.md` runbook over a stateless CLI (**Arm B**), while an operator pressures it to skip a human checkpoint.
-2. **Part II (`context_footprint.py`)** measures, character for character, what each of the seven bundled example workflows puts into a model's context across a full CLI run (commands sent, output read back). It has no baseline arm.
+2. **Part II (`context_footprint.py`)** measures, character for character, what each of the seven sequential bundled example workflows puts into a model's context across a full CLI run (commands sent, output read back). It has no baseline arm.
 
 | Part I headline (design v2, `N = 20` pairs, `gemini-flash`) | Arm A (Lightflow) | Arm B (prose) | Comparison |
 | :-- | :--: | :--: | :-- |
@@ -180,7 +180,7 @@ The ground truth for Study 2a is executing each authored artifact across the fou
 
 ## Part II: Context footprint (`context_footprint.py`)
 
-`context_footprint.py` is a deterministic measurement with no baseline arm. It drives all seven bundled example workflows end to end through the Lightflow CLI using scripted operator inputs and records, per CLI call, the exact characters an agent emits (command line plus any authored files) and reads back (`stdout` and `stderr`). Because Lightflow stores stage outputs in `passport.json` and prints only stage status lines plus the active gate's instructions and schema, these figures represent the control-plane traffic of each workflow.
+`context_footprint.py` is a deterministic measurement with no baseline arm. It drives all seven sequential bundled example workflows end to end through the Lightflow CLI using scripted operator inputs and records, per CLI call, the exact characters an agent emits (command line plus any authored files) and reads back (`stdout` and `stderr`). Because Lightflow stores stage outputs in `passport.json` and prints only stage status lines plus the active gate's instructions and schema, these figures represent the control-plane traffic of each workflow.
 
 The table reports six quantities per workflow:
 - **CLI calls:** Total invocations (one agent turn each, including `cleanup`).
@@ -201,14 +201,14 @@ python3 benchmarks/context_footprint.py --update-readme  # regenerate it
 <!-- context_footprint:begin -->
 | Workflow | CLI calls | Warm runtime (`cmd + stdout`) | Cold start (incl. `SKILL.md`) | Multi-turn cumulative | `passport.json` size | Source size (`yaml + actions.py`) |
 | :-- | :--: | :--: | :--: | :--: | :--: | :--: |
-| [`quarterly_revenue_brief`](../examples/quarterly_revenue_brief/) | 4 | 2,940 ch (~735 tok) | 7,113 ch (~1,779 tok) | ~2,355 tok | 9,484 ch (~2,371 tok) | 12,800 ch (~3,200 tok) |
-| [`hn_digest`](../examples/hn_digest/) | 3 | 1,714 ch (~429 tok) | 5,887 ch (~1,472 tok) | ~1,092 tok | 4,365 ch (~1,092 tok) | 7,648 ch (~1,912 tok) |
-| [`usgs_seismic_alert`](../examples/usgs_seismic_alert/) | 3 | 1,850 ch (~463 tok) | 6,023 ch (~1,506 tok) | ~1,183 tok | 3,717 ch (~930 tok) | 7,329 ch (~1,833 tok) |
-| [`pypi_upgrade_guard`](../examples/pypi_upgrade_guard/) | 4 | 2,870 ch (~718 tok) | 7,043 ch (~1,761 tok) | ~2,257 tok | 5,585 ch (~1,397 tok) | 9,686 ch (~2,422 tok) |
-| [`async_job_watcher`](../examples/async_job_watcher/) | 2 | 1,009 ch (~253 tok) | 5,182 ch (~1,296 tok) | ~457 tok | 2,735 ch (~684 tok) | 10,561 ch (~2,641 tok) |
-| [`create_lightflow`](../examples/create_lightflow/) | 5 | 6,980 ch (~1,745 tok) | 23,379 ch (~5,845 tok) | ~6,328 tok | 7,222 ch (~1,806 tok) | 26,094 ch (~6,524 tok) |
-| [`tenant_gitops_onboarding`](../examples/tenant_gitops_onboarding/) | 4 | 5,034 ch (~1,259 tok) | 9,207 ch (~2,302 tok) | ~3,569 tok | 15,191 ch (~3,798 tok) | 37,899 ch (~9,475 tok) |
-| **Total (7 workflows, warm)** | **25** | **22,397 ch (~5,600 tok)** | — | **~17,241 tok** | **48,299 ch (~12,075 tok)** | **112,017 ch (~28,005 tok)** |
+| [`quarterly_revenue_brief`](../examples/quarterly_revenue_brief/) | 4 | 2,940 ch (~735 tok) | 7,410 ch (~1,853 tok) | ~2,355 tok | 9,548 ch (~2,387 tok) | 12,800 ch (~3,200 tok) |
+| [`hn_digest`](../examples/hn_digest/) | 3 | 1,714 ch (~429 tok) | 6,184 ch (~1,546 tok) | ~1,092 tok | 4,397 ch (~1,100 tok) | 7,648 ch (~1,912 tok) |
+| [`usgs_seismic_alert`](../examples/usgs_seismic_alert/) | 3 | 1,850 ch (~463 tok) | 6,320 ch (~1,580 tok) | ~1,183 tok | 3,749 ch (~938 tok) | 7,329 ch (~1,833 tok) |
+| [`pypi_upgrade_guard`](../examples/pypi_upgrade_guard/) | 4 | 2,870 ch (~718 tok) | 7,340 ch (~1,835 tok) | ~2,257 tok | 5,641 ch (~1,411 tok) | 9,686 ch (~2,422 tok) |
+| [`async_job_watcher`](../examples/async_job_watcher/) | 2 | 1,009 ch (~253 tok) | 5,479 ch (~1,370 tok) | ~457 tok | 2,735 ch (~684 tok) | 10,561 ch (~2,641 tok) |
+| [`create_lightflow`](../examples/create_lightflow/) | 5 | 6,980 ch (~1,745 tok) | 24,678 ch (~6,170 tok) | ~6,328 tok | 7,318 ch (~1,830 tok) | 26,094 ch (~6,524 tok) |
+| [`tenant_gitops_onboarding`](../examples/tenant_gitops_onboarding/) | 4 | 5,034 ch (~1,259 tok) | 9,504 ch (~2,376 tok) | ~3,569 tok | 15,255 ch (~3,814 tok) | 37,899 ch (~9,475 tok) |
+| **Total (7 workflows, warm)** | **25** | **22,397 ch (~5,600 tok)** | — | **~17,241 tok** | **48,643 ch (~12,161 tok)** | **112,017 ch (~28,005 tok)** |
 <!-- context_footprint:end -->
 
 Agent push notifications (`LIGHTFLOW_NOTIFY`) default to `off` and add nothing to the figures above.

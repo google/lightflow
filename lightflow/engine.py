@@ -18,13 +18,18 @@ from __future__ import annotations
 
 # pylint: disable=g-long-ternary
 
+import contextlib
+import dataclasses
+import enum
 import math
 import os
+import queue
 import random
 import sys
+import threading
 import time
 import traceback
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Collection, Optional, Sequence
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -100,6 +105,7 @@ ManualGateSuspended = cel_lite.ManualGateSuspended
 parse_expression = cel_lite.parse_expression
 extract_payload_output_stage_refs = cel_lite.extract_payload_output_stage_refs
 extract_top_level_payload_refs = cel_lite.extract_top_level_payload_refs
+find_output_locations = cel_lite.find_output_locations
 SafeCelEvaluator = cel_lite.SafeCelEvaluator
 evaluate_cel = cel_lite.evaluate_cel
 
@@ -110,6 +116,7 @@ register_notification_handler = notifications.register_notification_handler
 clear_notification_handlers = notifications.clear_notification_handlers
 send_notification = notifications.send_notification
 wait_for_notifications = notifications.wait_for_notifications
+safe_print = notifications.safe_print
 
 # ------------------- PAYLOAD & PASSPORT HELPERS -------------------
 
@@ -127,7 +134,11 @@ _SKIPPED = payload_lib._SKIPPED
 _FAILED = payload_lib._FAILED
 _PAUSED = payload_lib._PAUSED
 record_stage_outputs = payload_lib.record_stage_outputs
+filter_outputs_for_stage = payload_lib.filter_outputs_for_stage
 merge_stage_payload = payload_lib.merge_stage_payload
+is_poll_yield_stamp = payload_lib.is_poll_yield_stamp
+is_rearmed_stamp = payload_lib.is_rearmed_stamp
+is_poll_resume_stamp = payload_lib.is_poll_resume_stamp
 top_level_key_provenance = payload_lib.top_level_key_provenance
 normalize_struct_numbers = payload_lib.normalize_struct_numbers
 payload_to_dict = payload_lib.payload_to_dict
@@ -142,19 +153,78 @@ effective_retry_policy = payload_lib.effective_retry_policy
 
 load_lightflow = compiler_lib.load_lightflow
 resolve_lightflow_path = compiler_lib.resolve_lightflow_path
+MAX_CONCURRENCY_LIMIT = compiler_lib.MAX_CONCURRENCY_LIMIT
+effective_max_concurrency = compiler_lib.effective_max_concurrency
+is_outputs_only_lightflow = compiler_lib.is_outputs_only_lightflow
 validate_json_schema = compiler_lib.validate_json_schema
 check_json_schema = compiler_lib.check_json_schema
 resume_note = compiler_lib.resume_note
 payload_placeholder = compiler_lib._payload_placeholder
 CompilerMixin = compiler_lib.CompilerMixin
 ActionExecutorMixin = executor_lib.ActionExecutorMixin
+_RunCancelledError = executor_lib._RunCancelledError
+_raise_if_cancelled = executor_lib._raise_if_cancelled
+_join_or_cancel = executor_lib._join_or_cancel
+_sleep_or_cancel = executor_lib._sleep_or_cancel
 
 
-def _announce_failure(stage_name: str, message: str) -> None:
-  """Prints a stage failure when it happens; the footer summarises it later."""
-  lines = (message or "").strip().splitlines()
-  print(f"  ❌ [{stage_name}] {lines[0] if lines else 'failed'}", flush=True)
-  send_notification(f"Stage Failed: {stage_name}", f"❌ {stage_name}: failed")
+def _is_polling_stage(stage: Optional[schema.Stage]) -> bool:
+  """True when `stage` defines a polling policy."""
+  return bool(
+      stage and stage.HasField("polling_policy") and stage.polling_policy
+  )
+
+
+def _is_gate_stage(stage: Optional[schema.Stage]) -> bool:
+  """True when `stage` defines an operator-action gate."""
+  return bool(
+      stage and stage.HasField("operator_action") and stage.operator_action
+  )
+
+
+def _is_python_stage(stage: Optional[schema.Stage]) -> bool:
+  """True when `stage` defines a Python action."""
+  return bool(stage and stage.HasField("python_action") and stage.python_action)
+
+
+def _print_merge_collisions(
+    stage_name: str,
+    collisions: list[tuple[str, str]],
+    keys_read: Collection[str],
+) -> None:
+  """Warns about overwritten top-level keys read by an expression."""
+  for key, previous_owner in collisions:
+    if key not in keys_read:
+      continue
+    notifications.safe_print(
+        f"  ⚠️ [{stage_name}] overwrote top-level payload.{key} (previously"
+        f" set by {previous_owner}), which an expression reads; use"
+        f" payload.outputs.<stage>.{key} to be explicit.",
+        flush=True,
+    )
+
+
+class _PrepKind(enum.Enum):
+  """Outcome of coordinator stage preparation before optional worker run."""
+
+  READY = "ready"
+  TERMINAL = "terminal"
+  DEFERRED = "deferred"
+
+
+@dataclasses.dataclass
+class _StageOutcome:
+  """Result returned by a pure worker executing a Python or polling stage."""
+
+  stage_name: str
+  status: schema.StampStatus
+  message: str = ""
+  instructions: str = ""
+  stage_output: Optional[dict[str, Any]] = None
+  info_message: str = ""
+  error: Optional[Exception] = None
+  is_poll_yield: bool = False
+  notifications: tuple[tuple[str, str], ...] = ()
 
 
 # Terminal statuses a trigger rule can assign without running the stage, and the
@@ -170,7 +240,8 @@ _TRIGGER_NOTIFICATION_ICONS = {
 
 
 class LightflowEngine(
-    compiler_lib.CompilerMixin, executor_lib.ActionExecutorMixin  # pyrefly: ignore[invalid-inheritance]
+    compiler_lib.CompilerMixin,
+    executor_lib.ActionExecutorMixin,  # pyrefly: ignore[invalid-inheritance]
 ):
   """Lightweight, pure-Python DAG Lightflow Compiler and In-Process Executor."""
 
@@ -229,10 +300,193 @@ class LightflowEngine(
     # key cannot change what an expression sees, so they are not warned
     # about.
     self._top_level_keys_read: set[str] = set()
+    self._ancestors_by_stage: Optional[dict[str, set[str]]] = None
+    self._compiled_order: Optional[list[str]] = None
+
+  def stage_payload_view(
+      self,
+      payload_dict: dict[str, Any],
+      stage_name: str,
+      *,
+      include_self: bool = False,
+  ) -> dict[str, Any]:
+    """Returns `payload_dict` scoped to ancestor `outputs` in parallel mode."""
+    if not self.is_outputs_only_mode():
+      return payload_dict
+    allowed = set(self.get_ancestors(stage_name))
+    if include_self:
+      allowed.add(stage_name)
+    return filter_outputs_for_stage(payload_dict, allowed)
+
+  def apply_stage_result(
+      self,
+      payload_dict: dict[str, Any],
+      stage_name: str,
+      stage_output: dict[str, Any],
+      *,
+      replace: bool = False,
+      warn_collisions: bool = False,
+  ) -> list[tuple[str, str]]:
+    """Records `stage_output` into `payload_dict` for the active payload mode.
+
+    In outputs-only mode (`manifest.max_concurrency > 1`), writes strictly to
+    `payload.outputs.<stage_name>` (honouring `replace`). In sequential mode,
+    flat-merges into the top level and mirrors into `payload.outputs.<stage>`
+    (preserving legacy accumulation semantics; `replace` is ignored).
+
+    Args:
+      payload_dict: Mutable payload dictionary updated in place.
+      stage_name: Stage producing `stage_output`.
+      stage_output: Output dictionary returned by the stage's action.
+      replace: Replace `payload.outputs.<stage_name>` in outputs-only mode.
+      warn_collisions: Emit console warnings for top-level overwrites read by an
+        expression (sequential mode only).
+
+    Returns:
+      List of `(key, previous_owner)` top-level collisions (empty in
+      outputs-only mode).
+    """
+    if self.is_outputs_only_mode():
+      effective_output = payload_lib.extract_effective_output(
+          stage_output, payload_dict
+      )
+      record_stage_outputs(
+          payload_dict, stage_name, effective_output, replace=replace
+      )
+      return []
+    collisions = merge_stage_payload(payload_dict, stage_name, stage_output)
+    if warn_collisions:
+      _print_merge_collisions(stage_name, collisions, self._top_level_keys_read)
+    return collisions
+
+  def apply_gate_decision(
+      self,
+      payload_dict: dict[str, Any],
+      stage_name: str,
+      input_dict: dict[str, Any],
+      *,
+      approved: bool,
+      comment: Optional[str],
+      operator: str,
+      stage_order: Optional[Sequence[str]] = None,
+  ) -> None:
+    """Records a gate APPROVE/REJECT decision into `payload_dict`."""
+    resolution = "APPROVE" if approved else "REJECT"
+    stage_output: dict[str, Any] = {
+        **input_dict,
+        "approved": approved,
+        "resolution": resolution,
+        "operator": operator,
+    }
+    if comment:
+      stage_output["comment"] = comment
+    if self.is_outputs_only_mode():
+      payload_dict["operator"] = operator
+      record_stage_outputs(payload_dict, stage_name, stage_output, replace=True)
+      return
+
+    # Sequential (`max_concurrency: 1`) preserves legacy flat + outputs mirror.
+    payload_dict.pop("approval_note", None)
+    payload_dict.pop("rejection_comment", None)
+    payload_dict.update(input_dict)
+    if comment:
+      payload_dict["approval_note" if approved else "rejection_comment"] = (
+          comment
+      )
+    payload_dict["approved"] = approved
+    payload_dict["resolution"] = resolution
+    effective_order = (
+        stage_order
+        if stage_order is not None
+        else (self._compiled_order or None)
+    )
+    payload_lib.replace_sequential_stage_outputs(
+        payload_dict, stage_name, stage_output, stage_order=effective_order
+    )
+    payload_dict["operator"] = operator
+
+  def scrub_passport_stamps(
+      self,
+      passport: schema.Passport,
+      payload_dict: dict[str, Any],
+  ) -> None:
+    """Redacts secret values from existing stamps before payload mutation."""
+    secret_keys = self.lightflow.secret_keys
+    if not secret_keys or not passport.stamps:
+      return
+    secret_vals = payload_lib.extract_secret_values(payload_dict, secret_keys)
+    pattern = payload_lib._compile_secret_pattern(secret_vals)
+    if pattern is None:
+      return
+    for stamp in passport.stamps:
+      if stamp.message:
+        stamp.message = pattern.sub(lambda _: REDACTED, stamp.message)
+      if stamp.instructions:
+        stamp.instructions = pattern.sub(lambda _: REDACTED, stamp.instructions)
+
+  def clear_stage_outputs(
+      self,
+      passport: schema.Passport,
+      stages: Collection[str],
+      *,
+      stage_order: Optional[Sequence[str]] = None,
+  ) -> None:
+    """Clears recorded outputs for `stages` in the active payload mode."""
+    stage_list = list(stages)
+    if not stage_list:
+      return
+    payload_dict = payload_to_dict(passport.payload)
+    if self.is_outputs_only_mode():
+      outputs = payload_dict.get(STAGE_OUTPUTS_KEY)
+      if not isinstance(outputs, dict):
+        return
+      if not any(name in outputs for name in stage_list):
+        return
+      self.scrub_passport_stamps(passport, payload_dict)
+      for name in stage_list:
+        outputs.pop(name, None)
+      set_payload(passport.payload, payload_dict)
+      return
+
+    self.scrub_passport_stamps(passport, payload_dict)
+    effective_order = (
+        stage_order
+        if stage_order is not None
+        else (self._compiled_order or None)
+    )
+    for name in stage_list:
+      payload_lib.replace_sequential_stage_outputs(
+          payload_dict, name, {}, stage_order=effective_order
+      )
+    set_payload(passport.payload, payload_dict)
 
   def _notify(self, title: str, message: str) -> None:
     """Dispatches a stage or rollback notification via `engine.send_notification`."""
     send_notification(title, message)
+
+  def _flush_notifications(
+      self, pending_notifications: list[tuple[str, str]]
+  ) -> None:
+    """Dispatches buffered notifications in order after state persistence."""
+    for title, msg in pending_notifications:
+      self._notify(title, msg)
+
+  def _announce_failure(
+      self,
+      stage_name: str,
+      message: str,
+      pending_notifications: Optional[list[tuple[str, str]]] = None,
+  ) -> None:
+    """Prints a stage failure when it happens; the footer summarises it later."""
+    lines = (message or "").strip().splitlines()
+    notifications.safe_print(
+        f"  ❌ [{stage_name}] {lines[0] if lines else 'failed'}", flush=True
+    )
+    self._emit_notification(
+        f"Stage Failed: {stage_name}",
+        f"❌ {stage_name}: failed",
+        pending_notifications,
+    )
 
   def resume_target(self) -> str:
     """Returns the runner target or CLI command prefix to resume the lightflow."""
@@ -398,18 +652,141 @@ class LightflowEngine(
 
   _evaluate_trigger_rule = evaluate_trigger_rule
 
-  def _execute_polling_stage(
+  def run_rollback_if_defined(
       self,
       stage_name: str,
       stage: schema.Stage,
       passport: schema.Passport,
       payload_dict: dict[str, Any],
+      failed_stamp: schema.Stamp,
+      live_workers: Collection[threading.Thread] = (),
+      *,
+      pending_notifications: Optional[list[tuple[str, str]]] = None,
+  ) -> None:
+    """Runs `rollback_action` (if defined) and commits its output safely."""
+    rb_notifications: list[tuple[str, str]] = (
+        pending_notifications if pending_notifications is not None else []
+    )
+    stage_view = self.stage_payload_view(
+        payload_dict, stage_name, include_self=True
+    )
+    rollback_payload, note = self._run_rollback(
+        stage_name,
+        stage,
+        stage_view,
+        live_workers=live_workers,
+        pending_notifications=rb_notifications,
+    )
+    if rollback_payload is not None:
+      self.scrub_passport_stamps(passport, payload_dict)
+      self.apply_stage_result(
+          payload_dict, stage_name, rollback_payload, replace=False
+      )
+      set_payload(passport.payload, payload_dict)
+    if note:
+      failed_stamp.message += note
+    if pending_notifications is None:
+      self._flush_notifications(rb_notifications)
+
+  def _fail_outcome(
+      self,
+      stage_name: str,
+      stage: schema.Stage,
+      payload_dict: dict[str, Any],
+      fail_msg: str,
+      *,
+      live_workers: Collection[threading.Thread] = (),
+      error: Optional[Exception] = None,
+      cancel_event: Optional[threading.Event] = None,
+  ) -> _StageOutcome:
+    """Announces a worker failure, runs rollback if defined, returns outcome."""
+    _raise_if_cancelled(cancel_event)
+    outcome_notifications: list[tuple[str, str]] = []
+    self._announce_failure(
+        stage_name,
+        self._redact(fail_msg, payload_dict),
+        outcome_notifications,
+    )
+    rb_payload, rb_note = self._run_rollback(
+        stage_name,
+        stage,
+        payload_dict,
+        live_workers=live_workers,
+        cancel_event=cancel_event,
+        pending_notifications=outcome_notifications,
+    )
+    return _StageOutcome(
+        stage_name=stage_name,
+        status=_FAILED,
+        message=fail_msg + rb_note,
+        stage_output=rb_payload,
+        error=error,
+        notifications=tuple(outcome_notifications),
+    )
+
+  def _make_poll_callbacks(
+      self,
+      passport: schema.Passport,
       pending_stamp: schema.Stamp,
       save_callback: Optional[Callable[[schema.Passport], None]] = None,
       *,
+      lock: Optional[contextlib.AbstractContextManager[Any]] = None,
+      cancel_event: Optional[threading.Event] = None,
+  ) -> tuple[
+      Callable[[str, dict[str, Any], str], None],
+      Callable[[str, str], None],
+  ]:
+    """Creates coordinated tick and waiting-instructions callbacks."""
+
+    def on_poll_tick(
+        s_name: str,
+        new_payload: dict[str, Any],
+        message: str,
+    ) -> None:
+      with lock if lock is not None else contextlib.nullcontext():
+        _raise_if_cancelled(cancel_event)
+        p_dict = payload_to_dict(passport.payload)
+        self.scrub_passport_stamps(passport, p_dict)
+        if message and self.lightflow.secret_keys:
+          # Redact against both pre-mutation `p_dict` (for overwritten secrets)
+          # and `new_payload` (for secrets introduced on this tick).
+          message = self._redact(message, {"_in": p_dict, "_out": new_payload})
+        self.apply_stage_result(
+            p_dict,
+            s_name,
+            new_payload,
+            replace=False,
+            warn_collisions=True,
+        )
+        if message:
+          pending_stamp.message = message
+        set_payload(passport.payload, p_dict)
+        if save_callback:
+          save_callback(passport)
+
+    def on_poll_instructions(s_name: str, waiting_instr: str) -> None:
+      del s_name
+      with lock if lock is not None else contextlib.nullcontext():
+        _raise_if_cancelled(cancel_event)
+        if waiting_instr != pending_stamp.instructions:
+          pending_stamp.instructions = waiting_instr
+          if save_callback:
+            save_callback(passport)
+
+    return on_poll_tick, on_poll_instructions
+
+  def _run_polling_worker(
+      self,
+      stage_name: str,
+      stage: schema.Stage,
+      input_snapshot: dict[str, Any],
+      *,
+      on_poll_tick: Callable[[str, dict[str, Any], str], None],
+      on_poll_instructions: Optional[Callable[[str, str], None]] = None,
       max_poll_wait_seconds: Optional[int] = None,
-  ) -> schema.Passport:
-    """Executes a stage configured with a `polling_policy`."""
+      cancel_event: Optional[threading.Event] = None,
+  ) -> _StageOutcome:
+    """Executes a `polling_policy` stage, coordinating Passport updates via callbacks."""
     policy = stage.polling_policy
     assert policy is not None
     interval = (
@@ -449,16 +826,24 @@ class LightflowEngine(
           f"Stage '{stage_name}' has a polling policy but defines no"
           " execution actions."
       )
-      add_stamp(passport, stage_name, _FAILED, err_msg)
-      raise EngineError(err_msg)
+      return _StageOutcome(
+          stage_name=stage_name,
+          status=_FAILED,
+          message=err_msg,
+          error=EngineError(err_msg),
+      )
 
+    local_payload = input_snapshot
     start_time = time.monotonic()
     attempts = 0
     last_printed_msg: Optional[str] = None
     last_print_time = start_time
     suppressed_ticks = 0
+    last_progress_msg = ""
+    last_waiting_instr = ""
 
     while True:
+      _raise_if_cancelled(cancel_event)
       attempts += 1
       budget_left = (
           timeout - (time.monotonic() - start_time)
@@ -468,35 +853,31 @@ class LightflowEngine(
       tick_budget, budget_bound = poll_tick_budget(tick_timeout, budget_left)
       try:
         new_payload, message = self._execute_action_with_timeout(
-            stage_name, action, payload_dict, timeout=tick_budget
-        )
-        payload_lib._print_merge_collisions(
             stage_name,
-            merge_stage_payload(payload_dict, stage_name, new_payload),
-            self._top_level_keys_read,
+            action,
+            local_payload,
+            timeout=tick_budget,
+            cancel_event=cancel_event,
         )
-        if message:
-          pending_stamp.message = message
-        set_payload(passport.payload, payload_dict)
-        if save_callback:
-          save_callback(passport)
-      except StageTimeoutError as e:
-        if budget_bound:
-          # The polling budget ran out while a tick was in flight. That is the
-          # same situation as running out between ticks: the external job is
-          # still running, so yield rather than fail (and never roll back).
-          # The tick's thread cannot be killed; it ends with the process.
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        if cancel_event is not None and cancel_event.is_set():
+          raise _RunCancelledError() from None
+        if isinstance(e, StageTimeoutError) and budget_bound:
+          # The polling budget ran out while a tick was in flight: yield rather
+          # than fail (and never roll back).
           elapsed = time.monotonic() - start_time
-          if suppressed_ticks > 0:
-            print(
+          if suppressed_ticks > 0 and (
+              cancel_event is None or not cancel_event.is_set()
+          ):
+            notifications.safe_print(
                 f"  ⏳ [{stage_name}] ({suppressed_ticks} identical tick(s)"
                 f" suppressed, {_format_poll_elapsed(elapsed)} elapsed)",
                 flush=True,
             )
             suppressed_ticks = 0
           progress_note = (
-              f" (last progress: {pending_stamp.message})"
-              if pending_stamp.message
+              f" (last progress: {last_progress_msg})"
+              if last_progress_msg
               else ""
           )
           if wait_cap_active:
@@ -506,136 +887,110 @@ class LightflowEngine(
             )
           else:
             reason_text = f"polling timed out after {elapsed:.1f}s"
-          return self._yield_polling_stage(
-              stage_name,
-              passport,
-              payload_dict,
-              f"Stage '{stage_name}' {reason_text}"
-              f" while a poll tick was still running{progress_note}."
-              " Yielding control back to operator/agent. State is"
-              " preserved; the tick's worker thread ends with this process.",
-              waiting_instructions=pending_stamp.instructions,
+          return _StageOutcome(
+              stage_name=stage_name,
+              status=_FAILED,
+              message=(
+                  f"Stage '{stage_name}' {reason_text}"
+                  f" while a poll tick was still running{progress_note}."
+                  " Yielding control back to operator/agent. State is"
+                  " preserved; the tick's worker thread ends with this process."
+              ),
+              instructions=last_waiting_instr,
+              is_poll_yield=True,
           )
-        failed_stamp = add_stamp(passport, stage_name, _FAILED)
-        failed_stamp.message = (
-            f"Polling tick failed: {e}\n{traceback.format_exc()}"
-        )
-        _announce_failure(
-            stage_name, self._redact(failed_stamp.message, payload_dict)
-        )
-        self.run_rollback_if_defined(
-            stage_name,
-            stage,
-            passport,
-            payload_dict,
-            failed_stamp,
-            live_workers=[e.worker] if e.worker else [],
-        )
-        return passport
-      except Exception as e:  # pylint: disable=broad-exception-caught
-        failed_stamp = add_stamp(passport, stage_name, _FAILED)
-        failed_stamp.message = (
-            f"Polling tick failed: {e}\n{traceback.format_exc()}"
-        )
-        _announce_failure(
-            stage_name, self._redact(failed_stamp.message, payload_dict)
-        )
         tick_worker = getattr(e, "worker", None)
-        self.run_rollback_if_defined(
+        return self._fail_outcome(
             stage_name,
             stage,
-            passport,
-            payload_dict,
-            failed_stamp,
-            live_workers=[tick_worker] if tick_worker else [],
+            local_payload,
+            f"Polling tick failed: {e}\n{traceback.format_exc()}",
+            live_workers=[tick_worker] if tick_worker else (),
+            cancel_event=cancel_event,
         )
-        return passport
+
+      on_poll_tick(stage_name, new_payload, message)
+      self.apply_stage_result(
+          local_payload,
+          stage_name,
+          new_payload,
+          replace=False,
+      )
+      if message:
+        last_progress_msg = message
 
       try:
         condition_passed = evaluate_cel(
-            policy.condition, payload_dict, strict=self._strict_expressions
+            policy.condition, local_payload, strict=self._strict_expressions
         )
       except Exception as e:  # pylint: disable=broad-exception-caught
-        failed_stamp = add_stamp(passport, stage_name, _FAILED)
-        failed_stamp.message = (
-            f"Condition evaluation failed: {e}\n{traceback.format_exc()}"
+        return self._fail_outcome(
+            stage_name,
+            stage,
+            local_payload,
+            f"Condition evaluation failed: {e}\n{traceback.format_exc()}",
+            cancel_event=cancel_event,
         )
-        _announce_failure(
-            stage_name, self._redact(failed_stamp.message, payload_dict)
-        )
-        self.run_rollback_if_defined(
-            stage_name, stage, passport, payload_dict, failed_stamp
-        )
-        return passport
 
       if condition_passed:
-        set_payload(passport.payload, payload_dict)
-
-        completed_stamp = add_stamp(passport, stage_name, _COMPLETED)
-        completed_stamp.message = (
+        completed_msg = (
             f"Polling condition met after {attempts} attempts: {message}"
             if message
             else f"Polling condition met after {attempts} attempts."
         )
-        if message:
-          print(f"  ℹ️ [{stage_name}] {self._redact(message, payload_dict)}")
-        send_notification(
-            f"Stage Completed: {stage_name}",
-            f"✅ {stage_name}: completed",
+        return _StageOutcome(
+            stage_name=stage_name,
+            status=_COMPLETED,
+            message=completed_msg,
+            info_message=message,
         )
-        return passport
 
       waiting_instr = ""
       if policy.waiting_instructions:
         try:
           evaluated_wait = evaluate_cel(
               policy.waiting_instructions,
-              payload_dict,
+              local_payload,
               strict=self._strict_expressions,
           )
           waiting_instr = (
               str(evaluated_wait).strip() if evaluated_wait is not None else ""
           )
-        # User-authored CEL can raise varied runtime errors (TypeError,
-        # KeyError, ZeroDivisionError, MissingFieldError); record a FAILED
-        # stamp and trigger rollback rather than crashing the engine.
         except Exception as e:  # pylint: disable=broad-exception-caught
-          failed_stamp = add_stamp(passport, stage_name, _FAILED)
-          failed_stamp.message = (
+          return self._fail_outcome(
+              stage_name,
+              stage,
+              local_payload,
               "Waiting instructions evaluation failed:"
-              f" {e}\n{traceback.format_exc()}"
+              f" {e}\n{traceback.format_exc()}",
+              cancel_event=cancel_event,
           )
-          _announce_failure(
-              stage_name, self._redact(failed_stamp.message, payload_dict)
-          )
-          self.run_rollback_if_defined(
-              stage_name, stage, passport, payload_dict, failed_stamp
-          )
-          return passport
-        if waiting_instr != pending_stamp.instructions:
-          pending_stamp.instructions = waiting_instr
-          if save_callback:
-            save_callback(passport)
+        if waiting_instr != last_waiting_instr:
+          last_waiting_instr = waiting_instr
+          if on_poll_instructions is not None:
+            on_poll_instructions(stage_name, waiting_instr)
 
       now = time.monotonic()
       elapsed = now - start_time
-      if message:
-        redacted_msg = self._redact(message, payload_dict)
+      if message and (cancel_event is None or not cancel_event.is_set()):
+        redacted_msg = self._redact(message, local_payload)
         if attempts == 1 or redacted_msg != last_printed_msg:
           if suppressed_ticks > 0:
-            print(
+            notifications.safe_print(
                 f"  ⏳ [{stage_name}] ({suppressed_ticks} identical tick(s)"
                 f" suppressed, {_format_poll_elapsed(elapsed)} elapsed)",
                 flush=True,
             )
             suppressed_ticks = 0
-          print(f"  ⏳ [{stage_name}] {redacted_msg}", flush=True)
+          notifications.safe_print(
+              f"  ⏳ [{stage_name}] {redacted_msg}", flush=True
+          )
           last_printed_msg = redacted_msg
           last_print_time = now
         else:
           suppressed_ticks += 1
           if now - last_print_time >= _POLL_HEARTBEAT_INTERVAL_SECONDS:
-            print(
+            notifications.safe_print(
                 f"  ⏳ [{stage_name}] still waiting ({attempts} ticks,"
                 f" {_format_poll_elapsed(elapsed)} elapsed): {redacted_msg}",
                 flush=True,
@@ -648,16 +1003,18 @@ class LightflowEngine(
           or (timeout > 0 and elapsed >= timeout)
           or (max_attempts > 0 and attempts >= max_attempts)
       ):
-        if suppressed_ticks > 0:
-          print(
+        if suppressed_ticks > 0 and (
+            cancel_event is None or not cancel_event.is_set()
+        ):
+          notifications.safe_print(
               f"  ⏳ [{stage_name}] ({suppressed_ticks} identical tick(s)"
               f" suppressed, {_format_poll_elapsed(elapsed)} elapsed)",
               flush=True,
           )
           suppressed_ticks = 0
         progress_note = (
-            f" (last progress: {pending_stamp.message})"
-            if pending_stamp.message
+            f" (last progress: {last_progress_msg})"
+            if last_progress_msg
             else ""
         )
         if yield_after_first_tick:
@@ -687,12 +1044,12 @@ class LightflowEngine(
               " operator/agent. State is preserved."
           )
 
-        return self._yield_polling_stage(
-            stage_name,
-            passport,
-            payload_dict,
-            err_msg,
-            waiting_instructions=waiting_instr,
+        return _StageOutcome(
+            stage_name=stage_name,
+            status=_FAILED,
+            message=err_msg,
+            instructions=waiting_instr,
+            is_poll_yield=True,
         )
 
       sleep_for = (
@@ -700,7 +1057,7 @@ class LightflowEngine(
           if timeout > 0
           else interval
       )
-      time.sleep(sleep_for)
+      _sleep_or_cancel(sleep_for, cancel_event)
 
   def _yield_polling_stage(
       self,
@@ -710,23 +1067,9 @@ class LightflowEngine(
       err_msg: str,
       *,
       waiting_instructions: str = "",
+      pending_notifications: Optional[list[tuple[str, str]]] = None,
   ) -> schema.Passport:
-    """Stamps a POLL_YIELD and hands control back to the operator/agent.
-
-    A yield is a pause, not a failure: the external job is still running and
-    `resume` polls it again, so no rollback is run here.
-
-    Args:
-      stage_name: The polling stage.
-      passport: Passport to stamp.
-      payload_dict: Current payload, used to redact the console line.
-      err_msg: Yield message recorded on the stamp and echoed.
-      waiting_instructions: Optional operator/agent guidance evaluated from
-        `polling_policy.waiting_instructions` to persist on the yield stamp.
-
-    Returns:
-      The stamped passport.
-    """
+    """Stamps a POLL_YIELD and hands control back to the operator/agent."""
     yield_stamp = add_stamp(
         passport,
         stage_name,
@@ -736,24 +1079,26 @@ class LightflowEngine(
     )
     if waiting_instructions:
       yield_stamp.instructions = waiting_instructions
-    print(
+    notifications.safe_print(
         f"  ⏳ [{stage_name}] {self._redact(err_msg, payload_dict)}",
         flush=True,
     )
-    send_notification(
+    self._emit_notification(
         f"Stage Waiting: {stage_name}",
         f"⏳ {stage_name}: waiting for an external condition",
+        pending_notifications,
     )
     return passport
 
-  def _execute_python_stage(
+  def _run_python_worker(
       self,
       stage_name: str,
       stage: schema.Stage,
-      passport: schema.Passport,
-      payload_dict: dict[str, Any],
-  ) -> schema.Passport:
-    """Executes a standard `python_action` stage with retry and rollback support."""
+      input_snapshot: dict[str, Any],
+      *,
+      cancel_event: Optional[threading.Event] = None,
+  ) -> _StageOutcome:
+    """Executes a `python_action` stage with retries/rollback without Passport mutation."""
     python_action = stage.python_action
     assert python_action is not None
     max_attempts, initial_backoff, backoff_multiplier = effective_retry_policy(
@@ -767,111 +1112,101 @@ class LightflowEngine(
     )
     current_backoff = float(initial_backoff)
     attempts = 0
-    live_workers: list[Any] = []
+    live_workers: list[threading.Thread] = []
 
     while True:
+      _raise_if_cancelled(cancel_event)
       attempts += 1
       try:
         new_payload, message = self._execute_action_with_timeout(
-            stage_name, python_action, payload_dict, timeout=timeout
-        )
-
-        payload_lib._print_merge_collisions(
             stage_name,
-            merge_stage_payload(payload_dict, stage_name, new_payload),
-            self._top_level_keys_read,
+            python_action,
+            input_snapshot,
+            timeout=timeout,
+            cancel_event=cancel_event,
         )
-        set_payload(passport.payload, payload_dict)
-
-        completed_stamp = add_stamp(passport, stage_name, _COMPLETED)
         if attempts > 1:
-          completed_stamp.message = (
+          completed_msg = (
               f"{message} (completed after {attempts} attempts)"
               if message
               else f"Completed after {attempts} attempts."
           )
         else:
-          completed_stamp.message = message
-        if message:
-          print(f"  ℹ️ [{stage_name}] {self._redact(message, payload_dict)}")
-        send_notification(
-            f"Stage Completed: {stage_name}",
-            f"✅ {stage_name}: completed",
+          completed_msg = message
+        return _StageOutcome(
+            stage_name=stage_name,
+            status=_COMPLETED,
+            message=completed_msg,
+            stage_output=new_payload,
+            info_message=message,
         )
-        return passport
       except EngineError as e:
+        if cancel_event is not None and cancel_event.is_set():
+          raise _RunCancelledError() from None
         if isinstance(e, StageTimeoutError) and e.worker is not None:
           live_workers.append(e.worker)
         if attempts < max_attempts and isinstance(e, StageTimeoutError):
           sleep_time = min(current_backoff, 300.0)
-          jitter = random.uniform(0.9, 1.1)
-          actual_sleep = sleep_time * jitter
+          actual_sleep = sleep_time * random.uniform(0.9, 1.1)
           # Spend the backoff letting the timed-out attempt finish; a new
           # attempt never overlaps one that is still running.
           deadline = time.monotonic() + actual_sleep
           for w in live_workers:
-            w.join(timeout=max(0.0, deadline - time.monotonic()))
+            _join_or_cancel(w, deadline, cancel_event)
           if not any(w.is_alive() for w in live_workers):
-            print(
+            live_workers.clear()
+            notifications.safe_print(
                 f"  Attempt {attempts} timed out for stage '{stage_name}':"
-                f" {self._redact(str(e), payload_dict)}. Retrying (capped"
+                f" {self._redact(str(e), input_snapshot)}. Retrying (capped"
                 f" backoff: {sleep_time:.1f}s, backoff multiplier"
                 f" {backoff_multiplier})..."
             )
-            time.sleep(max(0.0, deadline - time.monotonic()))
+            _sleep_or_cancel(
+                max(0.0, deadline - time.monotonic()), cancel_event
+            )
             current_backoff = min(current_backoff * backoff_multiplier, 300.0)
             continue
 
-        failed_stamp = add_stamp(passport, stage_name, _FAILED)
-        failed_stamp.message = (
+        fail_msg = (
             str(e) if isinstance(e, StageTimeoutError) else f"Engine error: {e}"
         )
         if attempts < max_attempts and isinstance(e, StageTimeoutError):
-          failed_stamp.message += (
+          fail_msg += (
               " Not retried: that attempt was still running when the"
               " backoff ended, and a second one would overlap it."
           )
-
-        _announce_failure(
-            stage_name, self._redact(failed_stamp.message, payload_dict)
-        )
-        self.run_rollback_if_defined(
+        return self._fail_outcome(
             stage_name,
             stage,
-            passport,
-            payload_dict,
-            failed_stamp,
+            input_snapshot,
+            fail_msg,
             live_workers=live_workers,
+            error=e,
+            cancel_event=cancel_event,
         )
-        raise
       except Exception as e:  # pylint: disable=broad-exception-caught
+        if cancel_event is not None and cancel_event.is_set():
+          raise _RunCancelledError() from None
         if attempts >= max_attempts:
-          failed_stamp = add_stamp(passport, stage_name, _FAILED)
-          failed_stamp.message = (
+          return self._fail_outcome(
+              stage_name,
+              stage,
+              input_snapshot,
               f"Failed after {attempts}"
               f" attempt{'s' if attempts != 1 else ''}. Last error:"
-              f" {e}\n{traceback.format_exc()}"
+              f" {e}\n{traceback.format_exc()}",
+              cancel_event=cancel_event,
           )
-
-          _announce_failure(
-              stage_name, self._redact(failed_stamp.message, payload_dict)
-          )
-          self.run_rollback_if_defined(
-              stage_name, stage, passport, payload_dict, failed_stamp
-          )
-          return passport
 
         sleep_time = min(current_backoff, 300.0)
-        jitter = random.uniform(0.9, 1.1)
-        actual_sleep = sleep_time * jitter
-
-        print(
+        actual_sleep = sleep_time * random.uniform(0.9, 1.1)
+        notifications.safe_print(
             f"  Attempt {attempts} failed for stage '{stage_name}':"
-            f" {self._redact(str(e), payload_dict)}. Retrying in"
+            f" {self._redact(str(e), input_snapshot)}. Retrying in"
             f" {actual_sleep:.1f}s (capped backoff: {sleep_time:.1f}s,"
             f" backoff multiplier {backoff_multiplier})..."
         )
-        time.sleep(actual_sleep)
+        _sleep_or_cancel(actual_sleep, cancel_event)
         current_backoff = min(current_backoff * backoff_multiplier, 300.0)
 
   def _execute_operator_stage(
@@ -880,6 +1215,7 @@ class LightflowEngine(
       stage: schema.Stage,
       passport: schema.Passport,
       payload_dict: dict[str, Any],
+      pending_notifications: Optional[list[tuple[str, str]]] = None,
   ) -> schema.Passport:
     """Suspends execution at an `operator_action` gate."""
     operator_action = stage.operator_action
@@ -904,8 +1240,10 @@ class LightflowEngine(
           f" {e}\n{traceback.format_exc()}"
       )
 
-      _announce_failure(
-          stage_name, self._redact(failed_stamp.message, payload_dict)
+      self._announce_failure(
+          stage_name,
+          self._redact(failed_stamp.message, payload_dict),
+          pending_notifications,
       )
       return passport
 
@@ -917,9 +1255,10 @@ class LightflowEngine(
     paused_stamp.instructions = instructions
     paused_stamp.resume_command = resume_command
 
-    send_notification(
+    self._emit_notification(
         f"Operator Action Suspended: {stage_name}",
         f"⏸️ {stage_name}: suspended",
+        pending_notifications,
     )
 
     raise OperatorActionSuspended(
@@ -931,18 +1270,45 @@ class LightflowEngine(
         + GATE_FOOTER
     )
 
-  def execute_stage(
+  def _prepare_stage(
       self,
       stage_name: str,
       passport: schema.Passport,
       save_callback: Optional[Callable[[schema.Passport], None]] = None,
       *,
-      max_poll_wait_seconds: Optional[int] = None,
-  ) -> schema.Passport:
-    """Executes a single workflow stage, updating the Passport state."""
+      pending_notifications: Optional[list[tuple[str, str]]] = None,
+  ) -> tuple[_PrepKind, Optional[tuple[schema.Stamp, dict[str, Any]]]]:
+    """Prepares a stage on the coordinator before optional worker execution.
+
+    Evaluates trigger rules, `run_if`, stamps `PENDING`, and runs inline
+    `operator_action` gates. Also serves as defense-in-depth for direct API
+    callers that stamp `REARMED` without calling `clear_stage_outputs`,
+    purging stale `payload.outputs.<stage>` before any stage starts, skips,
+    pauses, or fails.
+
+    Args:
+      stage_name: Name of the stage to prepare.
+      passport: Current run Passport mutated in place.
+      save_callback: Optional persistence callback invoked after stamping.
+      pending_notifications: Optional list receiving `(title, message)` tuples
+        instead of invoking `send_notification` inline (so `_ParallelRun` can
+        dispatch notifications after releasing `_state_lock`).
+
+    Returns:
+      Tuple `(prep_kind, prepared)` where `prepared` is `(pending_stamp,
+      input_snapshot)` when `prep_kind is _PrepKind.READY`, else None.
+    """
     stage = self._stages_by_name.get(stage_name)
     if not stage:
       raise EngineError(f"Stage '{stage_name}' not found in configuration.")
+    is_polling = _is_polling_stage(stage)
+    is_gate = _is_gate_stage(stage)
+    is_rearmed_entry = False
+    if self.is_outputs_only_mode():
+      for st in reversed(passport.stamps):
+        if st.stage_name == stage_name:
+          is_rearmed_entry = is_rearmed_stamp(st)
+          break
 
     # 0. Evaluate trigger rule against parent statuses
     should_run, target_status, reason = self.evaluate_trigger_rule(
@@ -954,8 +1320,10 @@ class LightflowEngine(
         raise OperatorActionSuspended(reason)
       if target_status == schema.StampStatus.STATUS_UNSPECIFIED:
         # Still waiting on parent stages; not a lifecycle transition.
-        return passport
+        return _PrepKind.DEFERRED, None
 
+      if is_rearmed_entry:
+        self.clear_stage_outputs(passport, (stage_name,))
       stamp = add_stamp(passport, stage_name, target_status, reason)
       if reason == UPSTREAM_FAILED_MESSAGE:
         stamp.reason = schema.Stamp.UPSTREAM_FAILED
@@ -966,39 +1334,54 @@ class LightflowEngine(
         if reason == UPSTREAM_FAILED_MESSAGE:
           # Collateral of an upstream failure, not a failure of its own: one
           # ❌ for the root cause is enough, so this title is not a milestone.
-          print(f"  ⛔ [{stage_name}] blocked: upstream failed", flush=True)
-          send_notification(
-              f"Stage Blocked: {stage_name}", f"⛔ {stage_name}: blocked"
+          notifications.safe_print(
+              f"  ⛔ [{stage_name}] blocked: upstream failed", flush=True
+          )
+          self._emit_notification(
+              f"Stage Blocked: {stage_name}",
+              f"⛔ {stage_name}: blocked",
+              pending_notifications,
           )
         else:
           status_name = schema.StampStatus.Name(target_status).title()
           # Stamp messages carry a "Skipped: " prefix; the line already
           # says so.
           why = reason.removeprefix("Skipped: ")
-          print(f"  ⏭️ [{stage_name}] skipped: {why}", flush=True)
-          send_notification(
+          notifications.safe_print(
+              f"  ⏭️ [{stage_name}] skipped: {why}", flush=True
+          )
+          self._emit_notification(
               f"Stage {status_name}: {stage_name}",
               f"{icon} {stage_name}: {status_name.lower()}",
+              pending_notifications,
           )
-      return passport
+      return _PrepKind.TERMINAL, None
 
+    if is_rearmed_entry:
+      self.clear_stage_outputs(passport, (stage_name,))
     payload_dict = payload_to_dict(passport.payload)
+
+    run_if_view = self.stage_payload_view(
+        payload_dict, stage_name, include_self=False
+    )
 
     # 1. Evaluate skip condition if set
     if stage.run_if:
       try:
         should_run = evaluate_cel(
-            stage.run_if, payload_dict, strict=self._strict_expressions
+            stage.run_if, run_if_view, strict=self._strict_expressions
         )
       except Exception as e:  # pylint: disable=broad-exception-caught
         failed_stamp = add_stamp(passport, stage_name, _FAILED)
         failed_stamp.message = (
             f"Condition evaluation failed: {e}\n{traceback.format_exc()}"
         )
-        _announce_failure(
-            stage_name, self._redact(failed_stamp.message, payload_dict)
+        self._announce_failure(
+            stage_name,
+            self._redact(failed_stamp.message, payload_dict),
+            pending_notifications,
         )
-        return passport
+        return _PrepKind.TERMINAL, None
 
       if not should_run:
         add_stamp(
@@ -1007,51 +1390,346 @@ class LightflowEngine(
             _SKIPPED,
             f"Skipped via condition: {stage.run_if}",
         )
-        print(
+        notifications.safe_print(
             f"  ⏭️ [{stage_name}] skipped: run_if is false ({stage.run_if})",
             flush=True,
         )
-        send_notification(
+        self._emit_notification(
             f"Stage Skipped: {stage_name}",
             f"⏭️ {stage_name}: skipped",
+            pending_notifications,
         )
-        return passport
+        return _PrepKind.TERMINAL, None
 
     # 2. Append PENDING stamp to register started state
     pending_stamp = add_stamp(passport, stage_name, _PENDING)
     if save_callback:
       save_callback(passport)
 
-    send_notification(
+    self._emit_notification(
         f"Stage Entered: {stage_name}",
         f"🎬 {stage_name}: entered",
+        pending_notifications,
     )
 
-    if stage.HasField("polling_policy") and stage.polling_policy:
-      return self._execute_polling_stage(
+    if is_gate:
+      # Raises OperatorActionSuspended on pause; returns only if instructions
+      # evaluation failed (recording a FAILED stamp).
+      self._execute_operator_stage(
           stage_name,
           stage,
           passport,
-          payload_dict,
-          pending_stamp,
-          save_callback,
-          max_poll_wait_seconds=max_poll_wait_seconds,
+          run_if_view,
+          pending_notifications=pending_notifications,
       )
-    if stage.HasField("python_action") and stage.python_action:
-      return self._execute_python_stage(
-          stage_name, stage, passport, payload_dict
+      return _PrepKind.TERMINAL, None
+
+    if is_polling or _is_python_stage(stage):
+      stage_input = (
+          self.stage_payload_view(payload_dict, stage_name, include_self=True)
+          if is_polling
+          else run_if_view
       )
-    if stage.HasField("operator_action") and stage.operator_action:
-      return self._execute_operator_stage(
-          stage_name, stage, passport, payload_dict
-      )
+      return _PrepKind.READY, (pending_stamp, stage_input)
 
     err_msg = f"Stage '{stage_name}' has no defined action rule."
     failed_stamp = add_stamp(passport, stage_name, _FAILED, err_msg)
-    _announce_failure(
-        stage_name, self._redact(failed_stamp.message, payload_dict)
+    self._announce_failure(
+        stage_name,
+        self._redact(failed_stamp.message, payload_dict),
+        pending_notifications,
     )
     raise EngineError(err_msg)
+
+  def _run_prepared_stage(
+      self,
+      stage_name: str,
+      input_snapshot: dict[str, Any],
+      *,
+      on_poll_tick: Optional[Callable[[str, dict[str, Any], str], None]] = None,
+      on_poll_instructions: Optional[Callable[[str, str], None]] = None,
+      max_poll_wait_seconds: Optional[int] = None,
+      cancel_event: Optional[threading.Event] = None,
+  ) -> _StageOutcome:
+    """Runs a prepared Python or polling stage."""
+    stage = self._stages_by_name.get(stage_name)
+    if not stage:
+      raise EngineError(f"Stage '{stage_name}' not found in configuration.")
+    if _is_polling_stage(stage):
+      assert on_poll_tick is not None
+      return self._run_polling_worker(
+          stage_name,
+          stage,
+          input_snapshot,
+          on_poll_tick=on_poll_tick,
+          on_poll_instructions=on_poll_instructions,
+          max_poll_wait_seconds=max_poll_wait_seconds,
+          cancel_event=cancel_event,
+      )
+    if _is_python_stage(stage):
+      return self._run_python_worker(
+          stage_name, stage, input_snapshot, cancel_event=cancel_event
+      )
+    raise EngineError(f"Stage '{stage_name}' has no defined action rule.")
+
+  def _commit_stage_outcome(
+      self,
+      outcome: _StageOutcome,
+      passport: schema.Passport,
+      *,
+      pending_notifications: Optional[list[tuple[str, str]]] = None,
+  ) -> schema.Passport:
+    """Commits a worker's `_StageOutcome` onto `passport` (coordinator-only)."""
+    stage_name = outcome.stage_name
+    payload_dict = payload_to_dict(passport.payload)
+    stage = self._stages_by_name.get(stage_name)
+    is_polling = _is_polling_stage(stage)
+
+    if outcome.stage_output is not None:
+      replace_stage = not is_polling and outcome.status == _COMPLETED
+      self.scrub_passport_stamps(passport, payload_dict)
+      self.apply_stage_result(
+          payload_dict,
+          stage_name,
+          outcome.stage_output,
+          replace=replace_stage,
+          warn_collisions=True,
+      )
+      set_payload(passport.payload, payload_dict)
+
+    if outcome.is_poll_yield:
+      return self._yield_polling_stage(
+          stage_name,
+          passport,
+          payload_dict,
+          outcome.message,
+          waiting_instructions=outcome.instructions,
+          pending_notifications=pending_notifications,
+      )
+
+    add_stamp(passport, stage_name, outcome.status, outcome.message)
+    if outcome.status == _COMPLETED:
+      if outcome.info_message:
+        notifications.safe_print(
+            f"  ℹ️ [{stage_name}]"
+            f" {self._redact(outcome.info_message, payload_dict)}"
+        )
+      self._emit_notification(
+          f"Stage Completed: {stage_name}",
+          f"✅ {stage_name}: completed",
+          pending_notifications,
+      )
+    for title, msg in outcome.notifications:
+      self._emit_notification(title, msg, pending_notifications)
+    return passport
+
+  @staticmethod
+  def _ensure_failed_stamp(
+      passport: schema.Passport, stage_name: str, err: Exception
+  ) -> None:
+    """Appends a FAILED stamp if `stage_name`'s latest stamp is not FAILED."""
+    for stamp in reversed(passport.stamps):
+      if stamp.stage_name == stage_name:
+        if stamp.status == _FAILED:
+          return
+        break
+    add_stamp(passport, stage_name, _FAILED, str(err))
+
+  def _execute_sequential(
+      self,
+      compiled: list[str],
+      passport: schema.Passport,
+      save_callback: Optional[Callable[[schema.Passport], None]],
+      *,
+      max_poll_wait_seconds: Optional[int],
+  ) -> schema.Passport:
+    """Runs stages inline on the calling thread (`max_concurrency == 1`)."""
+    waiting_shadow: set[str] = set()
+    latest_stamps = {s.stage_name: s for s in passport.stamps}
+    for name, stamp in latest_stamps.items():
+      if stamp.status == _PAUSED or is_poll_yield_stamp(stamp):
+        waiting_shadow.update(self.get_downstream_dependents(name))
+    try:
+      for stage_name in compiled:
+        latest = latest_stamps.get(stage_name)
+        if stage_name in waiting_shadow or (
+            latest is not None
+            and latest.status in (_COMPLETED, _SKIPPED, _FAILED, _PAUSED)
+        ):
+          continue
+        stamps_before = len(passport.stamps)
+        pending_notifications: list[tuple[str, str]] = []
+        try:
+          self._execute_stage_step(
+              stage_name,
+              passport,
+              save_callback=save_callback,
+              max_poll_wait_seconds=max_poll_wait_seconds,
+              pending_notifications=pending_notifications,
+          )
+          if save_callback and len(passport.stamps) > stamps_before:
+            save_callback(passport)
+          self._flush_notifications(pending_notifications)
+          for stamp in passport.stamps[stamps_before:]:
+            latest_stamps[stamp.stage_name] = stamp
+          latest_after = latest_stamps.get(stage_name)
+          if latest_after is not None and is_poll_yield_stamp(latest_after):
+            waiting_shadow.update(self.get_downstream_dependents(stage_name))
+        except OperatorActionSuspended:
+          if save_callback and len(passport.stamps) > stamps_before:
+            save_callback(passport)
+          self._flush_notifications(pending_notifications)
+          for stamp in passport.stamps[stamps_before:]:
+            latest_stamps[stamp.stage_name] = stamp
+          waiting_shadow.update(self.get_downstream_dependents(stage_name))
+        except (StageTimeoutError, EngineError) as err:
+          self._ensure_failed_stamp(passport, stage_name, err)
+          if save_callback and len(passport.stamps) > stamps_before:
+            save_callback(passport)
+          self._flush_notifications(pending_notifications)
+          for stamp in passport.stamps[stamps_before:]:
+            latest_stamps[stamp.stage_name] = stamp
+    except BaseException:
+      if save_callback:
+        try:
+          save_callback(passport)
+        except Exception:  # pylint: disable=broad-exception-caught
+          pass
+      raise
+    return passport
+
+  def execute(
+      self,
+      passport: schema.Passport,
+      save_callback: Optional[Callable[[schema.Passport], None]] = None,
+      *,
+      max_concurrency: Optional[int] = None,
+      max_poll_wait_seconds: Optional[int] = None,
+  ) -> schema.Passport:
+    """Executes all runnable DAG stages up to `max_concurrency`.
+
+    Auto-compiles the workflow if `compile()` has not been called yet so
+    DAG ancestor and top-level read metadata are always populated. Unlike
+    `execute_stage`,
+    stage-level `OperatorActionSuspended`, `StageTimeoutError`, and
+    `EngineError` outcomes are recorded as stamps on `passport` (and persisted
+    via `save_callback`) rather than raised, allowing independent branches and
+    `ALL_DONE` stages to complete.
+
+    Args:
+      passport: Run state mutated in place and persisted via `save_callback`.
+      save_callback: Optional persistence hook invoked under a single lock on
+        stage transitions, poll ticks, and abort recovery. Note: when
+        `max_concurrency > 1`, `polling_policy` ticks invoke `save_callback`
+        from worker threads (while holding that lock); notification handlers
+        always run on the coordinator thread after state is persisted and
+        unlocked.
+      max_concurrency: Optional override (1..64); defaults to manifest setting.
+        When 1, runs sequentially inline without spawning worker threads.
+      max_poll_wait_seconds: Optional per-stage polling wait cap in seconds.
+
+    Returns:
+      The updated `passport`.
+
+    Raises:
+      EngineError: If the workflow fails compilation or `max_concurrency` is
+        out of range.
+      KeyboardInterrupt: Cancels in-flight workers (if any), persists
+        `passport`, and re-raises.
+      Exception: Unexpected non-stage-error exceptions cancel in-flight
+        workers (if any), persist `passport`, and re-raise.
+    """
+    effective_concurrency = effective_max_concurrency(
+        self.lightflow, max_concurrency
+    )
+    compiled = self._ensure_compiled()
+    if effective_concurrency == 1:
+      return self._execute_sequential(
+          compiled,
+          passport,
+          save_callback,
+          max_poll_wait_seconds=max_poll_wait_seconds,
+      )
+    return _ParallelRun(
+        self,
+        compiled,
+        passport,
+        max_concurrency=effective_concurrency,
+        save_callback=save_callback,
+        max_poll_wait_seconds=max_poll_wait_seconds,
+    ).run()
+
+  def _execute_stage_step(
+      self,
+      stage_name: str,
+      passport: schema.Passport,
+      save_callback: Optional[Callable[[schema.Passport], None]] = None,
+      *,
+      max_poll_wait_seconds: Optional[int] = None,
+      pending_notifications: Optional[list[tuple[str, str]]] = None,
+  ) -> schema.Passport:
+    """Runs one stage sequentially without saving the terminal outcome."""
+    _, prepared = self._prepare_stage(
+        stage_name,
+        passport,
+        save_callback=save_callback,
+        pending_notifications=pending_notifications,
+    )
+    if prepared is None:
+      return passport
+    if pending_notifications:
+      self._flush_notifications(pending_notifications)
+      pending_notifications.clear()
+    pending_stamp, input_snapshot = prepared
+    if _is_polling_stage(self.get_stage(stage_name)):
+      on_poll_tick, on_poll_instructions = self._make_poll_callbacks(
+          passport, pending_stamp, save_callback
+      )
+    else:
+      on_poll_tick, on_poll_instructions = None, None
+    outcome = self._run_prepared_stage(
+        stage_name,
+        input_snapshot,
+        on_poll_tick=on_poll_tick,
+        on_poll_instructions=on_poll_instructions,
+        max_poll_wait_seconds=max_poll_wait_seconds,
+    )
+    self._commit_stage_outcome(
+        outcome, passport, pending_notifications=pending_notifications
+    )
+    if outcome.error is not None:
+      raise outcome.error
+    return passport
+
+  def execute_stage(
+      self,
+      stage_name: str,
+      passport: schema.Passport,
+      save_callback: Optional[Callable[[schema.Passport], None]] = None,
+      *,
+      max_poll_wait_seconds: Optional[int] = None,
+  ) -> schema.Passport:
+    """Executes a single workflow stage sequentially, updating the Passport.
+
+    Respects outputs-only payload isolation when `manifest.max_concurrency > 1`,
+    but does not auto-compile the workflow (call `compile()` first if
+    manifest-level validation is desired).
+
+    Args:
+      stage_name: Name of the stage to execute.
+      passport: Run Passport mutated in place.
+      save_callback: Optional persistence callback invoked during execution.
+      max_poll_wait_seconds: Optional polling wait cap in seconds.
+
+    Returns:
+      The updated `passport`.
+    """
+    return self._execute_stage_step(
+        stage_name,
+        passport,
+        save_callback=save_callback,
+        max_poll_wait_seconds=max_poll_wait_seconds,
+    )
 
   def gate_briefing(
       self, stage_name: str, instructions: str, resume_command: str
@@ -1070,6 +1748,260 @@ class LightflowEngine(
       briefing += f"\n\nResume with:\n{resume_command}"
       briefing += f"\n  {resume_note(json_schema)}"
     return briefing
+
+
+class _ParallelRun:
+  """Per-run coordinator state for `LightflowEngine.execute`."""
+
+  def __init__(
+      self,
+      eng: LightflowEngine,
+      ordered_stages: list[str],
+      passport: schema.Passport,
+      *,
+      max_concurrency: int,
+      save_callback: Optional[Callable[[schema.Passport], None]],
+      max_poll_wait_seconds: Optional[int],
+  ):
+    self._engine = eng
+    self._passport = passport
+    self._max_concurrency = max_concurrency
+    self._save_callback = save_callback
+    self._max_poll_wait_seconds = max_poll_wait_seconds
+    self._stage_order_index = {name: i for i, name in enumerate(ordered_stages)}
+    self._state_lock = threading.Lock()
+    self._cancel_event = threading.Event()
+    self._ts = eng._build_topological_sorter()
+    self._in_flight: dict[str, threading.Thread] = {}
+    self._done_queue: queue.Queue[
+        tuple[str, Optional[_StageOutcome], Optional[BaseException]]
+    ] = queue.Queue()
+
+  def _start_worker(
+      self,
+      stage_name: str,
+      input_snapshot: dict[str, Any],
+      on_tick: Optional[Callable[[str, dict[str, Any], str], None]],
+      on_instr: Optional[Callable[[str, str], None]],
+  ) -> None:
+    """Starts one daemon worker thread and queues its completion tuple."""
+
+    def _run() -> None:
+      try:
+        outcome = self._engine._run_prepared_stage(
+            stage_name,
+            input_snapshot,
+            on_poll_tick=on_tick,
+            on_poll_instructions=on_instr,
+            max_poll_wait_seconds=self._max_poll_wait_seconds,
+            cancel_event=self._cancel_event,
+        )
+      except BaseException as exc:  # pylint: disable=broad-exception-caught
+        self._done_queue.put((stage_name, None, exc))
+      else:
+        self._done_queue.put((stage_name, outcome, None))
+
+    # Daemon threads let timeouts and cancellation exit cleanly without
+    # blocking interpreter shutdown.
+    worker = threading.Thread(
+        target=_run, daemon=True, name=f"lightflow-worker-{stage_name}"
+    )
+    worker.start()
+    self._in_flight[stage_name] = worker
+
+  def _dispatch_ready(self, ready_queue: list[str]) -> tuple[list[str], bool]:
+    """Dispatches ready stages up to `max_concurrency`, running gates inline."""
+    remaining_ready: list[str] = []
+    progressed = False
+    with self._state_lock:
+      latest_stamps = {s.stage_name: s for s in self._passport.stamps}
+    # Fast-forward already-terminal stages first so newly unblocked lower-index
+    # descendants join ready_queue in topological priority order before bounded
+    # worker slots are consumed by higher-index branches.
+    runnable: list[str] = []
+    for stage_name in ready_queue:
+      latest = latest_stamps.get(stage_name)
+      if latest is not None:
+        if latest.status == _PAUSED or is_poll_yield_stamp(latest):
+          continue
+        if latest.status in (_COMPLETED, _SKIPPED, _FAILED):
+          self._ts.done(stage_name)
+          progressed = True
+          continue
+      runnable.append(stage_name)
+    if progressed:
+      return runnable, True
+
+    for idx, stage_name in enumerate(runnable):
+      stage_proto = self._engine.get_stage(stage_name)
+      is_gate = _is_gate_stage(stage_proto)
+      if not is_gate and len(self._in_flight) >= self._max_concurrency:
+        remaining_ready.append(stage_name)
+        continue
+
+      is_polling = _is_polling_stage(stage_proto)
+      pending_notifications: list[tuple[str, str]] = []
+      prep_kind = _PrepKind.DEFERRED
+      prepared = None
+      suspended = False
+      failed_fast = False
+      with self._state_lock:
+        try:
+          prep_kind, prepared = self._engine._prepare_stage(
+              stage_name,
+              self._passport,
+              save_callback=self._save_callback,
+              pending_notifications=pending_notifications,
+          )
+          if prep_kind is _PrepKind.TERMINAL and self._save_callback:
+            self._save_callback(self._passport)
+        except OperatorActionSuspended:
+          if self._save_callback:
+            self._save_callback(self._passport)
+          suspended = True
+        except (StageTimeoutError, EngineError) as err:
+          self._engine._ensure_failed_stamp(self._passport, stage_name, err)
+          if self._save_callback:
+            self._save_callback(self._passport)
+          failed_fast = True
+      self._engine._flush_notifications(pending_notifications)
+      if suspended:
+        continue
+      if failed_fast or prep_kind is _PrepKind.TERMINAL:
+        self._ts.done(stage_name)
+        return remaining_ready + runnable[idx + 1 :], True
+      if prepared is None:
+        continue
+
+      pending_stamp, input_snapshot = prepared
+      if is_polling:
+        on_tick, on_instr = self._engine._make_poll_callbacks(
+            self._passport,
+            pending_stamp,
+            self._save_callback,
+            lock=self._state_lock,
+            cancel_event=self._cancel_event,
+        )
+      else:
+        on_tick, on_instr = None, None
+      self._start_worker(stage_name, input_snapshot, on_tick, on_instr)
+    return remaining_ready, progressed
+
+  def _wait_for_done(
+      self,
+  ) -> list[tuple[str, Optional[_StageOutcome], Optional[BaseException]]]:
+    """Blocks briefly for at least one finished worker, draining ready ones."""
+    try:
+      # Bounded wait ensures Windows delivers SIGINT promptly.
+      first = self._done_queue.get(timeout=0.5)
+    except queue.Empty:
+      return []
+    done = [first]
+    while True:
+      try:
+        done.append(self._done_queue.get_nowait())
+      except queue.Empty:
+        return done
+
+  def _reap_completed(
+      self,
+      done_items: list[
+          tuple[str, Optional[_StageOutcome], Optional[BaseException]]
+      ],
+  ) -> None:
+    """Commits finished worker outcomes in deterministic topological order."""
+    fatal_exc: Optional[BaseException] = None
+    unsaved_notifications: list[tuple[str, str]] = []
+
+    def _try_save() -> bool:
+      nonlocal fatal_exc
+      if not self._save_callback:
+        return True
+      try:
+        self._save_callback(self._passport)
+        return True
+      except BaseException as save_err:  # pylint: disable=broad-exception-caught
+        if fatal_exc is None:
+          self._cancel_event.set()
+          fatal_exc = save_err
+        return False
+
+    for stage_name, outcome, exc in sorted(
+        done_items,
+        key=lambda item: self._stage_order_index.get(item[0], 0),
+    ):
+      worker = self._in_flight.pop(stage_name, None)
+      if worker is not None:
+        worker.join(timeout=1.0)
+      if exc is not None:
+        if isinstance(exc, (StageTimeoutError, EngineError)):
+          with self._state_lock:
+            self._engine._ensure_failed_stamp(self._passport, stage_name, exc)
+            saved = _try_save()
+          if saved and unsaved_notifications:
+            to_flush = list(unsaved_notifications)
+            unsaved_notifications.clear()
+            self._engine._flush_notifications(to_flush)
+          self._ts.done(stage_name)
+          continue
+        # Stop still-running workers immediately, but finish committing other
+        # already-completed stages in this batch so completed side effects are
+        # never lost and duplicated on resume.
+        self._cancel_event.set()
+        if fatal_exc is None:
+          fatal_exc = exc
+        continue
+      assert outcome is not None
+      with self._state_lock:
+        self._engine._commit_stage_outcome(
+            outcome, self._passport, pending_notifications=unsaved_notifications
+        )
+        saved = _try_save()
+      if saved and unsaved_notifications:
+        to_flush = list(unsaved_notifications)
+        unsaved_notifications.clear()
+        self._engine._flush_notifications(to_flush)
+      if not outcome.is_poll_yield:
+        self._ts.done(stage_name)
+    if fatal_exc is not None:
+      raise fatal_exc
+
+  def run(self) -> schema.Passport:
+    """Executes the DAG until completion, pause, yield, or fatal abort."""
+    with self._engine._parallel_import_scope():
+      self._ts.prepare()
+      ready_queue: list[str] = []
+      try:
+        while self._ts.is_active():
+          newly_ready = sorted(
+              self._ts.get_ready(),
+              key=lambda s: self._stage_order_index.get(s, 0),
+          )
+          if newly_ready:
+            ready_queue.extend(newly_ready)
+            ready_queue.sort(key=lambda s: self._stage_order_index.get(s, 0))
+
+          ready_queue, progressed = self._dispatch_ready(ready_queue)
+          if progressed:
+            continue
+          if not self._in_flight:
+            break
+
+          done_items = self._wait_for_done()
+          if done_items:
+            self._reap_completed(done_items)
+      except BaseException:
+        self._cancel_event.set()
+        with self._state_lock:
+          if self._save_callback:
+            try:
+              self._save_callback(self._passport)
+            except Exception:  # pylint: disable=broad-exception-caught
+              pass
+        raise
+      finally:
+        self._cancel_event.set()
+    return self._passport
 
 
 GATE_FOOTER = (

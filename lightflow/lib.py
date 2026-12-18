@@ -54,13 +54,14 @@ _REJECTED_PREFIX = state_lib._REJECTED_PREFIX
 _current_operator = state_lib._current_operator
 PassportManager = state_lib.PassportManager
 resolve_lightflow_path = state_lib.resolve_lightflow_path
-_replace_stage_outputs = state_lib._replace_stage_outputs
+_parse_bounded_int_flag = state_lib._parse_bounded_int_flag
 _latest_stamp_is_poll_yield = state_lib._latest_stamp_is_poll_yield
 _rearm_yielded_polls = state_lib._rearm_yielded_polls
 _ROLLBACK_FAILED_RE = state_lib._ROLLBACK_FAILED_RE
 _LAST_PROGRESS_RE = state_lib._LAST_PROGRESS_RE
 effective_status_name = state_lib.effective_status_name
 run_state = state_lib.run_state
+_is_execution_pending_stamp = state_lib._is_execution_pending_stamp
 _interrupted_stages = state_lib._interrupted_stages
 _missing_top_level_keys_from_failures = (
     state_lib._missing_top_level_keys_from_failures
@@ -78,7 +79,7 @@ _manifest_for_run = state_lib._manifest_for_run
 _check_same_lightflow = state_lib._check_same_lightflow
 _record_manifest_path = state_lib._record_manifest_path
 _describe_discarded_state = state_lib._describe_discarded_state
-_ran_because_of = state_lib._ran_because_of
+_collect_cascaded_dependents = state_lib._collect_cascaded_dependents
 _stamp_epoch = state_lib._stamp_epoch
 _manifest_cell = state_lib._manifest_cell
 _format_duration = state_lib._format_duration
@@ -86,38 +87,18 @@ _format_age = state_lib._format_age
 generate_status_mermaid = dry_run_lib.generate_status_mermaid
 
 
-def _parse_max_poll_wait_seconds(value: Optional[int | str]) -> Optional[int]:
-  """Parses and validates `--max_poll_wait_seconds` (int >= 0, or None)."""
-  if value is None:
-    return None
-  if isinstance(value, bool):
-    raise ValueError(
-        f"Invalid '--max_poll_wait_seconds' value {value!r}: expected a"
-        " non-negative integer."
+def _concurrency_note(workflow_proto: Any, override: Optional[int]) -> str:
+  """Validates `override` and formats the `(max_concurrency=...)` suffix."""
+  manifest_mc = engine.effective_max_concurrency(workflow_proto)
+  effective_mc = engine.effective_max_concurrency(workflow_proto, override)
+  if override is not None and effective_mc != manifest_mc:
+    return (
+        f" (max_concurrency={effective_mc},"
+        f" overriding manifest max_concurrency={manifest_mc})"
     )
-  if isinstance(value, str):
-    stripped = value.strip()
-    if not stripped:
-      return None
-    try:
-      parsed = int(stripped)
-    except ValueError as e:
-      raise ValueError(
-          f"Invalid '--max_poll_wait_seconds' value {value!r}: expected a"
-          " non-negative integer."
-      ) from e
-  elif isinstance(value, int):
-    parsed = value
-  else:
-    raise ValueError(
-        f"Invalid '--max_poll_wait_seconds' value {value!r}: expected a"
-        " non-negative integer."
-    )
-  if parsed < 0:
-    raise ValueError(
-        f"Invalid '--max_poll_wait_seconds' value {parsed}: must be >= 0."
-    )
-  return parsed
+  if effective_mc > 1:
+    return f" (max_concurrency={effective_mc})"
+  return ""
 
 
 class LightflowRunnerCLI:
@@ -125,7 +106,8 @@ class LightflowRunnerCLI:
 
   Core Lifecycle & Exit Codes:
     - start --lightflow=<path> --log_id=<id> [--payload='{...}' |
-      --payload=@file.json | --payload_file=<file.json>] [--dry_run]:
+      --payload=@file.json | --payload_file=<file.json>]
+      [--max_concurrency=<1..64>] [--max_poll_wait_seconds=<N>] [--dry_run]:
       Starts a new run (or previews the DAG trace with --dry_run).
       * Exit 0: Completed all stages.
       * Exit 2 (SUSPENDED): Paused at an `operator_action` checkpoint. Follow
@@ -138,12 +120,19 @@ class LightflowRunnerCLI:
         upstream side effects; it prints what it discarded).
     - resume [--lightflow=<path>] --log_id=<id> [--stage=<gate>
       --resolution=APPROVE|REJECT --payload='{...}' | --payload=@file.json |
-      --payload_file=<file.json>] [--cascade=false]:
+      --payload_file=<file.json>] [--max_concurrency=<1..64>]
+      [--max_poll_wait_seconds=<N>] [--cascade=false]:
       Resolves a paused `operator_action` gate or re-arms failed stages and
       their downstream dependents without re-running completed upstream stages.
       On a rejected gate, an explicit --resolution re-opens it and applies the
       decision in one call. --lightflow is only needed if the manifest moved
       (the new path is then recorded for later commands).
+    - dry_run --lightflow=<path> [--payload='{...}']
+      [--max_concurrency=<1..64>]:
+      Validates the DAG, expressions, schemas, and output-isolation rules
+      without external side effects.
+    - render --lightflow=<path>:
+      Prints a Mermaid diagram of the workflow DAG.
     - list [--state_dir=<dir>]:
       Lists every saved run (log ID, lightflow, state, last activity,
       manifest) plus orphan lock files. Exit 0.
@@ -170,6 +159,7 @@ class LightflowRunnerCLI:
       payload_file: Optional[str] = None,
       workflow: Optional[str] = None,
       max_poll_wait_seconds: Optional[int | str] = None,
+      max_concurrency: Optional[int | str] = None,
   ) -> None:
     """Starts a new run, or continues an existing one for the same log ID.
 
@@ -190,6 +180,11 @@ class LightflowRunnerCLI:
       workflow: Deprecated alias for `lightflow`.
       max_poll_wait_seconds: Optional per-stage polling wait cap in seconds (`0`
         runs one poll tick and yields immediately with exit 5 if unmet).
+      max_concurrency: Optional override for the manifest's `max_concurrency`
+        (1..64; applies to this invocation only and is not persisted across
+        `resume`). Sequential (`max_concurrency: 1`) manifests reject overrides
+        > 1; parallel manifests accept `--max_concurrency=1` for sequential
+        debugging while keeping outputs-only isolation.
 
     Raises:
       LightflowAlreadyPausedError: The run is paused at a gate; use `resume`.
@@ -202,13 +197,22 @@ class LightflowRunnerCLI:
         manifest whose name differs from the run's recorded lightflow.
     """
     effective_payload = _resolve_payload_input(payload, payload_file)
-    poll_wait_cap = _parse_max_poll_wait_seconds(max_poll_wait_seconds)
+    poll_wait_cap = _parse_bounded_int_flag(
+        "--max_poll_wait_seconds", max_poll_wait_seconds, min_value=0
+    )
+    concurrency_override = _parse_bounded_int_flag(
+        "--max_concurrency",
+        max_concurrency,
+        min_value=1,
+        max_value=engine.MAX_CONCURRENCY_LIMIT,
+    )
     if dry_run:
       self.dry_run(
           lightflow=lightflow,
           payload=effective_payload,
           log_id=log_id,
           workflow=workflow,
+          max_concurrency=concurrency_override,
       )
       return
     resolved_lightflow = lightflow or workflow
@@ -228,6 +232,7 @@ class LightflowRunnerCLI:
       ordered_stages = runner.compile()
     except Exception as e:
       raise engine.EngineError(f"Compilation Error: {e}") from e
+    mc_note = _concurrency_note(workflow_proto, concurrency_override)
 
     # Validate the payload before taking the lock, so a rejected payload
     # cannot leave an orphan lock file either.
@@ -254,12 +259,27 @@ class LightflowRunnerCLI:
         for stamp in passport.stamps:
           latest_status[stamp.stage_name] = stamp.status
 
-        for stage_name, status in latest_status.items():
-          if status == schema.StampStatus.PAUSED:
+        ordered_set = set(ordered_stages)
+        paused_stages = [
+            stage_name
+            for stage_name in ordered_stages
+            if latest_status.get(stage_name) == schema.StampStatus.PAUSED
+        ] + sorted(
+            stage_name
+            for stage_name, status in latest_status.items()
+            if status == schema.StampStatus.PAUSED
+            and stage_name not in ordered_set
+        )
+        if paused_stages:
+          if len(paused_stages) == 1:
             raise LightflowAlreadyPausedError(
-                f"Lightflow is paused at operator action '{stage_name}'."
+                f"Lightflow is paused at operator action '{paused_stages[0]}'."
                 " Please run 'resume'."
             )
+          raise LightflowAlreadyPausedError(
+              "Lightflow is paused at operator actions"
+              f" {', '.join(paused_stages)}. Please run 'resume'."
+          )
 
         if ordered_stages and all(
             latest_status.get(stage)
@@ -274,16 +294,19 @@ class LightflowRunnerCLI:
               " restart."
           )
 
+        rearmed = self._rearm_failed_stages(
+            runner,
+            ordered_stages,
+            passport,
+            operator=_current_operator(),
+        )
         payload_updated = False
         if initial_payload:
           payload_dict = engine.payload_to_dict(passport.payload)
+          runner.scrub_passport_stamps(passport, payload_dict)
           payload_dict.update(initial_payload)
           engine.set_payload(passport.payload, payload_dict)
           payload_updated = True
-
-        rearmed = self._rearm_failed_stages(
-            runner, ordered_stages, passport, operator=_current_operator()
-        )
         if rearmed or payload_updated:
           pm.save_passport(passport)
 
@@ -296,7 +319,10 @@ class LightflowRunnerCLI:
 
         engine.set_payload(passport.payload, initial_payload)
         pm.save_passport(passport)
-        print(f"Starting execution of lightflow '{workflow_proto.name}'...")
+        print(
+            f"Starting execution of lightflow '{workflow_proto.name}'"
+            f"{mc_note}..."
+        )
       else:
         for interrupted_name in _interrupted_stages(
             ordered_stages, passport.stamps
@@ -305,7 +331,10 @@ class LightflowRunnerCLI:
               f"⚠️ Stage '{interrupted_name}' was interrupted mid-run and will"
               " be executed again; make sure it is idempotent."
           )
-        print(f"Resuming execution of lightflow '{workflow_proto.name}'...")
+        print(
+            f"Resuming execution of lightflow '{workflow_proto.name}'"
+            f"{mc_note}..."
+        )
       print(f"Passport: {pm.passport_file}")
       self._execute_engine_loop(
           runner,
@@ -313,6 +342,7 @@ class LightflowRunnerCLI:
           passport,
           pm,
           max_poll_wait_seconds=poll_wait_cap,
+          max_concurrency=concurrency_override,
       )
 
   def resume(
@@ -329,6 +359,7 @@ class LightflowRunnerCLI:
       payload_file: Optional[str] = None,
       workflow: Optional[str] = None,
       max_poll_wait_seconds: Optional[int | str] = None,
+      max_concurrency: Optional[int | str] = None,
   ) -> None:
     """Resolves a paused gate, or continues a failed/interrupted run.
 
@@ -361,6 +392,11 @@ class LightflowRunnerCLI:
       workflow: Deprecated alias for `lightflow`.
       max_poll_wait_seconds: Optional per-stage polling wait cap in seconds (`0`
         runs one poll tick and yields immediately with exit 5 if unmet).
+      max_concurrency: Optional override for the manifest's `max_concurrency`
+        (1..64; applies to this invocation only and is not persisted across
+        `resume`). Sequential (`max_concurrency: 1`) manifests reject overrides
+        > 1; parallel manifests accept `--max_concurrency=1` for sequential
+        debugging while keeping outputs-only isolation.
 
     Raises:
       LightflowStateNotFoundError: No state exists for `log_id` (exit 3).
@@ -372,7 +408,15 @@ class LightflowRunnerCLI:
         unknown `--stage`, or a manifest of a different lightflow.
     """
     effective_payload = _resolve_payload_input(payload, payload_file)
-    poll_wait_cap = _parse_max_poll_wait_seconds(max_poll_wait_seconds)
+    poll_wait_cap = _parse_bounded_int_flag(
+        "--max_poll_wait_seconds", max_poll_wait_seconds, min_value=0
+    )
+    concurrency_override = _parse_bounded_int_flag(
+        "--max_concurrency",
+        max_concurrency,
+        min_value=1,
+        max_value=engine.MAX_CONCURRENCY_LIMIT,
+    )
     if not log_id:
       raise ValueError("Missing required '--log_id' run identifier.")
     pm = PassportManager(log_id)
@@ -422,6 +466,7 @@ class LightflowRunnerCLI:
       )
       workflow_proto = engine.load_lightflow(workflow_path)
       _check_same_lightflow(passport, workflow_proto.name, pm.workflow_id)
+      mc_note = _concurrency_note(workflow_proto, concurrency_override)
       _record_manifest_path(
           pm,
           passport,
@@ -434,6 +479,8 @@ class LightflowRunnerCLI:
       for stamp in passport.stamps:
         latest_status[stamp.stage_name] = stamp.status
 
+      reopen_runner: Optional[engine.LightflowEngine] = None
+      reopen_order: list[str] = []
       if (
           stage is not None
           and latest_status.get(stage) == schema.StampStatus.FAILED
@@ -470,6 +517,7 @@ class LightflowRunnerCLI:
                 reopened.resume_command = prior.resume_command
                 break
             latest_status[stage] = schema.StampStatus.PAUSED
+            latest_stamp_for[stage] = reopened
             # Downstream stages were stamped as blocked collateral by the
             # rejection; re-arm them so the decision can flow through.
             reopen_runner = engine.LightflowEngine(
@@ -478,36 +526,41 @@ class LightflowRunnerCLI:
                 log_id=pm.workflow_id,
             )
             try:
-              reopen_runner.compile()
+              reopen_order = reopen_runner.compile()
             except Exception as e:
               raise engine.EngineError(f"Compilation Error: {e}") from e
-            rearm_deps: set[str] = set()
-            for dep in reopen_runner.get_downstream_dependents(stage):
-              if _ran_because_of(reopen_runner, dep, latest_status):
-                print(
-                    f"↻ {dep} re-armed: its ALL_DONE rule ran it after the"
-                    " rejection; it will run again at the end."
-                )
-                rearm_deps.add(dep)
-                rearm_deps.update(
-                    s
-                    for s in reopen_runner.get_downstream_dependents(dep)
-                    if latest_status.get(s) == schema.StampStatus.COMPLETED
-                )
-              elif latest_status.get(dep) in (
-                  schema.StampStatus.FAILED,
-                  schema.StampStatus.SKIPPED,
-              ):
-                rearm_deps.add(dep)
-            for dep in reopen_runner.get_downstream_dependents(stage):
-              if dep in rearm_deps:
-                rearmed = engine.add_stamp(
-                    passport, dep, schema.StampStatus.PENDING
-                )
-                rearmed.message = (
-                    f"Re-armed by {actor} after gate '{stage}' was re-opened."
-                )
-                latest_status[dep] = schema.StampStatus.PENDING
+            rearm_deps, reran = _collect_cascaded_dependents(
+                reopen_runner,
+                [stage],
+                latest_stamp_for,
+                include_pending_roots={stage},
+            )
+            for dep in sorted(reran):
+              print(
+                  f"↻ {dep} re-armed: its ALL_DONE rule ran it after the"
+                  " rejection; it will run again at the end."
+              )
+            rearmed_deps = [dep for dep in reopen_order if dep in rearm_deps]
+            for dep in rearmed_deps:
+              rearmed = engine.add_stamp(
+                  passport,
+                  dep,
+                  schema.StampStatus.PENDING,
+                  reason=schema.Stamp.REARMED,
+              )
+              rearmed.message = (
+                  f"Re-armed by {actor} after gate '{stage}' was re-opened."
+              )
+              latest_status[dep] = schema.StampStatus.PENDING
+            reopen_runner.clear_stage_outputs(
+                passport,
+                (
+                    [stage, *rearmed_deps]
+                    if reopen_runner.is_outputs_only_mode()
+                    else [stage]
+                ),
+                stage_order=reopen_order,
+            )
             print(
                 f"Re-opening rejected gate '{stage}' to apply your decision..."
             )
@@ -533,6 +586,8 @@ class LightflowRunnerCLI:
             payload=effective_payload,
             actor=actor,
             max_poll_wait_seconds=poll_wait_cap,
+            max_concurrency=concurrency_override,
+            mc_note=mc_note,
         )
         return
 
@@ -547,43 +602,38 @@ class LightflowRunnerCLI:
             f"Operator action stage '{stage}' not found in configuration."
         )
 
-      runner = engine.LightflowEngine(
-          workflow_proto, lightflow_path=workflow_path, log_id=pm.workflow_id
-      )
-      try:
-        ordered_stages = runner.compile()
-      except Exception as e:
-        raise engine.EngineError(f"Compilation Error: {e}") from e
+      if reopen_runner is not None:
+        runner = reopen_runner
+        ordered_stages = reopen_order
+      else:
+        runner = engine.LightflowEngine(
+            workflow_proto, lightflow_path=workflow_path, log_id=pm.workflow_id
+        )
+        try:
+          ordered_stages = runner.compile()
+        except Exception as e:
+          raise engine.EngineError(f"Compilation Error: {e}") from e
 
       payload_dict = engine.payload_to_dict(passport.payload)
-      payload_dict["operator"] = operator
 
       if is_reject:
-        if comment:
-          payload_dict["rejection_comment"] = comment
-        payload_dict["resolution"] = "REJECT"
         input_dict: dict[str, Any] = {}
-
         if effective_payload and effective_payload not in ("{}", ""):
           input_dict = _parse_payload_arg(
               effective_payload,
               context_label=f"Operator action stage '{stage}' resume payload",
               allow_outputs=False,
           )
-          payload_dict.update(input_dict)
-
-        payload_dict["operator"] = operator
-        payload_dict["approved"] = False
-        payload_dict["resolution"] = "REJECT"
-        stage_output: dict[str, Any] = {
-            **input_dict,
-            "approved": False,
-            "resolution": "REJECT",
-        }
-        if comment:
-          stage_output["comment"] = comment
-        payload_dict.pop("approval_note", None)
-        _replace_stage_outputs(payload_dict, stage, stage_output)
+        runner.scrub_passport_stamps(passport, payload_dict)
+        runner.apply_gate_decision(
+            payload_dict,
+            stage,
+            input_dict,
+            approved=False,
+            comment=comment,
+            operator=operator,
+            stage_order=ordered_stages,
+        )
         engine.set_payload(passport.payload, payload_dict)
 
         failed_stamp = engine.add_stamp(
@@ -595,18 +645,28 @@ class LightflowRunnerCLI:
         failed_stamp.message = reject_msg
         failed_stamp.reason = schema.Stamp.REJECTED
 
+        rb_notifications: list[tuple[str, str]] = []
         stage_proto = runner.get_stage(stage)
         if stage_proto:
           runner.run_rollback_if_defined(
-              stage, stage_proto, passport, payload_dict, failed_stamp
+              stage,
+              stage_proto,
+              passport,
+              payload_dict,
+              failed_stamp,
+              pending_notifications=rb_notifications,
           )
 
         pm.save_passport(passport)
         engine.send_notification(
             f"Stage Rejected: {stage}", f"🛑 {stage}: rejected"
         )
+        for title, msg in rb_notifications:
+          engine.send_notification(title, msg)
 
-        print(f"Resuming execution after rejection of stage '{stage}'...")
+        print(
+            f"Resuming execution after rejection of stage '{stage}'{mc_note}..."
+        )
         print(f"Passport: {pm.passport_file}")
         self._execute_engine_loop(
             runner,
@@ -614,6 +674,7 @@ class LightflowRunnerCLI:
             passport,
             pm,
             max_poll_wait_seconds=poll_wait_cap,
+            max_concurrency=concurrency_override,
         )
         return
 
@@ -652,19 +713,19 @@ class LightflowRunnerCLI:
             validation_dict.setdefault("approved", True)
           if isinstance(req_keys, list):
             stage_output_keys: set[str] = set()
-            raw_outputs = payload_dict.get(engine.STAGE_OUTPUTS_KEY)
-            if isinstance(raw_outputs, dict):
-              for stage_out in raw_outputs.values():
-                if isinstance(stage_out, dict):
-                  stage_output_keys.update(stage_out.keys())
+            if not runner.is_outputs_only_mode():
+              raw_outputs = payload_dict.get(engine.STAGE_OUTPUTS_KEY)
+              if isinstance(raw_outputs, dict):
+                for stage_out in raw_outputs.values():
+                  if isinstance(stage_out, dict):
+                    stage_output_keys.update(stage_out.keys())
             for req_key in req_keys:
               if (
                   isinstance(req_key, str)
                   and req_key not in validation_dict
                   and req_key in payload_dict
                   and req_key not in stage_output_keys
-                  and req_key
-                  not in (
+                  and req_key not in (
                       "outputs",
                       "operator",
                       "resolution",
@@ -674,33 +735,33 @@ class LightflowRunnerCLI:
                   )
               ):
                 validation_dict[req_key] = payload_dict[req_key]
+                if runner.is_outputs_only_mode():
+                  input_dict[req_key] = payload_dict[req_key]
         try:
           engine.validate_json_schema(validation_dict, schema_dict)
         except ValueError as e:
           detail = engine.redact_text(
               str(e),
-              {**payload_dict, **input_dict},
+              {"_in": payload_dict, "_out": input_dict},
               workflow_proto.secret_keys,
           )
           raise ValueError(
               "Operator action resume payload failed JSON schema"
               f" validation: {detail}"
-          ) from e
+          ) from (
+              None if (detail != str(e) or workflow_proto.secret_keys) else e
+          )
 
-      payload_dict.update(input_dict)
-      if comment:
-        payload_dict["approval_note"] = comment
-      payload_dict["operator"] = operator
-      payload_dict["approved"] = True
-      payload_dict["resolution"] = "APPROVE"
-      stage_output = {**input_dict, "approved": True, "resolution": "APPROVE"}
-      if comment:
-        stage_output["comment"] = comment
-      payload_dict.pop("rejection_comment", None)
-      # A fresh decision replaces (not merges with) any earlier rejection's
-      # output, so stale `comment`/fields do not leak into the approval.
-      _replace_stage_outputs(payload_dict, stage, stage_output)
-
+      runner.scrub_passport_stamps(passport, payload_dict)
+      runner.apply_gate_decision(
+          payload_dict,
+          stage,
+          input_dict,
+          approved=True,
+          comment=comment,
+          operator=operator,
+          stage_order=ordered_stages,
+      )
       engine.set_payload(passport.payload, payload_dict)
 
       stamp = engine.add_stamp(passport, stage, schema.StampStatus.COMPLETED)
@@ -709,20 +770,24 @@ class LightflowRunnerCLI:
         stamp_msg += f" Note: {comment}"
       stamp.message = stamp_msg
 
+      _rearm_yielded_polls(ordered_stages, passport, actor)
       pm.save_passport(passport)
       engine.send_notification(
           f"Stage Completed: {stage}", f"✅ {stage}: completed"
       )
 
-      print(f"Resuming execution of lightflow starting at stage '{stage}'...")
+      print(
+          f"Resuming execution of lightflow starting at stage '{stage}'"
+          f"{mc_note}..."
+      )
       print(f"Passport: {pm.passport_file}")
-      _rearm_yielded_polls(ordered_stages, passport, actor)
       self._execute_engine_loop(
           runner,
           ordered_stages,
           passport,
           pm,
           max_poll_wait_seconds=poll_wait_cap,
+          max_concurrency=concurrency_override,
       )
 
   def _resume_execution(
@@ -740,6 +805,8 @@ class LightflowRunnerCLI:
       *,
       actor: str = "",
       max_poll_wait_seconds: Optional[int] = None,
+      max_concurrency: Optional[int] = None,
+      mc_note: Optional[str] = None,
   ) -> None:
     """Re-arms failed stages, then runs whatever is left of the graph."""
     del log_id
@@ -767,9 +834,20 @@ class LightflowRunnerCLI:
     if paused and not any(
         status == schema.StampStatus.FAILED for status in latest_status.values()
     ):
+      stage_note = ""
+      if stage and stage not in paused:
+        current_status = latest_status.get(stage)
+        stage_status = (
+            schema.StampStatus.Name(current_status).title()
+            if current_status is not None
+            else "Unstarted"
+        )
+        stage_note = (
+            f"Stage '{stage}' is not paused (current status: {stage_status}). "
+        )
       raise LightflowAlreadyPausedError(
-          f"Lightflow is paused at operator action(s) {', '.join(paused)}."
-          f" Answer with 'resume --stage={paused[0]}"
+          f"{stage_note}Lightflow is paused at operator action(s)"
+          f" {', '.join(paused)}. Answer with 'resume --stage={paused[0]}"
           " --resolution=APPROVE|REJECT'."
       )
 
@@ -792,12 +870,20 @@ class LightflowRunnerCLI:
           payload, context_label="Resume payload", allow_outputs=False
       )
 
+    if mc_note is None:
+      mc_note = _concurrency_note(workflow_proto, max_concurrency)
     rearmed = self._rearm_failed_stages(
-        runner, ordered_stages, passport, stage, cascade, actor or operator
+        runner,
+        ordered_stages,
+        passport,
+        stage,
+        cascade,
+        actor or operator,
     )
     if rearmed or extra_payload:
       payload_dict = engine.payload_to_dict(passport.payload)
       if extra_payload:
+        runner.scrub_passport_stamps(passport, payload_dict)
         payload_dict.update(extra_payload)
       payload_dict["operator"] = operator
       engine.set_payload(passport.payload, payload_dict)
@@ -810,7 +896,9 @@ class LightflowRunnerCLI:
           f"⚠️ Stage '{interrupted_name}' was interrupted mid-run and will be"
           " executed again; make sure it is idempotent."
       )
-    print(f"Resuming execution of lightflow '{workflow_proto.name}'...")
+    print(
+        f"Resuming execution of lightflow '{workflow_proto.name}'{mc_note}..."
+    )
     print(f"Passport: {pm.passport_file}")
     self._execute_engine_loop(
         runner,
@@ -818,6 +906,7 @@ class LightflowRunnerCLI:
         passport,
         pm,
         max_poll_wait_seconds=max_poll_wait_seconds,
+        max_concurrency=max_concurrency,
     )
 
   def _rearm_failed_stages(
@@ -892,27 +981,30 @@ class LightflowRunnerCLI:
           )
       ]
 
-    rearm = set(targets)
-    # Decide the wording before PENDING stamps hide the previous state.
-    repolled = {s for s in targets if _latest_stamp_is_poll_yield(passport, s)}
-    reran: list[str] = []
+    # Separate non-yield root failures from live POLL_YIELD targets before
+    # cascading so POLL_YIELD stages downstream of a retried failure (e.g. an
+    # ALL_DONE poll on the failure path) receive REARMED and clear stale state.
+    initial_polls = {
+        s for s in targets if _latest_stamp_is_poll_yield(passport, s)
+    }
+    failed_roots = {s for s in targets if s not in initial_polls}
+    cascaded_from_failures: set[str] = set()
     if cascade:
-      for target in targets:
-        for dep in runner.get_downstream_dependents(target):
-          if latest_status.get(dep) in (
-              schema.StampStatus.FAILED,
-              schema.StampStatus.SKIPPED,
-          ):
-            rearm.add(dep)
-          elif _ran_because_of(runner, dep, latest_status):
-            rearm.add(dep)
-            reran.append(dep)
-            rearm.update(
-                s
-                for s in runner.get_downstream_dependents(dep)
-                if latest_status.get(s) == schema.StampStatus.COMPLETED
-            )
-    for dep in sorted(set(reran)):
+      for target in failed_roots:
+        cascaded_from_failures.update(runner.get_downstream_dependents(target))
+    repolled = initial_polls - cascaded_from_failures
+
+    rearm = set(targets)
+    reran: set[str] = set()
+    if cascade:
+      cascaded_rearm, reran = _collect_cascaded_dependents(
+          runner,
+          targets,
+          latest_stamp,
+          include_pending_roots=failed_roots,
+      )
+      rearm.update(cascaded_rearm)
+    for dep in sorted(reran):
       print(
           f"↻ {dep} re-armed: its ALL_DONE rule ran it on the failure path;"
           " it will run again at the end."
@@ -922,21 +1014,33 @@ class LightflowRunnerCLI:
       if stage_name not in rearm:
         continue
       previous = schema.StampStatus.Name(latest_status[stage_name]).title()
-      stamp = engine.add_stamp(passport, stage_name, schema.StampStatus.PENDING)
+      stamp = engine.add_stamp(
+          passport,
+          stage_name,
+          schema.StampStatus.PENDING,
+          reason=(
+              schema.Stamp.POLL_RESUME
+              if stage_name in repolled
+              else schema.Stamp.REARMED
+          ),
+      )
       stamp.message = (
           f"Re-armed for retry by {operator} (previous status: {previous})."
       )
 
     rearmed = [s for s in ordered_stages if s in rearm]
     if rearmed:
-      failed = [s for s in rearmed if s in targets and s not in repolled]
-      if failed:
-        payload_dict = engine.payload_to_dict(passport.payload)
-        for stage_name in failed:
-          _replace_stage_outputs(payload_dict, stage_name, {})
-        engine.set_payload(passport.payload, payload_dict)
+      failed = [s for s in rearmed if s in failed_roots]
+      to_clear = (
+          [s for s in rearmed if s not in repolled]
+          if runner.is_outputs_only_mode()
+          else failed
+      )
+      runner.clear_stage_outputs(passport, to_clear, stage_order=ordered_stages)
       polls = [s for s in rearmed if s in repolled]
-      downstream = [s for s in rearmed if s not in targets]
+      downstream = [
+          s for s in rearmed if s not in failed_roots and s not in repolled
+      ]
       parts = []
       if failed:
         parts.append(f"Re-armed failed stage(s): {', '.join(failed)}")
@@ -979,8 +1083,13 @@ class LightflowRunnerCLI:
     if not log_id:
       raise ValueError("Missing required '--log_id' run identifier.")
     pm = PassportManager(log_id)
-    passport = pm.load_passport()
+    passport, running = pm.read_snapshot()
     if not passport:
+      if running:
+        raise LightflowRunningError(
+            f"Lightflow '{log_id}' is currently initializing in another"
+            " process; check 'status' again shortly."
+        )
       state_root = os.path.dirname(pm.resolved_path)
       where = (
           f"under {state_root}"
@@ -995,7 +1104,6 @@ class LightflowRunnerCLI:
         lightflow or workflow, passport, log_id, engine.resolve_lightflow_path
     )
     lightflow_proto = engine.load_lightflow(lightflow_path)
-    running = pm.is_locked()
     _check_same_lightflow(passport, lightflow_proto.name, pm.workflow_id)
     explicit_path = bool(lightflow or workflow)
     recorded_path = passport.lightflow_path or ""
@@ -1009,7 +1117,7 @@ class LightflowRunnerCLI:
       # mutation `status` performs, and it does so under the run lock on a
       # fresh copy so a concurrent `resume` cannot be overwritten.
       try:
-        with pm.lock(exclusive=True):
+        with pm.lock(exclusive=True, remove_if_uninitialized=True):
           fresh = pm.load_passport()
           if fresh is not None:
             _record_manifest_path(
@@ -1022,8 +1130,10 @@ class LightflowRunnerCLI:
     runner = engine.LightflowEngine(
         lightflow_proto, lightflow_path=lightflow_path, log_id=pm.workflow_id
     )
+    compiled_ok = False
     try:
       ordered_stages = runner.compile()
+      compiled_ok = True
     except Exception as e:  # pylint: disable=broad-exception-caught
       # `status` only needs an order; still show the run for a manifest that
       # was edited or broke after it started.
@@ -1076,10 +1186,11 @@ class LightflowRunnerCLI:
       if not name:
         print(f"  ⬜ {stage_name}: not started")
         continue
+      stage_stamp = latest[stage_name]
       detail = ""
       if name in ("FAILED", "REJECTED", "PENDING", "SKIPPED", "WAITING"):
         message = engine.redact_text(
-            latest[stage_name].message or "", payload_dict, secret_keys
+            stage_stamp.message or "", payload_dict, secret_keys
         )
         if name == "WAITING":
           # Lead with what the operator needs: the last progress seen.
@@ -1094,16 +1205,33 @@ class LightflowRunnerCLI:
           summary = f"{why}; last progress: {progress}" if progress else why
         else:
           summary = engine.summarise(message).removeprefix("Skipped: ")
-          if "Rollback executed successfully" in message:
+          rb_outcome = (
+              state_lib.rollback_outcome(stage_stamp.message or "")
+              if name in ("FAILED", "REJECTED")
+              else ""
+          )
+          if rb_outcome == "rolled_back":
             summary = f"{summary} · rolled back" if summary else "rolled back"
-          elif "Rollback action" in message and "failed" in message:
+          elif rb_outcome == "failed":
             summary = (
                 f"{summary} · rollback FAILED" if summary else "rollback FAILED"
+            )
+          elif rb_outcome == "skipped":
+            summary = (
+                f"{summary} · rollback SKIPPED"
+                if summary
+                else "rollback SKIPPED"
             )
         detail = f" ({summary})" if summary else ""
       elif name == "BLOCKED":
         detail = " (upstream failed or was rejected)"
-      if name == "PENDING" and not running and not detail:
+      # Keep `not detail` so a mid-poll PENDING stamp carrying tick progress
+      # surfaces as `pending (<progress>)` rather than hiding its progress text.
+      if (
+          not running
+          and not detail
+          and _is_execution_pending_stamp(stage_stamp)
+      ):
         print(
             f"  ⚠️ {stage_name}: interrupted (was in flight when the process"
             " exited; will re-run on resume)"
@@ -1158,12 +1286,15 @@ class LightflowRunnerCLI:
           )
       )
 
-      provenance = engine.top_level_key_provenance(payload_dict)
-      if provenance:
-        print("\nTOP-LEVEL KEY PROVENANCE (payload.<key> ← last writer):")
-        for key, (owner, others) in sorted(provenance.items()):
-          also = f"  (also set by: {', '.join(others)})" if others else ""
-          print(f"  {key} ← {owner}{also}")
+      if not (compiled_ok and runner.is_outputs_only_mode()):
+        provenance = engine.top_level_key_provenance(
+            payload_dict, stage_order=ordered_stages
+        )
+        if provenance:
+          print("\nTOP-LEVEL KEY PROVENANCE (payload.<key> ← last writer):")
+          for key, (owner, others) in sorted(provenance.items()):
+            also = f"  (also set by: {', '.join(others)})" if others else ""
+            print(f"  {key} ← {owner}{also}")
 
       print("\nSTAGE STAMPS LOG:")
       pending_since: dict[str, float] = {}
@@ -1179,7 +1310,10 @@ class LightflowRunnerCLI:
         took = ""
         epoch = _stamp_epoch(stamp)
         if stamp.status == schema.StampStatus.PENDING:
-          pending_since[stamp.stage_name] = epoch
+          if _is_execution_pending_stamp(stamp):
+            pending_since[stamp.stage_name] = epoch
+          else:
+            pending_since.pop(stamp.stage_name, None)
         elif stamp.stage_name in pending_since and epoch:
           started = pending_since.pop(stamp.stage_name)
           if started:
@@ -1222,6 +1356,7 @@ class LightflowRunnerCLI:
       *,
       payload_file: Optional[str] = None,
       workflow: Optional[str] = None,
+      max_concurrency: Optional[int | str] = None,
   ) -> None:
     """Traces the DAG without side effects and reports what would happen.
 
@@ -1244,6 +1379,10 @@ class LightflowRunnerCLI:
       log_id: Optional; only used to render concrete `resume` commands.
       payload_file: Path to a JSON file with the seed payload.
       workflow: Deprecated alias for `lightflow`.
+      max_concurrency: Optional override for the manifest's `max_concurrency`
+        (1..64; sequential `max_concurrency: 1` manifests reject overrides > 1,
+        while parallel manifests accept `--max_concurrency=1` for sequential
+        debugging).
 
     Raises:
       LightflowRunFailedError: At least one stage would fail at runtime (the
@@ -1257,6 +1396,7 @@ class LightflowRunnerCLI:
         log_id=log_id,
         payload_file=payload_file,
         workflow=workflow,
+        max_concurrency=max_concurrency,
     )
 
   def render(
@@ -1288,7 +1428,7 @@ class LightflowRunnerCLI:
     passport_proto = None
     if log_id:
       pm = PassportManager(log_id)
-      passport_proto = pm.load_passport()
+      passport_proto, _ = pm.read_snapshot()
       if passport_proto is not None:
         workflow_path = _manifest_for_run(
             resolved_lightflow,
@@ -1359,6 +1499,26 @@ class LightflowRunnerCLI:
 
     engine.send_notification(title, message)
 
+  def _handle_unexpected_failure(
+      self,
+      runner: engine.LightflowEngine,
+      passport: schema.Passport,
+      exc: Exception,
+  ) -> None:
+    """Notifies and logs an unexpected engine failure (already persisted)."""
+    redacted_err = engine.redact_text(
+        str(exc),
+        engine.payload_to_dict(passport.payload),
+        runner.workflow.secret_keys,
+    )
+    self._send_status_notification(
+        runner,
+        passport,
+        f"Execution Failed: {redacted_err}",
+        is_failed=True,
+    )
+    engine.safe_print(f"\nExecution Failed: {redacted_err}")
+
   def _execute_engine_loop(
       self,
       runner: engine.LightflowEngine,
@@ -1367,8 +1527,9 @@ class LightflowRunnerCLI:
       pm: PassportManager,
       *,
       max_poll_wait_seconds: Optional[int] = None,
+      max_concurrency: Optional[int] = None,
   ) -> None:
-    """Iterates through topological stages, running executable steps.
+    """Runs the DAG through `runner.execute` and surfaces the final outcome.
 
     A polling stage that yields is parked, not broken: everything downstream
     of it is left untouched (no blocked-collateral stamps) while independent
@@ -1380,6 +1541,8 @@ class LightflowRunnerCLI:
       passport: The run's Passport (persisted after every stage).
       pm: Its PassportManager.
       max_poll_wait_seconds: Optional per-stage polling wait cap in seconds.
+      max_concurrency: Optional concurrency override; defaults to the manifest's
+        `max_concurrency` (1).
 
     Raises:
       engine.OperatorActionSuspended: A gate paused the run (exit 2).
@@ -1387,76 +1550,16 @@ class LightflowRunnerCLI:
       LightflowRunFailedError: A stage failed or a gate was rejected (exit 1);
         the footer has already been printed (`already_reported`).
     """
-    # A gate that pauses is parked exactly like a polling yield: its
-    # dependents are shadowed and independent branches keep running, so one
-    # run surfaces every failure and every open gate, not just the first.
-    waiting_shadow: set[str] = set()
-    latest_status = {
-        stamp.stage_name: stamp.status for stamp in passport.stamps
-    }
-    for name, status in latest_status.items():
-      if status == schema.StampStatus.PAUSED or _latest_stamp_is_poll_yield(
-          passport, name
-      ):
-        waiting_shadow.update(runner.get_downstream_dependents(name))
-    for stage_name in ordered_stages:
-      latest_status = {
-          stamp.stage_name: stamp.status for stamp in passport.stamps
-      }
-
-      if stage_name in waiting_shadow or latest_status.get(stage_name) in (
-          schema.StampStatus.COMPLETED,
-          schema.StampStatus.SKIPPED,
-          schema.StampStatus.FAILED,
-          schema.StampStatus.PAUSED,
-      ):
-        continue
-
-      try:
-        passport = runner.execute_stage(
-            stage_name,
-            passport,
-            save_callback=pm.save_passport,
-            max_poll_wait_seconds=max_poll_wait_seconds,
-        )
-        pm.save_passport(passport)
-        if _latest_stamp_is_poll_yield(passport, stage_name):
-          waiting_shadow.update(runner.get_downstream_dependents(stage_name))
-      except engine.OperatorActionSuspended:
-        pm.save_passport(passport)
-        waiting_shadow.update(runner.get_downstream_dependents(stage_name))
-      except (engine.StageTimeoutError, engine.EngineError) as err:
-        # The engine stamps FAILED before raising; make sure of it, so the
-        # footer and `status` never see an unfinished stage after an error.
-        if (
-            not passport.stamps
-            or passport.stamps[-1].stage_name != stage_name
-            or passport.stamps[-1].status != schema.StampStatus.FAILED
-        ):
-          engine.add_stamp(
-              passport, stage_name, schema.StampStatus.FAILED, str(err)
-          )
-        # Stage failure or timeout has already been stamped as FAILED (and
-        # rolled back if configured) inside execute_stage. Persist the passport
-        # and continue walking the DAG so independent branches and ALL_DONE
-        # cleanup stages can still execute before failing the overall workflow
-        # at the end.
-        pm.save_passport(passport)
-      except Exception as e:
-        pm.save_passport(passport)
-        redacted_err = engine.redact_text(
-            str(e),
-            engine.payload_to_dict(passport.payload),
-            runner.workflow.secret_keys,
-        )
-        self._send_status_notification(
-            runner,
-            passport,
-            f"Execution Failed: {redacted_err}",
-            is_failed=True,
-        )
-        print(f"\nExecution Failed: {redacted_err}")
-        raise
+    try:
+      runner.execute(
+          passport,
+          save_callback=pm.save_passport,
+          max_concurrency=max_concurrency,
+          max_poll_wait_seconds=max_poll_wait_seconds,
+      )
+    except Exception as e:
+      self._handle_unexpected_failure(runner, passport, e)
+      raise
 
     latest_status = {}
     for stamp in passport.stamps:
@@ -1512,6 +1615,7 @@ class LightflowRunnerCLI:
       raise engine.OperatorActionSuspended(briefing + engine.GATE_FOOTER)
 
     if failed_stages:
+
       def _msg(name: str) -> str:
         stamp = latest_stamp_by_stage.get(name)
         return (stamp.message or "") if stamp else ""
@@ -1525,15 +1629,26 @@ class LightflowRunnerCLI:
       # --- Parked on an external condition: not a failure.
       if yielded and not roots and not rejected:
         name = yielded[0]
-        m = _LAST_PROGRESS_RE.search(_msg(name))
-        progress = f" Last progress: {_redact(m.group(1))}." if m else ""
-        headline = (
-            f"⏳ Lightflow is waiting: polling stage '{name}' yielded before"
-            f" its condition was met.{progress}"
-        )
+        if len(yielded) > 1:
+          names_str = ", ".join(f"'{n}'" for n in yielded)
+          headline = (
+              f"⏳ Lightflow is waiting: polling stages {names_str} yielded"
+              " before their conditions were met."
+          )
+        else:
+          m = _LAST_PROGRESS_RE.search(_msg(name))
+          progress = f" Last progress: {_redact(m.group(1))}." if m else ""
+          headline = (
+              f"⏳ Lightflow is waiting: polling stage '{name}' yielded before"
+              f" its condition was met.{progress}"
+          )
         self._send_status_notification(runner, passport, headline)
         print(f"\n{headline}")
         for y_name in yielded:
+          if len(yielded) > 1:
+            ym = _LAST_PROGRESS_RE.search(_msg(y_name))
+            if ym:
+              print(f"Last progress ({y_name}): {_redact(ym.group(1))}")
           y_stamp = latest_stamp_by_stage.get(y_name)
           if y_stamp and y_stamp.instructions:
             label = (
@@ -1551,14 +1666,22 @@ class LightflowRunnerCLI:
       # --- Operator said no: terminal unless deliberately re-opened.
       if rejected and not roots:
         gate = rejected[0]
-        headline = (
-            f"🛑 Lightflow stopped: operator gate '{gate}' was rejected"
-            f" ({engine.summarise(_redact(_msg(gate)))})."
-        )
+        if len(rejected) > 1:
+          headline = (
+              "🛑 Lightflow stopped: operator gate(s)"
+              f" {', '.join(rejected)} were rejected."
+          )
+        else:
+          headline = (
+              f"🛑 Lightflow stopped: operator gate '{gate}' was rejected"
+              f" ({engine.summarise(_redact(_msg(gate)))})."
+          )
         self._send_status_notification(
             runner, passport, headline, is_failed=True
         )
         print(f"\n{headline}")
+        if yielded:
+          print(f"⏳ Waiting on external condition: {', '.join(yielded)}")
         if paused:
           print(
               f"⏸️ Open gate(s), still awaiting a decision: {', '.join(paused)}"
@@ -1573,11 +1696,11 @@ class LightflowRunnerCLI:
           placeholder = engine.payload_placeholder(
               gate_stage.operator_action.json_schema
           )
-        placeholder = placeholder or "--payload='{...}'"
+        payload_suffix = f" {placeholder}" if placeholder else ""
         print(
             "Nothing to fix. To re-open the gate and decide again in one"
             f" call:\n  {resume_cmd} --stage={gate} --resolution=APPROVE"
-            f" {placeholder}\n(or just"
+            f"{payload_suffix}\n(or just"
             f" {resume_cmd} --stage={gate} to re-open it and pause there)."
         )
         raise LightflowRunFailedError(headline, already_reported=True)
@@ -1607,15 +1730,18 @@ class LightflowRunnerCLI:
       print(f"\n{err_msg}")
       print("❌ Root failure(s):")
       for s_name in roots:
-        lines = _redact(_msg(s_name)).splitlines()
+        raw_msg = _msg(s_name)
+        lines = _redact(raw_msg).splitlines()
         first = lines[0] if lines else ""
-        rolled = (
-            " · rolled back"
-            if "Rollback executed successfully" in _msg(s_name)
-            else ""
-        )
+        rb_outcome = state_lib.rollback_outcome(raw_msg)
+        if rb_outcome == "rolled_back":
+          rolled = " · rolled back"
+        elif rb_outcome == "skipped":
+          rolled = " · rollback SKIPPED"
+        else:
+          rolled = ""
         print(f"  - {s_name}: {first}{rolled}")
-        rb_fail = _ROLLBACK_FAILED_RE.search(_msg(s_name))
+        rb_fail = _ROLLBACK_FAILED_RE.search(raw_msg)
         if rb_fail:
           print(
               f"    ⚠️ rollback '{rb_fail.group(1)}' ALSO FAILED:"

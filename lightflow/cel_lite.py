@@ -20,6 +20,7 @@ import ast
 import difflib
 import operator
 import re
+import threading
 from typing import Any, Optional
 
 # Top-level payload key under which each stage's action result is mirrored.
@@ -44,7 +45,7 @@ class StageTimeoutError(EngineError):
   consults it so a retry or rollback never overlaps an attempt still running.
   """
 
-  worker: Any = None
+  worker: Optional[threading.Thread] = None
 
 
 class MissingFieldError(EngineError):
@@ -258,64 +259,123 @@ def parse_expression(expr: str) -> Optional[ast.Expression]:
   return tree
 
 
+def _is_payload_node(node: ast.AST) -> bool:
+  """Returns True if `node` is the top-level `payload` identifier."""
+  return isinstance(node, ast.Name) and node.id == "payload"
+
+
 def _is_payload_outputs_node(node: ast.AST) -> bool:
-  """Returns True if `node` represents `payload.outputs` or `payload['outputs']`."""
+  """Returns True for `payload.outputs`, `payload['outputs']`, or `payload.get('outputs', ...)`."""
   if (
       isinstance(node, ast.Attribute)
       and node.attr == "outputs"
-      and isinstance(node.value, ast.Name)
-      and node.value.id == "payload"
+      and _is_payload_node(node.value)
   ):
     return True
   if (
       isinstance(node, ast.Subscript)
-      and isinstance(node.value, ast.Name)
-      and node.value.id == "payload"
+      and _is_payload_node(node.value)
       and isinstance(node.slice, ast.Constant)
       and node.slice.value == "outputs"
   ):
     return True
+  if (
+      isinstance(node, ast.Call)
+      and isinstance(node.func, ast.Attribute)
+      and node.func.attr == "get"
+      and _is_payload_node(node.func.value)
+      and 1 <= len(node.args) <= 2
+      and isinstance(node.args[0], ast.Constant)
+      and node.args[0].value == "outputs"
+  ):
+    return True
   return False
+
+
+def _extract_dict_key_refs(
+    tree: Optional[ast.AST],
+    is_target: Any,
+    *,
+    include_optional: bool = True,
+    skip_has_calls: bool = False,
+    exclude_keys: tuple[str, ...] = (),
+) -> list[str]:
+  """Extracts distinct string keys accessed on AST nodes matching `is_target`."""
+  refs: list[str] = []
+  if tree is None:
+    return refs
+
+  call_funcs = {
+      node.func for node in ast.walk(tree) if isinstance(node, ast.Call)
+  }
+
+  def _record(key: Optional[str]) -> None:
+    if key is not None and key not in exclude_keys and key not in refs:
+      refs.append(key)
+
+  def _visit(node: ast.AST) -> None:
+    if (
+        skip_has_calls
+        and isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "has"
+    ):
+      return
+    if (
+        isinstance(node, ast.Attribute)
+        and node not in call_funcs
+        and is_target(node.value)
+    ):
+      _record(node.attr)
+    elif (
+        isinstance(node, ast.Subscript)
+        and is_target(node.value)
+        and isinstance(node.slice, ast.Constant)
+        and isinstance(node.slice.value, str)
+    ):
+      _record(node.slice.value)
+    elif (
+        include_optional
+        and isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and is_target(node.func.value)
+        and node.func.attr in ("get", "has", "contains")
+        and 1 <= len(node.args) <= 2
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    ):
+      _record(node.args[0].value)
+    elif include_optional and isinstance(node, ast.Compare):
+      left_node: ast.AST = node.left
+      if len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+        while isinstance(left_node, ast.UnaryOp) and isinstance(
+            left_node.op, ast.Invert
+        ):
+          left_node = left_node.operand
+      prev = left_node
+      for op, comp in zip(node.ops, node.comparators):
+        if (
+            isinstance(op, (ast.In, ast.NotIn))
+            and is_target(comp)
+            and isinstance(prev, ast.Constant)
+            and isinstance(prev.value, str)
+        ):
+          _record(prev.value)
+        prev = comp
+    for child in ast.iter_child_nodes(node):
+      _visit(child)
+
+  _visit(tree)
+  return refs
 
 
 def extract_payload_output_stage_refs(
     tree: Optional[ast.Expression],
 ) -> list[str]:
   """Extracts stage names referenced under `payload.outputs.<stage>` in AST."""
-  if tree is None:
-    return []
-  refs: list[str] = []
-  call_funcs = {
-      node.func for node in ast.walk(tree) if isinstance(node, ast.Call)
-  }
-  for node in ast.walk(tree):
-    if (
-        isinstance(node, ast.Attribute)
-        and node not in call_funcs
-        and _is_payload_outputs_node(node.value)
-    ):
-      if node.attr not in refs:
-        refs.append(node.attr)
-    elif (
-        isinstance(node, ast.Subscript)
-        and _is_payload_outputs_node(node.value)
-        and isinstance(node.slice, ast.Constant)
-        and isinstance(node.slice.value, str)
-    ):
-      if node.slice.value not in refs:
-        refs.append(node.slice.value)
-    elif (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr in ("has", "get")
-        and _is_payload_outputs_node(node.func.value)
-        and 1 <= len(node.args) <= 2
-        and isinstance(node.args[0], ast.Constant)
-        and isinstance(node.args[0].value, str)
-    ):
-      if node.args[0].value not in refs:
-        refs.append(node.args[0].value)
-  return refs
+  return _extract_dict_key_refs(
+      tree, _is_payload_outputs_node, include_optional=True
+  )
 
 
 def _suggest_key(missing: str, available: dict[str, Any]) -> str:
@@ -330,59 +390,37 @@ def _suggest_key(missing: str, available: dict[str, Any]) -> str:
   return f"; available: {shown}"
 
 
-def extract_top_level_payload_refs(tree: Optional[ast.Expression]) -> list[str]:
+def extract_top_level_payload_refs(
+    tree: Optional[ast.Expression], *, include_optional: bool = False
+) -> list[str]:
   """Lists top-level payload keys an expression reads (`payload.<key>`).
 
   Used by dry-run to tell an author which `--payload` keys a branch needs
-  before it can be traced. References inside `has(...)` are excluded, since
-  their whole point is to tolerate absence. `payload.outputs.*` is excluded
-  too; those are covered by `extract_payload_output_stage_refs`.
+  before it can be traced, and by the compiler (with `include_optional=True`)
+  to validate parallel `polling_policy.condition` expressions and warn about
+  overwritten top-level keys in sequential workflows. By default,
+  references inside `has(...)` are excluded since their whole point is to
+  tolerate absence; when `include_optional=True`, `has(...)`,
+  `payload.get/has/contains("<key>")`, and `"<key>" in/not in payload` are
+  included too. `payload.outputs.*` is always excluded; those are covered by
+  `extract_payload_output_stage_refs`.
 
   Args:
     tree: A parsed expression, or None.
+    include_optional: When True, include optional-existence/lookup reads such as
+      `has(payload.k)`, `payload.get("k", ...)`, `payload.has("k")`,
+      `payload.contains("k")`, and `"k" in payload`.
 
   Returns:
     Distinct key names in first-seen order.
   """
-  refs: list[str] = []
-  if tree is None:
-    return refs
-
-  call_funcs = {
-      node.func for node in ast.walk(tree) if isinstance(node, ast.Call)
-  }
-
-  def _is_payload(node: ast.AST) -> bool:
-    return isinstance(node, ast.Name) and node.id == "payload"
-
-  def _visit(node: ast.AST) -> None:
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "has"
-    ):
-      return
-    key: Optional[str] = None
-    if (
-        isinstance(node, ast.Attribute)
-        and node not in call_funcs
-        and _is_payload(node.value)
-    ):
-      key = node.attr
-    elif (
-        isinstance(node, ast.Subscript)
-        and _is_payload(node.value)
-        and isinstance(node.slice, ast.Constant)
-        and isinstance(node.slice.value, str)
-    ):
-      key = node.slice.value
-    if key is not None and key != STAGE_OUTPUTS_KEY and key not in refs:
-      refs.append(key)
-    for child in ast.iter_child_nodes(node):
-      _visit(child)
-
-  _visit(tree)
-  return refs
+  return _extract_dict_key_refs(
+      tree,
+      _is_payload_node,
+      include_optional=include_optional,
+      skip_has_calls=not include_optional,
+      exclude_keys=(STAGE_OUTPUTS_KEY,),
+  )
 
 
 _MAX_SEQUENCE_REPEAT = 10_000
@@ -481,6 +519,30 @@ def _safe_mod(left: Any, right: Any) -> Any:
         f" {type(left).__name__} and {type(right).__name__}."
     )
   return operator.mod(left, right)
+
+
+def find_output_locations(payload_dict: dict[str, Any], key: str) -> list[str]:
+  """Returns sorted stage names whose `payload.outputs.<stage>` contains `key`."""
+  outputs = payload_dict.get(STAGE_OUTPUTS_KEY)
+  if not isinstance(outputs, dict):
+    return []
+  return sorted(
+      str(stage)
+      for stage, recorded in outputs.items()
+      if isinstance(recorded, dict) and key in recorded
+  )
+
+
+def _suggest_output_location(payload_dict: dict[str, Any], key: str) -> str:
+  """Suggests `payload.outputs.<stage>.<key>` when `key` lives under `outputs`."""
+  matches = find_output_locations(payload_dict, key)
+  if not matches:
+    return ""
+  refs = ", ".join(f"payload.outputs.{stage}.{key}" for stage in matches)
+  return (
+      f"; found in {refs} (use payload.outputs.<stage>.{key} to read stage"
+      " outputs)"
+  )
 
 
 class SafeCelEvaluator:
@@ -626,8 +688,14 @@ class SafeCelEvaluator:
       # attributes (e.g. keys, values, items)
       if isinstance(value, dict):
         if self.strict and attr not in value:
+          out_hint = (
+              _suggest_output_location(value, attr)
+              if value is self.context.get("payload")
+              else ""
+          )
+          hint = out_hint or _suggest_key(attr, value)
           raise MissingFieldError(
-              f"no such key '{attr}'{_suggest_key(attr, value)}"
+              f"no such key '{attr}'{hint}"
               " (strict_expressions is on; guard optional keys with has(...))"
           )
         return value.get(attr)
@@ -666,11 +734,14 @@ class SafeCelEvaluator:
         return value[slice_val]
       except (KeyError, IndexError, TypeError) as e:
         if self.strict:
-          hint = (
-              _suggest_key(str(slice_val), value)
-              if isinstance(value, dict) and isinstance(slice_val, str)
-              else ""
-          )
+          hint = ""
+          if isinstance(value, dict) and isinstance(slice_val, str):
+            out_hint = (
+                _suggest_output_location(value, slice_val)
+                if value is self.context.get("payload")
+                else ""
+            )
+            hint = out_hint or _suggest_key(slice_val, value)
           raise MissingFieldError(
               f"no such key/index {slice_val!r}{hint} (strict_expressions is"
               " on; guard optional keys with has(...))"

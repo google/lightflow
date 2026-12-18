@@ -14,7 +14,8 @@
 # limitations under the License.
 """Context-footprint measurement for the bundled Lightflow example workflows.
 
-Drives the seven example workflows end to end through the Lightflow CLI with
+Drives the seven sequential example workflows end to end through the Lightflow
+CLI with
 scripted operator inputs and records, per CLI call, what an agent would have
 emitted (the command line, plus any file it authored) and read back (stdout and
 stderr). It also records the size of the state Lightflow keeps on disk

@@ -21,7 +21,7 @@ import shutil
 import subprocess
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 _SUMMARY_MAX_CHARS = 140
 
@@ -48,21 +48,37 @@ def summarise(text: str) -> str:
   return first + ("..." if overlong or rest.strip() else "")
 
 
+_NOTIFICATION_LOCK = threading.Lock()
+_PRINT_LOCK = threading.Lock()
 _NOTIFICATION_THREADS: list[threading.Thread] = []
 _NOTIFICATION_HANDLERS: list[Callable[[str, str], None]] = []
+
+
+def safe_print(*args: Any, **kwargs: Any) -> None:
+  """Thread-safe `print` preventing interleaved lines under concurrency."""
+  with _PRINT_LOCK:
+    print(*args, **kwargs)
 
 
 def register_notification_handler(
     handler: Callable[[str, str], None],
 ) -> None:
-  """Registers a callback `(title, content)` invoked on stage notifications."""
-  if handler not in _NOTIFICATION_HANDLERS:
-    _NOTIFICATION_HANDLERS.append(handler)
+  """Registers a callback `(title, content)` invoked on stage notifications.
+
+  Handlers always run on the coordinator thread after stage state is persisted.
+
+  Args:
+    handler: Callback accepting `(title, content)` strings.
+  """
+  with _NOTIFICATION_LOCK:
+    if handler not in _NOTIFICATION_HANDLERS:
+      _NOTIFICATION_HANDLERS.append(handler)
 
 
 def clear_notification_handlers() -> None:
   """Removes all registered in-process notification callbacks."""
-  _NOTIFICATION_HANDLERS.clear()
+  with _NOTIFICATION_LOCK:
+    _NOTIFICATION_HANDLERS.clear()
 
 
 # Notification titles that are worth interrupting an agent for. Everything
@@ -101,7 +117,9 @@ def send_notification(title: str, content: str) -> None:
     title: Short event title, e.g. "Stage Failed: publish".
     content: One-line human-readable body.
   """
-  for handler in list(_NOTIFICATION_HANDLERS):
+  with _NOTIFICATION_LOCK:
+    handlers = list(_NOTIFICATION_HANDLERS)
+  for handler in handlers:
     try:
       handler(title, content)
     except Exception:  # pylint: disable=broad-exception-caught
@@ -129,40 +147,46 @@ def send_notification(title: str, content: str) -> None:
       content,
   ]
 
-  _NOTIFICATION_THREADS[:] = [t for t in _NOTIFICATION_THREADS if t.is_alive()]
-  prev_thread = _NOTIFICATION_THREADS[-1] if _NOTIFICATION_THREADS else None
+  with _NOTIFICATION_LOCK:
+    _NOTIFICATION_THREADS[:] = [
+        t for t in _NOTIFICATION_THREADS if t.is_alive()
+    ]
+    prev_thread = _NOTIFICATION_THREADS[-1] if _NOTIFICATION_THREADS else None
 
-  def run_cmd():
-    if prev_thread is not None:
+    def run_cmd():
+      if prev_thread is not None:
+        try:
+          prev_thread.join(timeout=5.0)
+        except Exception:  # pylint: disable=broad-exception-caught
+          pass
       try:
-        prev_thread.join(timeout=5.0)
+        subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=15,
+        )
       except Exception:  # pylint: disable=broad-exception-caught
         pass
-    try:
-      subprocess.run(
-          cmd,
-          stdout=subprocess.DEVNULL,
-          stderr=subprocess.DEVNULL,
-          check=False,
-          timeout=15,
-      )
-    except Exception:  # pylint: disable=broad-exception-caught
-      pass
 
-  # Run in a fire-and-forget daemon thread to prevent blocking and avoid
-  # zombie processes
-  t = threading.Thread(target=run_cmd, daemon=True)
-  _NOTIFICATION_THREADS.append(t)
-  t.start()
+    # Run in a fire-and-forget daemon thread to prevent blocking and avoid
+    # zombie processes. Start under the lock so a subsequent notification never
+    # joins `prev_thread` before it has started.
+    t = threading.Thread(target=run_cmd, daemon=True)
+    t.start()
+    _NOTIFICATION_THREADS.append(t)
 
 
 def wait_for_notifications(timeout: float = 5.0) -> None:
   """Waits for all pending notification threads to finish."""
+  with _NOTIFICATION_LOCK:
+    pending = list(_NOTIFICATION_THREADS)
+    _NOTIFICATION_THREADS.clear()
   start_time = time.monotonic()
-  for t in list(_NOTIFICATION_THREADS):
+  for t in pending:
     elapsed = time.monotonic() - start_time
     remaining = timeout - elapsed
     if remaining <= 0:
       break
     t.join(timeout=remaining)
-  _NOTIFICATION_THREADS.clear()

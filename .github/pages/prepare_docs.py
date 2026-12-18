@@ -59,6 +59,11 @@ EXAMPLES = [
         "Tenant GitOps Onboarding Example",
         "22-stage multi-branch Kubernetes, Cloud IAM, and GitOps PR merge-loop workflow example in Lightflow.",
     ),
+    (
+        "parallel_release_checks",
+        "Parallel Release Checks Example",
+        "Fan-out / fan-in DAG demonstrating bounded local parallelism (max_concurrency: 3), outputs-only isolation, rollback, and selective resume in Lightflow.",
+    ),
 ]
 
 

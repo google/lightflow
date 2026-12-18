@@ -14,12 +14,13 @@ When working via a shell/bash tool (`python3 -m lightflow` is equivalent to
 # 1. Validate manifest
 lightflow dry_run --lightflow=lightflow.yaml
 
-# 2. Start run (supports --payload='{...}', --payload=@file.json, or --payload_file=file.json)
+# 2. Start run (supports --payload='{...}', --payload=@file.json, --payload_file=file.json,
+#    and optional --max_concurrency=<1..64> on parallel manifests)
 lightflow start --lightflow=lightflow.yaml --log_id=my_run --payload='{}'
 
 # 3. Check status (exit 0 done, 1 failed, 2 paused, 3 no state, 4 running, 5 waiting on a poll;
 #    prints Passport path + per-stage lines with failure/pending progress messages;
-#    add --verbose for payload, per-key provenance + Mermaid). --lightflow is
+#    add --verbose for payload, sequential-mode per-key provenance + Mermaid). --lightflow is
 #    optional for runs started by this version. `lightflow list` shows all runs.
 lightflow status --log_id=my_run
 

@@ -97,7 +97,7 @@ Reach for Lightflow when **all** of these are true:
 
 Look elsewhere when:
 
-- **You need concurrent execution.** Execution is single-threaded and evaluates stages sequentially in deterministic topological order.
+- **You need distributed multi-machine execution.** Local in-process DAG parallelism is supported via `max_concurrency` (`1`–`64`), not distributed workers across machines.
 - **You need shared multi-user state.** State is a local file guarded by an advisory lock (`flock` / `msvcrt`), not a networked service.
 - **It is a single step.** Just call the function directly.
 
@@ -115,11 +115,11 @@ Install the `lightflow` CLI and `lightflow-dag` Python package directly from Git
 
 ```bash
 # Into your current Python environment (pinned to a release tag)
-pip install "git+https://github.com/google/lightflow.git@v0.8.1"
+pip install "git+https://github.com/google/lightflow.git@v0.9.0"
 
 # Or install globally as a standalone CLI tool via uv or pipx
-uv tool install "git+https://github.com/google/lightflow.git@v0.8.1"
-pipx install "git+https://github.com/google/lightflow.git@v0.8.1"
+uv tool install "git+https://github.com/google/lightflow.git@v0.9.0"
+pipx install "git+https://github.com/google/lightflow.git@v0.9.0"
 ```
 
 Or clone the repository to run the bundled `examples/`, `benchmarks/`, and `create_lightflow` scaffolding workflow locally:
@@ -132,7 +132,7 @@ pip install -e .
 
 *(You can also run directly from a checkout without installing dependencies using `PYTHONPATH=. python3 -m lightflow ...`)*
 
-> **Note (Pre-1.0):** Lightflow is pre-1.0 (`0.x`): the CLI, manifest fields, and `passport.json` format (`passport_version: 1`) may still change between minor versions. Pin a release tag (`@v0.8.1`) if you depend on it.
+> **Note (Pre-1.0):** Lightflow is pre-1.0 (`0.x`): the CLI, manifest fields, and `passport.json` format (`passport_version: 1`) may still change between minor versions. Pin a release tag (`@v0.9.0`) if you depend on it.
 
 - **Where state lives:** `~/.lightflow/lightflow_state_<log_id>/passport.json` by default (mode `0700`); set `LIGHTFLOW_STATE_DIR=/some/dir` to relocate it. Runs remember their manifest path, so `status`, `resume`, `visualize`, and `cleanup` need only `--log_id`.
 - **Security model:** `python_import` executes arbitrary Python by design — **treat manifests as code**. For agent-authored manifests, set `LIGHTFLOW_ALLOWED_IMPORT_PREFIXES=my_pkg.actions,examples` to restrict imports to allowlisted prefixes and disable manifest-local `sys.path` shadowing. Use top-level `secret_keys: [...]` to redact sensitive values as `<redacted>` across console output, `status`, `dry_run`, and `visualizer.html`. See the **[Technical Reference (`docs/reference.md`)](./docs/reference.md)** for full details.
@@ -178,6 +178,7 @@ lightflow visualize --log_id=q3 --output=/tmp/viz.html
 | 5 | **[`examples/async_job_watcher/`](./examples/async_job_watcher/README.md)** | **Async Background Polling & `ALL_DONE` Cleanup**: Spawns a 10–20s background process, polls its status file via `polling_policy` until `READY`, and cleans up temp files. | Detached Worker + Local JSON Status File |
 | 6 | **[`examples/create_lightflow/`](./examples/create_lightflow/README.md)** | **Staggered Agent Skill Delivery ("A Lightflow to Create Lightflows")**: 3 human/agent design & coding gates interleaved with deterministic AST, `unittest`, and `dry_run` verification stages. | Python `ast` + `unittest` + `LightflowEngine` |
 | 7 | **[`examples/tenant_gitops_onboarding/`](./examples/tenant_gitops_onboarding/README.md)** | **22-Stage Multi-Branch Kubernetes, Cloud IAM & GitOps Onboarding**: 4-phase orchestration with 3 branching patterns, 2 human gates, 2 GitOps PR merge loops, and ArgoCD sync polling. | Local Mocked GitOps / Cloud IAM / SCIM / KMS / ArgoCD Sandbox |
+| 8 | **[`examples/parallel_release_checks/`](./examples/parallel_release_checks/README.md)** | **Parallel Fan-Out / Fan-In (`max_concurrency: 3`)**: Runs 3 independent release checks concurrently, pauses at an approval gate, reports wall-clock speedup, and demos partial-branch rollback + selective `resume`. | Pure Python stdlib (`threading` + local JSON) |
 
 ---
 
@@ -185,7 +186,7 @@ lightflow visualize --log_id=q3 --output=/tmp/viz.html
 
 Already have the procedure as a `SKILL.md`? See [Starting From an Existing `SKILL.md`](./skills/create_lightflows/SKILL.md#1b-starting-from-an-existing-skillmd) for the step-by-step mapping (mechanical steps become `python_action`s; judgment and approvals become `operator_action` gates).
 
-1. **Write Python Actions (`my_pkg/actions.py`)**: Each action receives a copy of `payload` (plus any `static_kwargs` from the manifest) and returns `(payload_delta_dict, message_str)` or `payload_delta_dict`. Lightflow records each stage's delta under `payload.outputs.<stage_name>` (and merges it into top-level `payload`):
+1. **Write Python Actions (`my_pkg/actions.py`)**: Each action receives a copy of `payload` (plus any `static_kwargs` from the manifest) and returns `(payload_delta_dict, message_str)` or `payload_delta_dict`. Lightflow records each stage's delta under `payload.outputs.<stage_name>` (and mirrors it into top-level `payload` in sequential `max_concurrency: 1` mode):
 
    ```python
    from typing import Any
@@ -204,6 +205,44 @@ Already have the procedure as a `SKILL.md`? See [Starting From an Existing `SKIL
 
 2. **Define the Manifest (`lightflow.yaml`)**: Wire the actions into stages using `run_after`, `run_if`, `operator_action`, `retry_policy`, `polling_policy`, and `rollback_action` (as shown in the [Before & After example](#before--after-prose-checklist-vs-lightflowyaml) above).
 3. **Validate & Preview**: Run `lightflow dry_run --lightflow=lightflow.yaml` to compile the DAG, verify that every `payload.outputs.<stage>` reference matches an upstream `run_after` dependency, check JSON Schemas, and simulate `dry_run`-capable actions.
+
+### Parallel Execution (`max_concurrency`)
+
+By default (`max_concurrency: 1`), Lightflow runs stages sequentially and mirrors stage deltas into both `payload.outputs.<stage>` and top-level `payload`. Set top-level `max_concurrency: <2..64>` with `strict_expressions: true` to run independent DAG branches concurrently on bounded worker threads while keeping all `passport.json` commits serialized and atomic:
+
+```yaml
+name: parallel_release_checks
+strict_expressions: true
+max_concurrency: 3
+actions:
+  - {id: prepare_release, python_import: actions.prepare_release}
+  - {id: run_unit_tests, python_import: actions.run_unit_tests}
+  - {id: run_security_scan, python_import: actions.run_security_scan}
+  - {id: run_schema_compat, python_import: actions.run_schema_compat}
+stages:
+  - name: prepare_release
+    python_action: {action_id: prepare_release}
+  - name: check_unit_tests
+    run_after: [prepare_release]
+    python_action: {action_id: run_unit_tests}
+  - name: check_security_scan
+    run_after: [prepare_release]
+    python_action: {action_id: run_security_scan}
+  - name: check_schema_compat
+    run_after: [prepare_release]
+    python_action: {action_id: run_schema_compat}
+  - name: release_gate
+    run_after: [check_unit_tests, check_security_scan, check_schema_compat]
+    operator_action:
+      # Read payload.outputs.<stage> so shared key names (e.g. `status`) never collide:
+      instructions: >-
+        'Checks: unit=' + payload.outputs.check_unit_tests.status +
+        ', security=' + payload.outputs.check_security_scan.status +
+        ', schema=' + payload.outputs.check_schema_compat.status
+```
+
+- **Outputs-only isolation**: When `max_concurrency > 1`, stages write **only** to `payload.outputs.<stage>` (top-level `payload` holds only initial `--payload` inputs, `resume --payload` overrides, and `operator`) and each stage only sees its upstream ancestors under `payload.outputs`. Shared key names like `status` or `duration_s` never collide, and accidental flat reads (`payload.approved`) fail fast in `dry_run` and runtime with exact `payload.outputs.<stage>.<key>` suggestions.
+- **Thread safety, debugging & selective recovery**: Parallel actions share one Python process via threads, so keep actions thread-safe and return small delta dicts. Pass `--max_concurrency=1` on `start`, `resume`, or `dry_run` to debug a parallel manifest sequentially with identical outputs-only isolation. If one branch fails, healthy siblings still finish and `lightflow resume` re-runs only the failed branch. Try the full runnable walkthrough in **[`examples/parallel_release_checks/`](./examples/parallel_release_checks/README.md)**.
 
 📖 **See [`docs/reference.md`](./docs/reference.md)** for the complete manifest field table, CEL-lite expression builtins, timeout/retry/rollback semantics, `secret_keys` redaction, stage lifecycle state diagram, and CLI exit codes (`0`–`5`).
 

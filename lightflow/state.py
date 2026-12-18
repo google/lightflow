@@ -206,6 +206,20 @@ def _unlock(fd: Any) -> None:
     pass
 
 
+def _retry_on_windows_sharing(fn: Callable[[], Any]) -> Any:
+  """Retries `fn` briefly on Windows file-sharing `PermissionError`s."""
+  if os.name != "nt":
+    return fn()
+  deadline = time.monotonic() + _LOCK_RETRY_SECONDS
+  while True:
+    try:
+      return fn()
+    except PermissionError:
+      if time.monotonic() >= deadline:
+        raise
+      time.sleep(_LOCK_RETRY_INTERVAL_SECONDS)
+
+
 def _current_operator() -> str:
   """Returns the invoking operator identity (with agent session provenance if set)."""
   explicit = os.environ.get("LIGHTFLOW_OPERATOR", "").strip()
@@ -254,12 +268,14 @@ class PassportManager:
     deadline = time.monotonic() + _LOCK_RETRY_SECONDS
     stale_inode_retries = 0
     while True:
-      raw_fd = os.open(lock_path, open_flags, 0o600)
+      raw_fd = _retry_on_windows_sharing(
+          lambda: os.open(lock_path, open_flags, 0o600)
+      )
       fd = os.fdopen(raw_fd, "r+b")
       try:
         remaining = max(0.0, deadline - time.monotonic())
         acquired = _lock_with_retry(fd, exclusive, remaining)
-      except OSError:
+      except BaseException:
         fd.close()
         raise
       if not acquired:
@@ -282,6 +298,10 @@ class PassportManager:
           )
         except FileNotFoundError:
           same_inode = False
+        except BaseException:
+          _unlock(fd)
+          fd.close()
+          raise
         if not same_inode:
           _unlock(fd)
           fd.close()
@@ -292,6 +312,7 @@ class PassportManager:
                 " Another process is running this workflow; wait for it to"
                 " finish (check with 'status'), then retry."
             )
+          time.sleep(_LOCK_RETRY_INTERVAL_SECONDS)
           continue
       break
 
@@ -322,6 +343,57 @@ class PassportManager:
         except OSError:
           pass
 
+  def _open_shared_lock(self) -> tuple[Optional[Any], bool]:
+    """Acquires a verified shared lock on `.lock` when the file exists.
+
+    Returns:
+      `(fd, False)` when holding `LOCK_SH` on the current `.lock` inode (caller
+      must unlock and close `fd`), `(None, False)` when `.lock` does not exist,
+      or `(None, True)` when another process holds the lock.
+    """
+    lock_path = self.resolved_path + ".lock"
+    self._validate_path_safety(lock_path)
+    open_flags = (
+        os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    )
+    retry_seconds = 0.0 if fcntl is not None else _LOCK_RETRY_SECONDS
+    for _ in range(8):
+      try:
+        raw_fd = _retry_on_windows_sharing(
+            lambda: os.open(lock_path, open_flags)
+        )
+      except FileNotFoundError:
+        return None, False
+      fd = os.fdopen(raw_fd, "r+b")
+      try:
+        acquired = _lock_with_retry(fd, False, retry_seconds)
+      except BaseException:
+        fd.close()
+        raise
+      if not acquired:
+        fd.close()
+        return None, True
+      if fcntl is None:
+        return fd, False
+      try:
+        fd_stat = os.fstat(fd.fileno())
+        path_stat = os.lstat(lock_path)
+        same_inode = (
+            fd_stat.st_ino == path_stat.st_ino
+            and fd_stat.st_dev == path_stat.st_dev
+        )
+      except FileNotFoundError:
+        same_inode = False
+      except BaseException:
+        _unlock(fd)
+        fd.close()
+        raise
+      if same_inode:
+        return fd, False
+      _unlock(fd)
+      fd.close()
+    return None, True
+
   def is_locked(self) -> bool:
     """Returns whether another process holds this run's lock.
 
@@ -330,21 +402,46 @@ class PassportManager:
     only (Windows), it retries briefly so two concurrent probes do not mistake
     each other for a running process.
     """
-    lock_path = self.resolved_path + ".lock"
-    self._validate_path_safety(lock_path)
-    open_flags = (
-        os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    )
-    try:
-      raw_fd = os.open(lock_path, open_flags)
-    except FileNotFoundError:
-      return False
-    retry_seconds = 0.0 if fcntl is not None else _LOCK_RETRY_SECONDS
-    with os.fdopen(raw_fd, "r+b") as fd:
-      if not _lock_with_retry(fd, False, retry_seconds):
-        return True
-      _unlock(fd)
-      return False
+    fd, locked = self._open_shared_lock()
+    if fd is not None:
+      try:
+        return False
+      finally:
+        _unlock(fd)
+        fd.close()
+    return locked
+
+  def read_snapshot(self) -> tuple[Optional[schema.Passport], bool]:
+    """Reads `(passport, is_running)` consistently against the run lock.
+
+    Acquires a brief shared lock around `load_passport()` when a lock file
+    exists, so an idle read (`is_running=False`) cannot observe a stale
+    mid-flight snapshot from a writer releasing its exclusive lock.
+
+    Returns:
+      Tuple `(passport, is_running)`.
+    """
+    fd, locked = self._open_shared_lock()
+    if fd is not None:
+      try:
+        return self.load_passport(), False
+      finally:
+        _unlock(fd)
+        fd.close()
+    if locked:
+      return self.load_passport(), True
+    # No lock file existed when probed; load passport, then re-probe `.lock`.
+    # If a run started and already finished between probing and reading, reload
+    # under `LOCK_SH` so we never pair a mid-flight snapshot with idle state.
+    passport = self.load_passport()
+    fd, locked = self._open_shared_lock()
+    if fd is not None:
+      try:
+        return self.load_passport(), False
+      finally:
+        _unlock(fd)
+        fd.close()
+    return passport, locked
 
   def _resolve_workflow_id(self, workflow_id: str) -> str:
     """Resolves a logical workflow ID or explicit path to a state directory."""
@@ -437,6 +534,8 @@ class PassportManager:
               f" {st.st_uid}, but the current process is running as UID"
               f" {os.getuid()}."
           )
+      except FileNotFoundError:
+        return
       except OSError as e:
         raise ValueError(
             f"Failed to verify directory ownership of '{path}': {e}"
@@ -464,8 +563,14 @@ class PassportManager:
     if not os.path.exists(passport_file):
       return None
     try:
-      with open(passport_file, "r", encoding="utf-8") as f:
-        return engine.passport_from_json(f.read())
+
+      def _read() -> str:
+        with open(passport_file, "r", encoding="utf-8") as f:
+          return f.read()
+
+      return engine.passport_from_json(_retry_on_windows_sharing(_read))
+    except FileNotFoundError:
+      return None
     except Exception as e:
       raise StateCorruptedError(
           "Failed to load or parse workflow passport state from disk at"
@@ -489,17 +594,20 @@ class PassportManager:
       ) as f:
         temp_file = f.name
         f.write(json_str)
-      os.replace(temp_file, passport_file)
+      tmp_path = temp_file
+      _retry_on_windows_sharing(lambda: os.replace(tmp_path, passport_file))
       temp_file = None
-    except Exception as e:
+    except BaseException as e:
       if temp_file and os.path.exists(temp_file):
         try:
           os.remove(temp_file)
         except OSError:
           pass
-      raise StateCorruptedError(
-          f"Failed to save passport state to disk: {e}"
-      ) from e
+      if isinstance(e, Exception):
+        raise StateCorruptedError(
+            f"Failed to save passport state to disk: {e}"
+        ) from e
+      raise
 
   def delete_state(self, remove_lock: bool = True) -> None:
     """Deletes the workflow state directory and optionally the advisory lock file."""
@@ -523,7 +631,7 @@ class PassportManager:
               f" '{self.resolved_path}' containing unexpected files:"
               f" {unexpected}"
           )
-      shutil.rmtree(self.resolved_path)
+      _retry_on_windows_sharing(lambda: shutil.rmtree(self.resolved_path))
     if remove_lock:
       lock_path = self.resolved_path + ".lock"
       if os.path.exists(lock_path) and not os.path.islink(lock_path):
@@ -557,39 +665,43 @@ def _trigger_rule_name(stage_proto: schema.Stage) -> str:
     return "ALL_SUCCESS"
 
 
-def _replace_stage_outputs(
-    payload_dict: dict[str, Any], stage_name: str, stage_output: dict[str, Any]
-) -> None:
-  """Sets `payload.outputs.<stage>` to exactly `stage_output` (no merge).
-
-  Top-level keys that the stage's previous decision mirrored (and that nothing
-  else has written since) are dropped too, so a re-opened gate's earlier
-  `ticket`/`comment` cannot leak into the new decision.
-
-  Args:
-    payload_dict: The whole payload (mutated in place).
-    stage_name: The gate.
-    stage_output: Its new output.
-  """
-  outputs = payload_dict.get(engine.STAGE_OUTPUTS_KEY)
-  if not isinstance(outputs, dict):
-    outputs = {}
-  previous = outputs.get(stage_name)
-  if isinstance(previous, dict) and previous:
-    provenance = engine.top_level_key_provenance(payload_dict)
-    for key in previous:
-      owner = provenance.get(key, ("", []))[0]
-      if (
-          owner == stage_name
-          and key in payload_dict
-          and key not in stage_output
-      ):
-        payload_dict.pop(key)
-  if stage_output:
-    outputs[stage_name] = dict(stage_output)
+def _parse_bounded_int_flag(
+    flag_name: str,
+    value: Optional[int | str],
+    *,
+    min_value: int,
+    max_value: Optional[int] = None,
+) -> Optional[int]:
+  """Parses and validates an optional bounded integer CLI flag."""
+  if value is None:
+    return None
+  bounds = (
+      f"between {min_value} and {max_value}"
+      if max_value is not None
+      else f">= {min_value}"
+  )
+  if isinstance(value, bool):
+    raise ValueError(
+        f"Invalid '{flag_name}' value {value!r}: expected an integer {bounds}."
+    )
+  if isinstance(value, str):
+    stripped = value.strip()
+    try:
+      parsed = int(stripped)
+    except ValueError as e:
+      raise ValueError(
+          f"Invalid '{flag_name}' value {value!r}: expected an integer"
+          f" {bounds}."
+      ) from e
+  elif isinstance(value, int):
+    parsed = value
   else:
-    outputs.pop(stage_name, None)
-  payload_dict[engine.STAGE_OUTPUTS_KEY] = outputs
+    raise ValueError(
+        f"Invalid '{flag_name}' value {value!r}: expected an integer {bounds}."
+    )
+  if parsed < min_value or (max_value is not None and parsed > max_value):
+    raise ValueError(f"Invalid '{flag_name}' value {parsed}: must be {bounds}.")
+  return parsed
 
 
 def _latest_stamp_is_poll_yield(
@@ -628,12 +740,30 @@ def _rearm_yielded_polls(
         stage_name,
         schema.StampStatus.PENDING,
         f"Re-armed by {operator}: polling again.",
+        reason=schema.Stamp.POLL_RESUME,
     )
     print(f"↻ {stage_name} re-armed: polling again.")
   return rearmed
 
 
 _ROLLBACK_FAILED_RE = re.compile(r"Rollback action '([^']+)' failed: (.+)")
+_ROLLBACK_SKIPPED_RE = re.compile(r"(?:^|\n)Rollback '[^']+' skipped:")
+
+
+def rollback_outcome(message: str) -> str:
+  """Classifies the engine-appended rollback outcome in a stage stamp message."""
+  if not message:
+    return ""
+  if "\nRollback executed successfully" in message or message.startswith(
+      "Rollback executed successfully"
+  ):
+    return "rolled_back"
+  if _ROLLBACK_FAILED_RE.search(message):
+    return "failed"
+  if _ROLLBACK_SKIPPED_RE.search(message):
+    return "skipped"
+  return ""
+
 
 # Pulls the last poll-tick message out of a polling yield stamp. Anchored on
 # the fixed text that follows it because the tick message itself may contain
@@ -667,12 +797,10 @@ def effective_status_name(stamp: Any) -> str:
     name = str(stamp.get("status") or "STATUS_UNSPECIFIED")
     reason = stamp.get("reason")
     message = stamp.get("message") or ""
-    stage_name = stamp.get("stage_name") or ""
   else:
     name = schema.StampStatus.Name(stamp.status)
     reason = stamp.reason
     message = stamp.message or ""
-    stage_name = stamp.stage_name
   if name != "FAILED":
     return name
   by_reason = {
@@ -693,10 +821,7 @@ def effective_status_name(stamp: Any) -> str:
     return "REJECTED"
   if message == engine.UPSTREAM_FAILED_MESSAGE:
     return "BLOCKED"
-  if (
-      message.startswith(f"Stage '{stage_name}' polling")
-      and engine.POLL_YIELD_MARKER in message
-  ):
+  if engine.is_poll_yield_stamp(stamp):
     return "WAITING"
   return "FAILED"
 
@@ -735,6 +860,31 @@ def run_state(
   return "COMPLETED"
 
 
+def _is_execution_pending_stamp(stamp: Any) -> bool:
+  """True when `stamp` is a stage-execution entry PENDING stamp.
+
+  Excludes queued `REARMED` and `POLL_RESUME` control-flow stamps (falling back
+  to Lightflow's legacy `"Re-armed by "` / `"Re-armed for retry by "` prefixes
+  for passports written before `Reason` existed).
+
+  Args:
+    stamp: Passport Stamp dataclass or serialized stamp dictionary.
+
+  Returns:
+    Whether the stamp marks an in-flight stage execution entry.
+  """
+  if effective_status_name(stamp) != "PENDING":
+    return False
+  if engine.is_rearmed_stamp(stamp) or engine.is_poll_resume_stamp(stamp):
+    return False
+  message = (
+      stamp.get("message") or ""
+      if isinstance(stamp, dict)
+      else stamp.message or ""
+  )
+  return not message.startswith(("Re-armed by ", "Re-armed for retry by "))
+
+
 def _interrupted_stages(ordered_stages: list[str], stamps: Any) -> list[str]:
   """Lists stages whose latest stamp is an in-flight PENDING stamp."""
   latest: dict[str, Any] = {}
@@ -745,19 +895,12 @@ def _interrupted_stages(ordered_stages: list[str], stamps: Any) -> list[str]:
         else stamp.stage_name
     )
     latest[name] = stamp
-  interrupted: list[str] = []
-  for stage_name in ordered_stages:
-    stamp = latest.get(stage_name)
-    if stamp is None or effective_status_name(stamp) != "PENDING":
-      continue
-    message = (
-        stamp.get("message") or ""
-        if isinstance(stamp, dict)
-        else stamp.message or ""
-    )
-    if not message.startswith("Re-armed "):
-      interrupted.append(stage_name)
-  return interrupted
+  return [
+      stage_name
+      for stage_name in ordered_stages
+      if (stamp := latest.get(stage_name)) is not None
+      and _is_execution_pending_stamp(stamp)
+  ]
 
 
 def _missing_top_level_keys_from_failures(
@@ -779,6 +922,8 @@ def _missing_top_level_keys_from_failures(
   keys: list[str] = []
   for stage_name in failed_stages:
     message = messages_by_stage.get(stage_name) or ""
+    if "; found in payload.outputs." in message:
+      continue
     m = _MISSING_KEY_RE.search(message)
     if not m:
       continue
@@ -861,12 +1006,12 @@ def _raise_for_run_state(
   if state == "REJECTED":
     gate = rejected[0]
     cmd = resume_hint or "lightflow resume --log_id=<id>"
-    payload_arg = payload_hint or "--payload='{...}'"
+    payload_suffix = f" {payload_hint}" if payload_hint else ""
     raise LightflowRunFailedError(
         f"Lightflow stopped: operator gate(s) {', '.join(rejected)} were"
         " rejected."
         " Nothing to fix. To re-open the gate and decide again in one call:"
-        f" {cmd} --stage={gate} --resolution=APPROVE|REJECT {payload_arg}"
+        f" {cmd} --stage={gate} --resolution=APPROVE|REJECT{payload_suffix}"
         f" (or just {cmd} --stage={gate} to re-open it and pause there)."
     )
   if state == "WAITING":
@@ -1016,14 +1161,23 @@ def collect_runs(
     log_id = entry[len(prefix) :]
     try:
       pm = PassportManager(full, state_root=root)
-      passport = pm.load_passport()
+      passport, is_running = pm.read_snapshot()
     except Exception as e:  # pylint: disable=broad-exception-caught
       runs.append(RunSummary(log_id, "", "UNREADABLE", 0.0, "", str(e)[:120]))
       continue
     if passport is None:
-      runs.append(RunSummary(log_id, "", "EMPTY", 0.0, "", ""))
+      runs.append(
+          RunSummary(
+              log_id,
+              "",
+              "RUNNING" if is_running else "EMPTY",
+              0.0,
+              "",
+              "",
+          )
+      )
       continue
-    state, last_ts = _summarise_run(passport, pm.is_locked())
+    state, last_ts = _summarise_run(passport, is_running)
     runs.append(
         RunSummary(
             log_id,
@@ -1249,6 +1403,61 @@ def _ran_because_of(
   return (
       stage_proto is not None and _trigger_rule_name(stage_proto) == "ALL_DONE"
   )
+
+
+def _collect_cascaded_dependents(
+    runner: engine.LightflowEngine,
+    roots: list[str],
+    latest_stamp: dict[str, schema.Stamp],
+    *,
+    include_pending_roots: set[str],
+) -> tuple[set[str], set[str]]:
+  """Collects downstream stages to re-arm when retrying or re-opening `roots`."""
+  latest_status: dict[str, int] = {
+      name: int(st.status) for name, st in latest_stamp.items()
+  }
+  rearm_deps: set[str] = set()
+  reran: set[str] = set()
+
+  def _add_failure_path_descendants(stage_name: str) -> None:
+    rearm_deps.update(
+        s
+        for s in runner.get_downstream_dependents(stage_name)
+        if latest_status.get(s)
+        in (
+            schema.StampStatus.COMPLETED,
+            schema.StampStatus.PENDING,
+        )
+        and not engine.is_rearmed_stamp(latest_stamp[s])
+    )
+
+  for root in roots:
+    for dep in runner.get_downstream_dependents(root):
+      dep_status = latest_status.get(dep)
+      if dep_status in (
+          schema.StampStatus.FAILED,
+          schema.StampStatus.SKIPPED,
+          schema.StampStatus.PAUSED,
+      ):
+        rearm_deps.add(dep)
+        if dep_status == schema.StampStatus.SKIPPED:
+          dep_stage = runner.get_stage(dep)
+          if (
+              dep_stage is not None
+              and _trigger_rule_name(dep_stage) == "ALL_DONE"
+          ):
+            _add_failure_path_descendants(dep)
+      elif (
+          root in include_pending_roots
+          and dep_status == schema.StampStatus.PENDING
+          and not engine.is_rearmed_stamp(latest_stamp[dep])
+      ):
+        rearm_deps.add(dep)
+      elif _ran_because_of(runner, dep, latest_status):
+        rearm_deps.add(dep)
+        reran.add(dep)
+        _add_failure_path_descendants(dep)
+  return rearm_deps, reran
 
 
 def _stamp_epoch(stamp: Any) -> float:

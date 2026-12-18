@@ -22,7 +22,7 @@ import copy
 import json
 import re
 import shlex
-from typing import Any, Collection, Optional
+from typing import Any, Collection, Optional, Sequence, Union
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -66,7 +66,7 @@ POLL_YIELD_MARKER = "Yielding control back to operator/agent"
 REDACTED = "<redacted>"
 
 
-def _secret_values(
+def extract_secret_values(
     payload_dict: dict[str, Any], secret_keys: Collection[str]
 ) -> list[str]:
   """Returns non-empty string values held under `secret_keys`, longest first."""
@@ -74,34 +74,69 @@ def _secret_values(
   if not secrets or not isinstance(payload_dict, dict):
     return []
   found: set[str] = set()
+  seen: set[tuple[int, bool]] = set()
+
+  def _add_if_nonempty(text: Any) -> None:
+    if isinstance(text, str) and text:
+      found.add(text)
 
   def collect(value: Any, under_secret: bool = False) -> None:
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+      state_key = (id(value), under_secret)
+      if state_key in seen:
+        return
+      seen.add(state_key)
     if isinstance(value, dict):
       for k, v in value.items():
         collect(v, under_secret or (k in secrets))
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple, set, frozenset)):
       for item in value:
         collect(item, under_secret)
-    elif under_secret and isinstance(value, str) and value:
-      found.add(value)
+    elif under_secret:
+      if isinstance(value, str):
+        _add_if_nonempty(value)
+        _add_if_nonempty(repr(value)[1:-1])
+        _add_if_nonempty(json.dumps(value)[1:-1])
+      elif isinstance(value, (bytes, bytearray)):
+        _add_if_nonempty(value.decode("utf-8", errors="ignore"))
+        _add_if_nonempty(str(value))
+        _add_if_nonempty(repr(value))
+      elif not isinstance(value, (type(None), bool, int, float)):
+        for fn in (str, repr):
+          try:
+            _add_if_nonempty(fn(value))
+          except Exception:  # pylint: disable=broad-exception-caught
+            pass
 
   collect(payload_dict)
   return sorted(found, key=len, reverse=True)
 
 
+def _compile_secret_pattern(
+    secret_vals: list[str],
+) -> Optional[re.Pattern[str]]:
+  """Compiles a single-pass regex matching any value in `secret_vals`."""
+  if not secret_vals:
+    return None
+  return re.compile("|".join(re.escape(s) for s in secret_vals))
+
+
 def _scrub_secrets(text: str, secret_vals: list[str]) -> str:
   """Single-pass replacement of `secret_vals` in `text`."""
-  if not text or not secret_vals:
+  pattern = _compile_secret_pattern(secret_vals) if text else None
+  if pattern is None:
     return text
-  pattern = re.compile("|".join(re.escape(s) for s in secret_vals))
   return pattern.sub(lambda _: REDACTED, text)
 
 
 def redact_text(
-    text: str, payload_dict: dict[str, Any], secret_keys: Collection[str]
+    text: str,
+    payload_dict: dict[str, Any],
+    secret_keys: Collection[str],
 ) -> str:
-  """Replaces any secret value from `payload_dict` that appears in `text`."""
-  return _scrub_secrets(text, _secret_values(payload_dict, secret_keys))
+  """Replaces any secret value from `payload_dict` in `text`."""
+  vals = extract_secret_values(payload_dict, secret_keys)
+  return _scrub_secrets(text, vals)
 
 
 def redact_payload(
@@ -123,7 +158,7 @@ def redact_payload(
   secrets = set(secret_keys)
   if not secrets:
     return payload_dict
-  secret_vals = _secret_values(payload_dict, secrets)
+  secret_vals = extract_secret_values(payload_dict, secrets)
 
   def walk(value: Any) -> Any:
     if isinstance(value, dict):
@@ -132,6 +167,8 @@ def redact_payload(
       }
     if isinstance(value, list):
       return [walk(v) for v in value]
+    if isinstance(value, tuple):
+      return tuple(walk(v) for v in value)
     if isinstance(value, str) and secret_vals:
       return _scrub_secrets(value, secret_vals)
     return value
@@ -205,8 +242,38 @@ class TrackedPayload(dict):
     self._touched_keys.update(other_dict.keys())
     return super().__ior__(other_dict)
 
+  def __or__(self, other: Any) -> "TrackedPayload":
+    if not isinstance(other, dict):
+      return NotImplemented
+    merged = self.copy()
+    merged.update(other)
+    return merged
+
+  def __ror__(self, other: Any) -> "TrackedPayload":
+    if not isinstance(other, dict):
+      return NotImplemented
+    merged = TrackedPayload(other)
+    super(TrackedPayload, merged).update(self)
+    merged._touched_keys = set(self._touched_keys) | (  # pylint: disable=protected-access
+        set(other.keys()) - set(self.keys())
+    )
+    return merged
+
   def copy(self) -> "TrackedPayload":
     copied = TrackedPayload(super().copy())
+    copied._touched_keys = set(self._touched_keys)  # pylint: disable=protected-access
+    return copied
+
+  def __copy__(self) -> "TrackedPayload":
+    return self.copy()
+
+  def __deepcopy__(self, memo: dict[int, Any]) -> "TrackedPayload":
+    copied = TrackedPayload()
+    memo[id(self)] = copied
+    for k, v in self.items():
+      super(TrackedPayload, copied).__setitem__(
+          copy.deepcopy(k, memo), copy.deepcopy(v, memo)
+      )
     copied._touched_keys = set(self._touched_keys)  # pylint: disable=protected-access
     return copied
 
@@ -215,8 +282,10 @@ def record_stage_outputs(
     payload_dict: dict[str, Any],
     stage_name: str,
     stage_output: dict[str, Any],
+    *,
+    replace: bool = False,
 ) -> None:
-  """Mirrors a stage's action result under `payload.outputs.<stage_name>`."""
+  """Records a stage's action result under `payload.outputs.<stage_name>`."""
   outputs = payload_dict.get(STAGE_OUTPUTS_KEY)
   if not isinstance(outputs, dict):
     outputs = {}
@@ -227,12 +296,83 @@ def record_stage_outputs(
       if key != STAGE_OUTPUTS_KEY
   }
 
-  existing = outputs.get(stage_name)
-  merged = dict(existing) if isinstance(existing, dict) else {}
-  merged.update(snapshot)
-
-  outputs[stage_name] = merged
+  if replace:
+    outputs[stage_name] = snapshot
+  else:
+    existing = outputs.get(stage_name)
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    merged.update(snapshot)
+    outputs[stage_name] = merged
   payload_dict[STAGE_OUTPUTS_KEY] = outputs
+
+
+def filter_outputs_for_stage(
+    payload_dict: dict[str, Any],
+    allowed_stages: Collection[str],
+) -> dict[str, Any]:
+  """Returns a shallow copy of `payload_dict` with `outputs` scoped to `allowed_stages`."""
+  outputs = payload_dict.get(STAGE_OUTPUTS_KEY)
+  if not isinstance(outputs, dict):
+    return dict(payload_dict)
+  allowed = set(allowed_stages)
+  filtered = dict(payload_dict)
+  filtered[STAGE_OUTPUTS_KEY] = {
+      stage: recorded for stage, recorded in outputs.items() if stage in allowed
+  }
+  return filtered
+
+
+def json_values_equal(a: Any, b: Any) -> bool:
+  """JSON-aware equality distinguishing `bool` from `int`/`float` recursively."""
+  if isinstance(a, bool) or isinstance(b, bool):
+    return isinstance(a, bool) and isinstance(b, bool) and a == b
+  if isinstance(a, dict) and isinstance(b, dict):
+    return a.keys() == b.keys() and all(
+        json_values_equal(a[k], b[k]) for k in a
+    )
+  if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+    return len(a) == len(b) and all(
+        json_values_equal(x, y) for x, y in zip(a, b)
+    )
+  try:
+    return bool(a == b)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return False
+
+
+def extract_effective_output(
+    stage_output: dict[str, Any],
+    reference: dict[str, Any],
+) -> dict[str, Any]:
+  """Returns keys written or modified by a stage (excluding `outputs`).
+
+  Diffs `TrackedPayload` against `reference` (typically the pre-stage snapshot)
+  so concurrent sibling writes are never treated as local edits.
+
+  Args:
+    stage_output: Dict (or `TrackedPayload`) returned by a stage action.
+    reference: Baseline payload snapshot used to detect local mutations.
+
+  Returns:
+    Dict of top-level keys written or modified by the stage.
+  """
+  if isinstance(stage_output, TrackedPayload):
+    touched = stage_output.touched_keys
+    return {
+        key: value
+        for key, value in stage_output.items()
+        if key != STAGE_OUTPUTS_KEY
+        and (
+            key in touched
+            or key not in reference
+            or not json_values_equal(reference[key], value)
+        )
+    }
+  return {
+      key: value
+      for key, value in stage_output.items()
+      if key != STAGE_OUTPUTS_KEY
+  }
 
 
 def merge_stage_payload(
@@ -262,28 +402,10 @@ def merge_stage_payload(
     value this merge changed, where `previous_owner` is the stage that last
     produced the prior value or `"initial payload"` if no stage did.
   """
-  if isinstance(stage_output, TrackedPayload):
-    touched = stage_output.touched_keys
-    effective_output = {
-        key: value
-        for key, value in stage_output.items()
-        if key != STAGE_OUTPUTS_KEY
-        and (
-            key in touched
-            or key not in payload_dict
-            or payload_dict[key] != value
-        )
-    }
-  else:
-    effective_output = {
-        key: value
-        for key, value in stage_output.items()
-        if key != STAGE_OUTPUTS_KEY
-    }
-
+  effective_output = extract_effective_output(stage_output, payload_dict)
   collisions: list[tuple[str, str]] = []
   for key, value in effective_output.items():
-    if key in payload_dict and payload_dict[key] != value:
+    if key in payload_dict and not json_values_equal(payload_dict[key], value):
       previous_owner = _top_level_key_owner(
           payload_dict, key, prefer=stage_name
       )
@@ -297,9 +419,13 @@ def merge_stage_payload(
 
 
 def _top_level_key_owner(
-    payload_dict: dict[str, Any], key: str, *, prefer: str = ""
+    payload_dict: dict[str, Any],
+    key: str,
+    *,
+    prefer: str = "",
+    stage_order: Optional[Sequence[str]] = None,
 ) -> str:
-  """Names the stage whose recorded output matches the top-level `key` value.
+  """Names the last stage whose recorded output matches top-level `key` value.
 
   Args:
     payload_dict: The payload to inspect.
@@ -307,23 +433,36 @@ def _top_level_key_owner(
     prefer: A stage to check first, so that a stage re-writing its own value is
       attributed to itself even if another stage happened to emit the same value
       earlier.
+    stage_order: Optional stage execution order; when given, breaks ties by
+      latest stage in `stage_order`.
 
   Returns:
-    The owning stage name, or `"initial payload"` if no recorded stage output
-    matches the current value (i.e. it came from `--payload` or a legacy run).
+    The owning stage name, or `"initial payload"` if `key` is absent or no
+    recorded stage output matches the current value (i.e. it came from
+    `--payload` or a legacy run).
   """
+  if key not in payload_dict:
+    return "initial payload"
   outputs = payload_dict.get(STAGE_OUTPUTS_KEY)
-  current = payload_dict.get(key)
   if not isinstance(outputs, dict):
     return "initial payload"
-  candidates = list(outputs.items())
+  current = payload_dict[key]
+  if stage_order is not None:
+    rank = {name: idx for idx, name in enumerate(stage_order)}
+    candidates = sorted(
+        outputs.items(),
+        key=lambda item: rank.get(str(item[0]), -1),
+        reverse=True,
+    )
+  else:
+    candidates = list(reversed(list(outputs.items())))
   if prefer and prefer in outputs:
     candidates.sort(key=lambda item: item[0] != prefer)
   for owner, recorded in candidates:
     if (
         isinstance(recorded, dict)
         and key in recorded
-        and recorded[key] == current
+        and json_values_equal(recorded[key], current)
     ):
       return str(owner)
   return "initial payload"
@@ -331,6 +470,8 @@ def _top_level_key_owner(
 
 def top_level_key_provenance(
     payload_dict: dict[str, Any],
+    *,
+    stage_order: Optional[Sequence[str]] = None,
 ) -> dict[str, tuple[str, list[str]]]:
   """Maps each top-level payload key to `(owner, other_stages_that_set_it)`.
 
@@ -340,6 +481,7 @@ def top_level_key_provenance(
 
   Args:
     payload_dict: The payload to inspect.
+    stage_order: Optional stage execution order for deterministic attribution.
 
   Returns:
     A dict keyed by top-level payload key (excluding `outputs`).
@@ -349,7 +491,7 @@ def top_level_key_provenance(
   for key in payload_dict:
     if key == STAGE_OUTPUTS_KEY:
       continue
-    owner = _top_level_key_owner(payload_dict, key)
+    owner = _top_level_key_owner(payload_dict, key, stage_order=stage_order)
     others: list[str] = []
     if isinstance(outputs, dict):
       others = [
@@ -361,32 +503,135 @@ def top_level_key_provenance(
   return provenance
 
 
-def _print_merge_collisions(
+def replace_sequential_stage_outputs(
+    payload_dict: dict[str, Any],
     stage_name: str,
-    collisions: list[tuple[str, str]],
-    keys_read: Collection[str],
+    stage_output: dict[str, Any],
+    *,
+    stage_order: Optional[Sequence[str]] = None,
 ) -> None:
-  """Warns about overwritten top-level keys that an expression reads.
+  """Replaces `payload.outputs.<stage>` and prunes stale top-level mirrors.
 
-  Two stages emitting the same key is normal (one reusable action run from
-  two stages); it only matters when a `run_if` / `condition` /
-  `instructions` reads the top-level mirror `payload.<key>` and will now
-  see the later stage's value.
+  Sequential (`max_concurrency == 1`) helper: drops top-level keys that
+  `stage_name`'s previous output owned (and that no later stage overwrote),
+  so a re-opened gate's earlier `ticket`/`comment` or a failed stage's rollback
+  keys cannot leak into the new run. Deep-copies values and strips the reserved
+  `outputs` key.
 
   Args:
-    stage_name: The stage whose output was just merged.
-    collisions: `(key, previous_owner)` pairs from `merge_stage_payload`.
-    keys_read: Top-level keys some expression in the manifest reads.
+    payload_dict: Mutable payload dictionary to update in place.
+    stage_name: Stage whose recorded outputs are being replaced.
+    stage_output: Replacement output dictionary (empty dict clears outputs).
+    stage_order: Optional stage execution order for deterministic ownership
+      tie-breaking.
   """
-  for key, previous_owner in collisions:
-    if key not in keys_read:
-      continue
-    print(
-        f"  ⚠️ [{stage_name}] overwrote top-level payload.{key} (previously"
-        f" set by {previous_owner}), which an expression reads; use"
-        f" payload.outputs.<stage>.{key} to be explicit.",
-        flush=True,
-    )
+  outputs = payload_dict.get(STAGE_OUTPUTS_KEY)
+  if not isinstance(outputs, dict):
+    outputs = {}
+  sanitized = {
+      key: copy.deepcopy(value)
+      for key, value in stage_output.items()
+      if key != STAGE_OUTPUTS_KEY
+  }
+  previous = outputs.get(stage_name)
+  if isinstance(previous, dict) and previous:
+    provenance = top_level_key_provenance(payload_dict, stage_order=stage_order)
+    for key in previous:
+      owner = provenance.get(key, ("", []))[0]
+      if (
+          owner == stage_name
+          and key != "operator"
+          and key in payload_dict
+          and key not in sanitized
+      ):
+        payload_dict.pop(key)
+  if sanitized:
+    outputs[stage_name] = sanitized
+  else:
+    outputs.pop(stage_name, None)
+  payload_dict[STAGE_OUTPUTS_KEY] = outputs
+
+
+def is_poll_yield_stamp(
+    stamp: Union[schema.Stamp, dict[str, Any]],
+) -> bool:
+  """Returns True when `stamp` (message or dict) represents a POLL_YIELD.
+
+  Matches explicit `Reason.POLL_YIELD` and falls back to legacy message prose
+  for passports written before `Reason` existed.
+
+  Args:
+    stamp: Passport Stamp dataclass or serialized stamp dictionary.
+
+  Returns:
+    Whether the stamp records a polling yield.
+  """
+  if isinstance(stamp, dict):
+    if stamp.get("status") not in (_FAILED, "FAILED"):
+      return False
+    reason = stamp.get("reason")
+    message = stamp.get("message") or ""
+    stage_name = stamp.get("stage_name") or ""
+  else:
+    if stamp.status != _FAILED:
+      return False
+    reason = stamp.reason
+    message = stamp.message or ""
+    stage_name = stamp.stage_name
+  if reason in (schema.Stamp.POLL_YIELD, "POLL_YIELD"):
+    return True
+  return (
+      (not reason or reason == "REASON_UNSPECIFIED")
+      and message.startswith(f"Stage '{stage_name}' polling")
+      and POLL_YIELD_MARKER in message
+  )
+
+
+def _pending_stamp_has_reason(
+    stamp: Union[schema.Stamp, dict[str, Any]],
+    reason_enum: int,
+    reason_name: str,
+) -> bool:
+  """Returns True when `stamp` is a PENDING stamp matching `reason_enum`."""
+  if isinstance(stamp, dict):
+    if stamp.get("status") not in (_PENDING, "PENDING"):
+      return False
+    reason = stamp.get("reason")
+  else:
+    if getattr(stamp, "status", None) != _PENDING:
+      return False
+    reason = getattr(stamp, "reason", None)
+  return reason in (reason_enum, reason_name)
+
+
+def is_rearmed_stamp(stamp: Union[schema.Stamp, dict[str, Any]]) -> bool:
+  """Returns True when `stamp` carries explicit `PENDING` + `Reason.REARMED`.
+
+  Checks the `Reason` enum only (no legacy message-prose fallback).
+
+  Args:
+    stamp: Passport Stamp dataclass or serialized stamp dictionary.
+
+  Returns:
+    Whether the stamp is a `PENDING` stamp with `Reason.REARMED`.
+  """
+  return _pending_stamp_has_reason(stamp, schema.Stamp.REARMED, "REARMED")
+
+
+def is_poll_resume_stamp(stamp: Union[schema.Stamp, dict[str, Any]]) -> bool:
+  """Returns True when `stamp` carries explicit `PENDING` + `Reason.POLL_RESUME`.
+
+  Checks the `Reason` enum only (no legacy message-prose fallback).
+
+  Args:
+    stamp: Passport Stamp dataclass or serialized stamp dictionary.
+
+  Returns:
+    Whether the stamp is a `PENDING` stamp with `Reason.POLL_RESUME`.
+  """
+  return _pending_stamp_has_reason(
+      stamp, schema.Stamp.POLL_RESUME, "POLL_RESUME"
+  )
 
 
 def normalize_struct_numbers(value: Any) -> Any:
@@ -410,6 +655,27 @@ def set_payload(
 ) -> None:
   """Replaces a Passport payload's contents with `payload_dict`."""
   payload.CopyFrom(payload_dict)
+
+
+def validate_payload_serializable(payload_dict: dict[str, Any]) -> None:
+  """Raises if `payload_dict` cannot serialize as strict RFC-8259 JSON."""
+  # Validate JSON first so circular references raise ValueError cleanly before
+  # descending recursively to reject non-string dict keys (matching Struct).
+  json.dumps(payload_dict, allow_nan=False)
+
+  def _check_dict_keys(obj: Any) -> None:
+    if isinstance(obj, dict):
+      for k, v in obj.items():
+        if not isinstance(k, str):
+          raise TypeError(
+              f"Payload dict keys must be strings, got {type(k).__name__}."
+          )
+        _check_dict_keys(v)
+    elif isinstance(obj, (list, tuple)):
+      for item in obj:
+        _check_dict_keys(item)
+
+  _check_dict_keys(payload_dict)
 
 
 PASSPORT_FORMAT_VERSION = 1
@@ -441,7 +707,7 @@ def passport_to_json(passport: schema.Passport) -> str:
   """Serialises a Passport for `passport.json`."""
   if not passport.passport_version:
     passport.passport_version = PASSPORT_FORMAT_VERSION
-  return json.dumps(passport.to_dict(), indent=2)
+  return json.dumps(passport.to_dict(), indent=2, allow_nan=False)
 
 
 def passport_from_json(text: str) -> schema.Passport:
