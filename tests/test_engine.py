@@ -1097,9 +1097,17 @@ class ParallelExecutionEngineTest(unittest.TestCase):
       engine.effective_max_concurrency(wf, override=5)
 
     yaml_wf = schema.parse_lightflow_text(
-        "name: mc_yaml\nmax_concurrency: 3\nstrict_expressions:"
-        " true\nactions:\n  - {id: a1, python_import: m.fn}\nstages:\n  -"
-        " {name: s1, python_action: {action_id: a1}}\n",
+        """name: mc_yaml
+max_concurrency: 3
+strict_expressions: true
+actions:
+  - id: a1
+    python_import: m.fn
+stages:
+  - name: s1
+    python_action:
+      action_id: a1
+""",
         fmt="yaml",
     )
     self.assertEqual(engine.effective_max_concurrency(yaml_wf), 3)

@@ -4206,11 +4206,25 @@ class ParallelExecutionTest(_SandboxTestCase):
         "work/diamond.yaml",
         "diamond_oss",
         ("root", "a1", "a2", "b1", "join"),
-        """  - {name: root, python_action: {action_id: root}}
-  - {name: branch_a1, run_after: [root], python_action: {action_id: a1}}
-  - {name: branch_a2, run_after: [branch_a1], python_action: {action_id: a2}}
-  - {name: branch_b, run_after: [root], python_action: {action_id: b1}}
-  - {name: join, run_after: [branch_a2, branch_b], python_action: {action_id: join}}""",
+        """  - name: root
+    python_action:
+      action_id: root
+  - name: branch_a1
+    run_after: [root]
+    python_action:
+      action_id: a1
+  - name: branch_a2
+    run_after: [branch_a1]
+    python_action:
+      action_id: a2
+  - name: branch_b
+    run_after: [root]
+    python_action:
+      action_id: b1
+  - name: join
+    run_after: [branch_a2, branch_b]
+    python_action:
+      action_id: join""",
     )
     with contextlib.redirect_stdout(io.StringIO()):
       lib.LightflowRunnerCLI().start(
@@ -4252,15 +4266,34 @@ class ParallelExecutionTest(_SandboxTestCase):
         "work/dry_clean_oss.yaml",
         "dry_clean_oss",
         ("act_root", "act_branch", "act_noop"),
-        """  - {name: root, python_action: {action_id: act_root}}
-  - {name: b1, run_after: [root], python_action: {action_id: act_branch, static_kwargs: {name: b1}}}
-  - {name: b2, run_after: [root], python_action: {action_id: act_branch, static_kwargs: {name: b2}}}
-  - {name: g1, run_after: [root], operator_action: {instructions: "'Approve ' + payload.outputs.root.status"}}
-  - {name: g2, run_after: [root], operator_action: {instructions: "'Approve2 ' + payload.outputs.root.status"}}
+        """  - name: root
+    python_action:
+      action_id: act_root
+  - name: b1
+    run_after: [root]
+    python_action:
+      action_id: act_branch
+      static_kwargs:
+        name: b1
+  - name: b2
+    run_after: [root]
+    python_action:
+      action_id: act_branch
+      static_kwargs:
+        name: b2
+  - name: g1
+    run_after: [root]
+    operator_action:
+      instructions: "'Approve ' + payload.outputs.root.status"
+  - name: g2
+    run_after: [root]
+    operator_action:
+      instructions: "'Approve2 ' + payload.outputs.root.status"
   - name: join
     run_after: [b1, b2, g1, g2]
     run_if: "payload.outputs.b1.status == 'from_b1' && payload.outputs.g1.approved == true && payload.outputs.g2.approved == true"
-    python_action: {action_id: act_noop}""",
+    python_action:
+      action_id: act_noop""",
         max_concurrency=3,
     )
     buf_m, buf_2, buf_1 = io.StringIO(), io.StringIO(), io.StringIO()
@@ -4302,7 +4335,9 @@ class ParallelExecutionTest(_SandboxTestCase):
         "work/dry_no_strict_oss.yaml",
         "dry_no_strict_oss",
         ("act_noop",),
-        "  - {name: a, python_action: {action_id: act_noop}}",
+        """  - name: a
+    python_action:
+      action_id: act_noop""",
         max_concurrency=2,
         strict=False,
     )
@@ -4313,13 +4348,23 @@ class ParallelExecutionTest(_SandboxTestCase):
         "work/dry_flat_oss.yaml",
         "dry_flat_oss",
         ("act_root", "act_noop"),
-        """  - {name: root, python_action: {action_id: act_root}}
-  - {name: bad_run_if, run_after: [root], run_if: "payload.status == 'init'", python_action: {action_id: act_noop}}
-  - {name: bad_gate, run_after: [root], operator_action: {instructions: "'Gate ' + payload.status"}}
+        """  - name: root
+    python_action:
+      action_id: act_root
+  - name: bad_run_if
+    run_after: [root]
+    run_if: "payload.status == 'init'"
+    python_action:
+      action_id: act_noop
+  - name: bad_gate
+    run_after: [root]
+    operator_action:
+      instructions: "'Gate ' + payload.status"
   - name: bad_poll
     run_after: [root]
     polling_policy:
-      poll_tick_action: {action_id: act_noop}
+      poll_tick_action:
+        action_id: act_noop
       condition: "true"
       waiting_instructions: "'Poll ' + payload.status"
       interval_seconds: 5
@@ -4339,8 +4384,14 @@ class ParallelExecutionTest(_SandboxTestCase):
         "work/rt_flat_oss.yaml",
         "rt_flat_oss",
         ("act_root", "act_noop"),
-        """  - {name: root, python_action: {action_id: act_root}}
-  - {name: bad_run_if, run_after: [root], run_if: "payload.status == 'init'", python_action: {action_id: act_noop}}""",
+        """  - name: root
+    python_action:
+      action_id: act_root
+  - name: bad_run_if
+    run_after: [root]
+    run_if: "payload.status == 'init'"
+    python_action:
+      action_id: act_noop""",
     )
     rt_buf = io.StringIO()
     with contextlib.redirect_stdout(rt_buf):
@@ -4364,13 +4415,24 @@ class ParallelExecutionTest(_SandboxTestCase):
         "work/gate_rej_rb_oss.yaml",
         "gate_rej_rb_oss",
         ("act_noop", "gate_rb"),
-        """  - {name: g1, operator_action: {instructions: "'Approve g1'"}}
-  - {name: after_g1, run_after: [g1], run_if: "payload.flag == 'ok'", python_action: {action_id: act_noop}}
-  - {name: g2, operator_action: {instructions: "'Approve g2'"}, rollback_action: {action_id: gate_rb}}
+        """  - name: g1
+    operator_action:
+      instructions: "'Approve g1'"
+  - name: after_g1
+    run_after: [g1]
+    run_if: "payload.flag == 'ok'"
+    python_action:
+      action_id: act_noop
+  - name: g2
+    operator_action:
+      instructions: "'Approve g2'"
+    rollback_action:
+      action_id: gate_rb
   - name: join
     run_after: [g1, g2]
     run_if: "payload.outputs.g1.approved == true && payload.outputs.g2.approved == true"
-    python_action: {action_id: act_noop}""",
+    python_action:
+      action_id: act_noop""",
     )
     with contextlib.redirect_stdout(io.StringIO()):
       with self.assertRaises(engine.OperatorActionSuspended):
@@ -4479,8 +4541,15 @@ class ParallelExecutionTest(_SandboxTestCase):
         "work/seq_compat_oss.yaml",
         "seq_compat_oss",
         ("act_a", "act_b", "act_rb"),
-        """  - {name: stage_a, python_action: {action_id: act_a}}
-  - {name: stage_b, run_after: [stage_a], python_action: {action_id: act_b}, rollback_action: {action_id: act_rb}}""",
+        """  - name: stage_a
+    python_action:
+      action_id: act_a
+  - name: stage_b
+    run_after: [stage_a]
+    python_action:
+      action_id: act_b
+    rollback_action:
+      action_id: act_rb""",
         max_concurrency=1,
     )
     cli = lib.LightflowRunnerCLI()
@@ -4547,13 +4616,37 @@ class ParallelExecutionTest(_SandboxTestCase):
         "work/par_parked.yaml",
         "par_parked_oss",
         ("fast_act", "bad_act", "rb_act", "poll_act", "after_act"),
-        """  - {name: gate, operator_action: {instructions: "'Approve'"}}
-  - {name: after_gate, run_after: [gate], python_action: {action_id: after_act}}
-  - {name: wait_poll, polling_policy: {poll_tick_action: {action_id: poll_act}, condition: "payload.outputs.wait_poll.ready == true", interval_seconds: 10, timeout_seconds: 600}}
-  - {name: after_poll, run_after: [wait_poll], python_action: {action_id: after_act}}
-  - {name: fast_ok, python_action: {action_id: fast_act}}
-  - {name: bad_branch, python_action: {action_id: bad_act}, rollback_action: {action_id: rb_act}}
-  - {name: all_done_join, run_after: [gate, fast_ok, bad_branch], trigger_rule: ALL_DONE, python_action: {action_id: after_act}}""",
+        """  - name: gate
+    operator_action:
+      instructions: "'Approve'"
+  - name: after_gate
+    run_after: [gate]
+    python_action:
+      action_id: after_act
+  - name: wait_poll
+    polling_policy:
+      poll_tick_action:
+        action_id: poll_act
+      condition: "payload.outputs.wait_poll.ready == true"
+      interval_seconds: 10
+      timeout_seconds: 600
+  - name: after_poll
+    run_after: [wait_poll]
+    python_action:
+      action_id: after_act
+  - name: fast_ok
+    python_action:
+      action_id: fast_act
+  - name: bad_branch
+    python_action:
+      action_id: bad_act
+    rollback_action:
+      action_id: rb_act
+  - name: all_done_join
+    run_after: [gate, fast_ok, bad_branch]
+    trigger_rule: ALL_DONE
+    python_action:
+      action_id: after_act""",
         max_concurrency=3,
     )
     cli = lib.LightflowRunnerCLI()
@@ -4652,9 +4745,23 @@ class ParallelExecutionTest(_SandboxTestCase):
         "work/multi_poll_oss.yaml",
         "multi_poll_oss",
         ("root_act", "poll_act", "sib_act"),
-        """  - {name: root, python_action: {action_id: root_act}}
-  - {name: sibling, run_after: [root], python_action: {action_id: sib_act}}
-  - {name: multi_poll, run_after: [root], polling_policy: {poll_tick_action: {action_id: poll_act}, condition: "payload.outputs.multi_poll.ready == true", waiting_instructions: "'Step ' + string(payload.outputs.multi_poll.step)", interval_seconds: 1, max_attempts: 2, timeout_seconds: 60}}""",
+        """  - name: root
+    python_action:
+      action_id: root_act
+  - name: sibling
+    run_after: [root]
+    python_action:
+      action_id: sib_act
+  - name: multi_poll
+    run_after: [root]
+    polling_policy:
+      poll_tick_action:
+        action_id: poll_act
+      condition: "payload.outputs.multi_poll.ready == true"
+      waiting_instructions: "'Step ' + string(payload.outputs.multi_poll.step)"
+      interval_seconds: 1
+      max_attempts: 2
+      timeout_seconds: 60""",
     )
     cli = lib.LightflowRunnerCLI()
     with (
@@ -4737,11 +4844,17 @@ class ParallelExecutionTest(_SandboxTestCase):
 max_concurrency: 2
 strict_expressions: true
 actions:
-  - {id: a, python_import: par_local_pkg.act_a.run_a}
-  - {id: b, python_import: par_local_pkg.act_b.run_b}
+  - id: a
+    python_import: par_local_pkg.act_a.run_a
+  - id: b
+    python_import: par_local_pkg.act_b.run_b
 stages:
-  - {name: s_a, python_action: {action_id: a}}
-  - {name: s_b, python_action: {action_id: b}}
+  - name: s_a
+    python_action:
+      action_id: a
+  - name: s_b
+    python_action:
+      action_id: b
 """,
     )
     cli = lib.LightflowRunnerCLI()
@@ -4873,11 +4986,17 @@ stages:
 max_concurrency: 2
 strict_expressions: true
 actions:
-  - {id: a, python_import: par_ns_pkg.mod_a.run_a}
-  - {id: b, python_import: par_ns_pkg.mod_b.run_b}
+  - id: a
+    python_import: par_ns_pkg.mod_a.run_a
+  - id: b
+    python_import: par_ns_pkg.mod_b.run_b
 stages:
-  - {name: s_a, python_action: {action_id: a}}
-  - {name: s_b, python_action: {action_id: b}}
+  - name: s_a
+    python_action:
+      action_id: a
+  - name: s_b
+    python_action:
+      action_id: b
 """,
     )
     wf_dir = os.path.dirname(os.path.abspath(ns_manifest))
@@ -4981,9 +5100,12 @@ stages:
         "work/cap_oss.yaml",
         "cap_oss",
         ("cap_work",),
-        "\n".join(
-            f"  - {{name: s{i}, python_action: {{action_id: cap_work,"
-            f" static_kwargs: {{name: s{i}}}}}}}"
+        "".join(
+            f"  - name: s{i}\n"
+            "    python_action:\n"
+            "      action_id: cap_work\n"
+            "      static_kwargs:\n"
+            f"        name: s{i}\n"
             for i in range(1, 5)
         ),
         max_concurrency=4,
@@ -5016,7 +5138,9 @@ stages:
         "work/cap64_oss.yaml",
         "cap64_oss",
         ("cap_work",),
-        "  - {name: s1, python_action: {action_id: cap_work}}",
+        """  - name: s1
+    python_action:
+      action_id: cap_work""",
         max_concurrency=64,
     )
     for upper in (64, "64"):
@@ -5082,9 +5206,15 @@ stages:
         "work/pool_gate_oss.yaml",
         "pool_gate_oss",
         ("sat_worker",),
-        """  - {name: w1, python_action: {action_id: sat_worker}}
-  - {name: w2, python_action: {action_id: sat_worker}}
-  - {name: sat_gate, operator_action: {instructions: "'Inline while pool full'"}}""",
+        """  - name: w1
+    python_action:
+      action_id: sat_worker
+  - name: w2
+    python_action:
+      action_id: sat_worker
+  - name: sat_gate
+    operator_action:
+      instructions: "'Inline while pool full'\"""",
         max_concurrency=2,
     )
     orig_save = lib.PassportManager.save_passport
@@ -5142,9 +5272,18 @@ stages:
         "work/par_errs_oss.yaml",
         "par_errs_oss",
         ("bad_engine_err", "hang_action", "cleanup_ok"),
-        """  - {name: eng_bad, python_action: {action_id: bad_engine_err}}
-  - {name: timed_out, timeout_seconds: 1, python_action: {action_id: hang_action}}
-  - {name: cleanup, run_after: [eng_bad, timed_out], trigger_rule: ALL_DONE, python_action: {action_id: cleanup_ok}}""",
+        """  - name: eng_bad
+    python_action:
+      action_id: bad_engine_err
+  - name: timed_out
+    timeout_seconds: 1
+    python_action:
+      action_id: hang_action
+  - name: cleanup
+    run_after: [eng_bad, timed_out]
+    trigger_rule: ALL_DONE
+    python_action:
+      action_id: cleanup_ok""",
         max_concurrency=2,
     )
     cli = lib.LightflowRunnerCLI()
@@ -5194,9 +5333,28 @@ stages:
         "work/par_retry_poll_err_oss.yaml",
         "par_retry_poll_err_oss",
         ("flaky_act", "bad_poll_tick", "poll_rb", "ok_poll_tick"),
-        """  - {name: flaky, python_action: {action_id: flaky_act}, retry_policy: {max_attempts: 3, initial_backoff_seconds: 1}}
-  - {name: poll_fail, polling_policy: {poll_tick_action: {action_id: bad_poll_tick}, condition: "true", interval_seconds: 1, timeout_seconds: 10}, rollback_action: {action_id: poll_rb}}
-  - {name: poll_bad_cond, polling_policy: {poll_tick_action: {action_id: ok_poll_tick}, condition: "payload.outputs.poll_bad_cond.missing > 0", interval_seconds: 1, timeout_seconds: 10}}""",
+        """  - name: flaky
+    python_action:
+      action_id: flaky_act
+    retry_policy:
+      max_attempts: 3
+      initial_backoff_seconds: 1
+  - name: poll_fail
+    polling_policy:
+      poll_tick_action:
+        action_id: bad_poll_tick
+      condition: "true"
+      interval_seconds: 1
+      timeout_seconds: 10
+    rollback_action:
+      action_id: poll_rb
+  - name: poll_bad_cond
+    polling_policy:
+      poll_tick_action:
+        action_id: ok_poll_tick
+      condition: "payload.outputs.poll_bad_cond.missing > 0"
+      interval_seconds: 1
+      timeout_seconds: 10""",
         max_concurrency=3,
         strict=True,
     )
@@ -5245,8 +5403,12 @@ stages:
         "work/par_abort_cli_oss.yaml",
         "par_abort_cli_oss",
         ("blocked_action", "spy_rb"),
-        "  - {name: blk, timeout_seconds: 30, python_action: {action_id:"
-        " blocked_action}, rollback_action: {action_id: spy_rb}}",
+        """  - name: blk
+    timeout_seconds: 30
+    python_action:
+      action_id: blocked_action
+    rollback_action:
+      action_id: spy_rb""",
     )
     cli = lib.LightflowRunnerCLI()
     t_int = {"ts": 0.0}
@@ -5300,8 +5462,15 @@ stages:
         "work/unexp_oss.yaml",
         "unexp_oss",
         ("retry_act",),
-        """  - {name: retrying, python_action: {action_id: retry_act}, retry_policy: {max_attempts: 3, initial_backoff_seconds: 60}}
-  - {name: crasher, python_action: {action_id: retry_act}}""",
+        """  - name: retrying
+    python_action:
+      action_id: retry_act
+    retry_policy:
+      max_attempts: 3
+      initial_backoff_seconds: 60
+  - name: crasher
+    python_action:
+      action_id: retry_act""",
         secret_keys=("api_key",),
     )
     out_buf = io.StringIO()
@@ -5357,8 +5526,13 @@ stages:
         "work/resume_seq_oss.yaml",
         "resume_seq_oss",
         ("noop",),
-        """  - {name: g1, operator_action: {instructions: "'g1'"}}
-  - {name: p1, run_after: [g1], python_action: {action_id: noop}}""",
+        """  - name: g1
+    operator_action:
+      instructions: "'g1'"
+  - name: p1
+    run_after: [g1]
+    python_action:
+      action_id: noop""",
         max_concurrency=1,
     )
     with contextlib.redirect_stdout(io.StringIO()):
@@ -5376,9 +5550,17 @@ stages:
         "work/resume_par_cap_oss.yaml",
         "resume_par_cap_oss",
         ("par_barrier", "noop"),
-        """  - {name: g1, operator_action: {instructions: "'g1'"}}
-  - {name: p1, run_after: [g1], python_action: {action_id: par_barrier}}
-  - {name: p2, run_after: [g1], python_action: {action_id: par_barrier}}""",
+        """  - name: g1
+    operator_action:
+      instructions: "'g1'"
+  - name: p1
+    run_after: [g1]
+    python_action:
+      action_id: par_barrier
+  - name: p2
+    run_after: [g1]
+    python_action:
+      action_id: par_barrier""",
         max_concurrency=4,
     )
     with contextlib.redirect_stdout(io.StringIO()):
@@ -5400,12 +5582,17 @@ stages:
         "work/resume_down_oss.yaml",
         "resume_down_oss",
         ("noop",),
-        """  - {name: g1, operator_action: {instructions: "'g1'"}}
-  - {name: g2, operator_action: {instructions: "'g2'"}}
+        """  - name: g1
+    operator_action:
+      instructions: "'g1'"
+  - name: g2
+    operator_action:
+      instructions: "'g2'"
   - name: join
     run_after: [g1, g2]
     run_if: "payload.outputs.g1.approved == true && payload.outputs.g2.approved == true"
-    python_action: {action_id: noop}""",
+    python_action:
+      action_id: noop""",
         max_concurrency=2,
     )
     with contextlib.redirect_stdout(io.StringIO()):
@@ -5444,10 +5631,22 @@ stages:
         "work/par_nf_oss.yaml",
         "par_nf_oss",
         ("noop",),
-        """  - {name: run_b, python_action: {action_id: noop}}
-  - {name: skip_b, run_if: "false", python_action: {action_id: noop}}
-  - {name: skip_casc, run_after: [skip_b], python_action: {action_id: noop}}
-  - {name: nf_join, run_after: [run_b, skip_b], trigger_rule: NONE_FAILED, python_action: {action_id: noop}}""",
+        """  - name: run_b
+    python_action:
+      action_id: noop
+  - name: skip_b
+    run_if: "false"
+    python_action:
+      action_id: noop
+  - name: skip_casc
+    run_after: [skip_b]
+    python_action:
+      action_id: noop
+  - name: nf_join
+    run_after: [run_b, skip_b]
+    trigger_rule: NONE_FAILED
+    python_action:
+      action_id: noop""",
     )
     with contextlib.redirect_stdout(io.StringIO()):
       cli.start(lightflow=m_nf, log_id="par_nf_oss")
@@ -5510,10 +5709,29 @@ stages:
             f"work/{log_id}.yaml",
             log_id,
             ("act_flaky", "act_poll", "act_fail_poll", "act_noop"),
-            """  - {name: flaky, python_action: {action_id: act_flaky}}
-  - {name: after_flaky, run_after: [flaky], python_action: {action_id: act_noop}}
-  - {name: fail_poll, run_after: [flaky], trigger_rule: ALL_DONE, polling_policy: {poll_tick_action: {action_id: act_fail_poll}, condition: "payload.outputs.fail_poll.done == true", interval_seconds: 1, timeout_seconds: 60}}
-  - {name: wait_p, polling_policy: {poll_tick_action: {action_id: act_poll}, condition: "payload.outputs.wait_p.ready == true", interval_seconds: 1, timeout_seconds: 60}}""",
+            """  - name: flaky
+    python_action:
+      action_id: act_flaky
+  - name: after_flaky
+    run_after: [flaky]
+    python_action:
+      action_id: act_noop
+  - name: fail_poll
+    run_after: [flaky]
+    trigger_rule: ALL_DONE
+    polling_policy:
+      poll_tick_action:
+        action_id: act_fail_poll
+      condition: "payload.outputs.fail_poll.done == true"
+      interval_seconds: 1
+      timeout_seconds: 60
+  - name: wait_p
+    polling_policy:
+      poll_tick_action:
+        action_id: act_poll
+      condition: "payload.outputs.wait_p.ready == true"
+      interval_seconds: 1
+      timeout_seconds: 60""",
         )
         resume_buf = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()):
@@ -5560,10 +5778,21 @@ stages:
         "work/stale_purges_oss.yaml",
         "stale_purges_oss",
         ("act_noop",),
-        """  - {name: skip_cond, run_if: "false", python_action: {action_id: act_noop}}
-  - {name: bad_cond, run_if: "payload.nope > 0", python_action: {action_id: act_noop}}
-  - {name: trig_skip, run_after: [skip_cond], python_action: {action_id: act_noop}}
-  - {name: gate, operator_action: {instructions: "'Approve'"}}""",
+        """  - name: skip_cond
+    run_if: "false"
+    python_action:
+      action_id: act_noop
+  - name: bad_cond
+    run_if: "payload.nope > 0"
+    python_action:
+      action_id: act_noop
+  - name: trig_skip
+    run_after: [skip_cond]
+    python_action:
+      action_id: act_noop
+  - name: gate
+    operator_action:
+      instructions: "'Approve'\"""",
     )
     eng_p = engine.LightflowEngine(engine.load_lightflow(m_purge))
     pp_p = schema.Passport()
@@ -5596,15 +5825,45 @@ stages:
         "work/casc_edges_oss.yaml",
         "casc_edges_oss",
         ("act_noop",),
-        """  - {name: root, python_action: {action_id: act_noop}}
-  - {name: fail_gate, run_after: [root], trigger_rule: ALL_DONE, operator_action: {instructions: "'Check'"}}
-  - {name: cleanup, run_after: [root], trigger_rule: ALL_DONE, run_if: "has(payload.never)", python_action: {action_id: act_noop}}
-  - {name: post_nf, run_after: [cleanup], trigger_rule: NONE_FAILED, python_action: {action_id: act_noop}}
-  - {name: post_pend, run_after: [cleanup], python_action: {action_id: act_noop}}
-  - {name: post_paused, run_after: [cleanup], operator_action: {instructions: "'Post'"}}
-  - {name: post_already_r, run_after: [cleanup], python_action: {action_id: act_noop}}
-  - {name: pend_dep, run_after: [root], python_action: {action_id: act_noop}}
-  - {name: already_r, run_after: [root], python_action: {action_id: act_noop}}""",
+        """  - name: root
+    python_action:
+      action_id: act_noop
+  - name: fail_gate
+    run_after: [root]
+    trigger_rule: ALL_DONE
+    operator_action:
+      instructions: "'Check'"
+  - name: cleanup
+    run_after: [root]
+    trigger_rule: ALL_DONE
+    run_if: "has(payload.never)"
+    python_action:
+      action_id: act_noop
+  - name: post_nf
+    run_after: [cleanup]
+    trigger_rule: NONE_FAILED
+    python_action:
+      action_id: act_noop
+  - name: post_pend
+    run_after: [cleanup]
+    python_action:
+      action_id: act_noop
+  - name: post_paused
+    run_after: [cleanup]
+    operator_action:
+      instructions: "'Post'"
+  - name: post_already_r
+    run_after: [cleanup]
+    python_action:
+      action_id: act_noop
+  - name: pend_dep
+    run_after: [root]
+    python_action:
+      action_id: act_noop
+  - name: already_r
+    run_after: [root]
+    python_action:
+      action_id: act_noop""",
     )
     eng_casc = engine.LightflowEngine(engine.load_lightflow(m_casc))
     eng_casc.compile()
@@ -5690,10 +5949,29 @@ stages:
         "work/gate_rearm_reason_oss.yaml",
         "gate_rearm_reason_oss",
         ("act_after", "act_rej_poll", "act_side_poll"),
-        """  - {name: gate, operator_action: {instructions: "'Review'"}}
-  - {name: after_gate, run_after: [gate], python_action: {action_id: act_after}}
-  - {name: reject_poll, run_after: [gate], trigger_rule: ALL_DONE, polling_policy: {poll_tick_action: {action_id: act_rej_poll}, condition: "payload.outputs.reject_poll.done == true", interval_seconds: 1, timeout_seconds: 60}}
-  - {name: side_poll, polling_policy: {poll_tick_action: {action_id: act_side_poll}, condition: "payload.outputs.side_poll.side_done == true", interval_seconds: 1, timeout_seconds: 60}}""",
+        """  - name: gate
+    operator_action:
+      instructions: "'Review'"
+  - name: after_gate
+    run_after: [gate]
+    python_action:
+      action_id: act_after
+  - name: reject_poll
+    run_after: [gate]
+    trigger_rule: ALL_DONE
+    polling_policy:
+      poll_tick_action:
+        action_id: act_rej_poll
+      condition: "payload.outputs.reject_poll.done == true"
+      interval_seconds: 1
+      timeout_seconds: 60
+  - name: side_poll
+    polling_policy:
+      poll_tick_action:
+        action_id: act_side_poll
+      condition: "payload.outputs.side_poll.side_done == true"
+      interval_seconds: 1
+      timeout_seconds: 60""",
     )
     cli = lib.LightflowRunnerCLI()
     with contextlib.redirect_stdout(io.StringIO()):
@@ -5731,8 +6009,14 @@ stages:
         "work/paused_gate_casc_oss.yaml",
         "paused_gate_casc_oss",
         ("act_pg",),
-        """  - {name: root, python_action: {action_id: act_pg}}
-  - {name: end_gate, run_after: [root], trigger_rule: ALL_DONE, operator_action: {instructions: "'mode=' + (has(payload.outputs.root) ? payload.outputs.root.mode : 'failed')"}}""",
+        """  - name: root
+    python_action:
+      action_id: act_pg
+  - name: end_gate
+    run_after: [root]
+    trigger_rule: ALL_DONE
+    operator_action:
+      instructions: "'mode=' + (has(payload.outputs.root) ? payload.outputs.root.mode : 'failed')\"""",
     )
     with contextlib.redirect_stdout(io.StringIO()):
       with self.assertRaises(lib.LightflowRunFailedError):
@@ -5786,8 +6070,13 @@ stages:
         "work/status_rearm_two_oss.yaml",
         "status_rearm_two_oss",
         ("act_noop",),
-        """  - {name: s1, python_action: {action_id: act_noop}}
-  - {name: s2, run_after: [s1], python_action: {action_id: act_noop}}""",
+        """  - name: s1
+    python_action:
+      action_id: act_noop
+  - name: s2
+    run_after: [s1]
+    python_action:
+      action_id: act_noop""",
     )
     cli = lib.LightflowRunnerCLI()
     pm_mix = lib.PassportManager("rearmed_status_mixed_oss")
@@ -5819,10 +6108,21 @@ stages:
         "work/status_rearm_four_oss.yaml",
         "status_rearm_four_oss",
         ("act_noop",),
-        """  - {name: s1, python_action: {action_id: act_noop}}
-  - {name: s2, run_after: [s1], python_action: {action_id: act_noop}}
-  - {name: s3, run_after: [s2], python_action: {action_id: act_noop}}
-  - {name: s4, run_after: [s3], python_action: {action_id: act_noop}}""",
+        """  - name: s1
+    python_action:
+      action_id: act_noop
+  - name: s2
+    run_after: [s1]
+    python_action:
+      action_id: act_noop
+  - name: s3
+    run_after: [s2]
+    python_action:
+      action_id: act_noop
+  - name: s4
+    run_after: [s3]
+    python_action:
+      action_id: act_noop""",
     )
     pm_dur = lib.PassportManager("rearmed_status_verbose_dur_oss")
     pp_dur = schema.Passport()
@@ -5890,7 +6190,9 @@ stages:
         "work/status_race_oss.yaml",
         "status_race_oss",
         ("act_ok",),
-        "  - {name: step1, python_action: {action_id: act_ok}}",
+        """  - name: step1
+    python_action:
+      action_id: act_ok""",
     )
     self._patch_actions(act_ok=lambda unused_p: ({"ok": True}, "done"))
     with contextlib.redirect_stdout(io.StringIO()):
@@ -5961,13 +6263,15 @@ stages:
         ("act_pa", "act_pb"),
         """  - name: poll_a
     polling_policy:
-      poll_tick_action: {action_id: act_pa}
+      poll_tick_action:
+        action_id: act_pa
       condition: "payload.outputs.poll_a.ready == true"
       interval_seconds: 1
       timeout_seconds: 10
   - name: poll_b
     polling_policy:
-      poll_tick_action: {action_id: act_pb}
+      poll_tick_action:
+        action_id: act_pb
       condition: "payload.outputs.poll_b.ready == true"
       interval_seconds: 1
       timeout_seconds: 10""",
@@ -5990,7 +6294,9 @@ stages:
         "work/rb_skip_oss.yaml",
         "rb_skip_oss",
         ("act_ok",),
-        "  - {name: step1, python_action: {action_id: act_ok}}",
+        """  - name: step1
+    python_action:
+      action_id: act_ok""",
         max_concurrency=1,
     )
     pm_rb_skip = lib.PassportManager("rb_skip_badge_oss")
@@ -6098,7 +6404,9 @@ stages:
         "work/gate_seed_par_oss.yaml",
         "gate_seed_par_oss",
         ("act_sib", "act_after"),
-        """  - {name: branch_a, python_action: {action_id: act_sib}}
+        """  - name: branch_a
+    python_action:
+      action_id: act_sib
   - name: gate
     operator_action:
       instructions: "'Approve ' + payload.ticket"
@@ -6106,13 +6414,17 @@ stages:
         type: object
         required: [approved, env, ticket]
         properties:
-          approved: {type: boolean}
-          env: {type: string}
-          ticket: {type: string}
+          approved:
+            type: boolean
+          env:
+            type: string
+          ticket:
+            type: string
   - name: after
     run_after: [gate]
     run_if: "payload.outputs.gate.approved == true && payload.outputs.gate.ticket == 'T-123' && payload.outputs.gate.env == 'prod'"
-    python_action: {action_id: act_after}""",
+    python_action:
+      action_id: act_after""",
     )
     cli = lib.LightflowRunnerCLI()
     with contextlib.redirect_stdout(io.StringIO()):
@@ -6150,15 +6462,21 @@ stages:
         "work/dr_poll_flat_oss.yaml",
         "dr_poll_flat_oss",
         ("act_up", "act_tick", "act_down"),
-        """  - {name: up, python_action: {action_id: act_up}}
+        """  - name: up
+    python_action:
+      action_id: act_up
   - name: waiter
     run_after: [up]
     polling_policy:
-      poll_tick_action: {action_id: act_tick}
+      poll_tick_action:
+        action_id: act_tick
       condition: "payload.other == 'ok' && payload.outputs.waiter.ready == true"
       interval_seconds: 1
       timeout_seconds: 10
-  - {name: after, run_after: [waiter], python_action: {action_id: act_down}}""",
+  - name: after
+    run_after: [waiter]
+    python_action:
+      action_id: act_down""",
     )
     buf_pf = io.StringIO()
     with contextlib.redirect_stdout(buf_pf):
@@ -6174,7 +6492,8 @@ stages:
         ("act_tick",),
         """  - name: waiter
     polling_policy:
-      poll_tick_action: {action_id: act_tick}
+      poll_tick_action:
+        action_id: act_tick
       condition: "payload.outputs.waiter.readi == true"
       interval_seconds: 1
       timeout_seconds: 10""",
@@ -6189,16 +6508,22 @@ stages:
         "work/dr_wait_fail_oss.yaml",
         "dr_wait_fail_oss",
         ("act_up", "act_tick", "act_down"),
-        """  - {name: up, python_action: {action_id: act_up}}
+        """  - name: up
+    python_action:
+      action_id: act_up
   - name: waiter
     run_after: [up]
     polling_policy:
-      poll_tick_action: {action_id: act_tick}
+      poll_tick_action:
+        action_id: act_tick
       condition: "payload.outputs.waiter.ready == true"
       waiting_instructions: "'Waiting ' + payload.other"
       interval_seconds: 1
       timeout_seconds: 10
-  - {name: after, run_after: [waiter], python_action: {action_id: act_down}}""",
+  - name: after
+    run_after: [waiter]
+    python_action:
+      action_id: act_down""",
     )
     buf_wf = io.StringIO()
     with contextlib.redirect_stdout(buf_wf):
@@ -6211,11 +6536,28 @@ stages:
         "work/dr_has_opt_oss.yaml",
         "dr_has_opt_oss",
         ("act_up", "act_down"),
-        """  - {name: up, python_action: {action_id: act_up}}
-  - {name: guarded_run, run_after: [up], run_if: "has(payload.status) && payload.status == 'ok'", python_action: {action_id: act_down}}
-  - {name: in_guard, run_after: [up], run_if: "'status' in payload && payload.status == 'ok'", python_action: {action_id: act_down}}
-  - {name: has_method_guard, run_after: [up], run_if: "payload.has('status') && payload.status == 'ok'", python_action: {action_id: act_down}}
-  - {name: guarded_gate, run_after: [up], operator_action: {instructions: "has(payload.status) ? payload.status : 'missing'"}}""",
+        """  - name: up
+    python_action:
+      action_id: act_up
+  - name: guarded_run
+    run_after: [up]
+    run_if: "has(payload.status) && payload.status == 'ok'"
+    python_action:
+      action_id: act_down
+  - name: in_guard
+    run_after: [up]
+    run_if: "'status' in payload && payload.status == 'ok'"
+    python_action:
+      action_id: act_down
+  - name: has_method_guard
+    run_after: [up]
+    run_if: "payload.has('status') && payload.status == 'ok'"
+    python_action:
+      action_id: act_down
+  - name: guarded_gate
+    run_after: [up]
+    operator_action:
+      instructions: "has(payload.status) ? payload.status : 'missing'\"""",
     )
     buf_ho = io.StringIO()
     with contextlib.redirect_stdout(buf_ho):
@@ -6227,8 +6569,14 @@ stages:
         "work/dr_bad_pol_oss.yaml",
         "dr_bad_pol_oss",
         ("act_up", "act_down"),
-        """  - {name: up, python_action: {action_id: act_up}}
-  - {name: bad_polarity, run_after: [up], run_if: "has(payload.status) || payload.status == 'ok'", python_action: {action_id: act_down}}""",
+        """  - name: up
+    python_action:
+      action_id: act_up
+  - name: bad_polarity
+    run_after: [up]
+    run_if: "has(payload.status) || payload.status == 'ok'"
+    python_action:
+      action_id: act_down""",
     )
     buf_bp = io.StringIO()
     with contextlib.redirect_stdout(buf_bp):
@@ -6246,8 +6594,12 @@ stages:
         "work/two_gates_ux_oss.yaml",
         "two_gates_ux_oss",
         ("act_down",),
-        """  - {name: g1, operator_action: {instructions: "'Approve g1'"}}
-  - {name: g2, operator_action: {instructions: "'Approve g2'"}}""",
+        """  - name: g1
+    operator_action:
+      instructions: "'Approve g1'"
+  - name: g2
+    operator_action:
+      instructions: "'Approve g2'\"""",
     )
     s_buf = io.StringIO()
     with contextlib.redirect_stdout(s_buf):
@@ -6304,18 +6656,23 @@ stages:
       )
     manifest = os.path.join(wf_dir, "lightflow.yaml")
     with open(manifest, "w", encoding="utf-8") as f:
-      f.write(
-          "name: mid_edit_wf\n"
-          "max_concurrency: 2\n"
-          "strict_expressions: true\n"
-          "actions:\n"
-          "  - {id: edit_self, python_import: mid_edit_actions.edit_self}\n"
-          "  - {id: read_ver, python_import: mid_edit_actions.read_ver}\n"
-          "stages:\n"
-          "  - {name: step1, python_action: {action_id: edit_self}}\n"
-          "  - {name: step2, run_after: [step1], python_action: {action_id:"
-          " read_ver}}\n"
-      )
+      f.write("""name: mid_edit_wf
+max_concurrency: 2
+strict_expressions: true
+actions:
+  - id: edit_self
+    python_import: mid_edit_actions.edit_self
+  - id: read_ver
+    python_import: mid_edit_actions.read_ver
+stages:
+  - name: step1
+    python_action:
+      action_id: edit_self
+  - name: step2
+    run_after: [step1]
+    python_action:
+      action_id: read_ver
+""")
     cli = lib.LightflowRunnerCLI()
     with contextlib.redirect_stdout(io.StringIO()):
       cli.start(lightflow=manifest, log_id="mid_edit_run1")
@@ -6342,13 +6699,15 @@ stages:
       f.write("def fn(p):\n  return {'ok': True}, 'ok'\n")
     manifest = os.path.join(wf_dir, "lightflow.yaml")
     with open(manifest, "w", encoding="utf-8") as f:
-      f.write(
-          "name: spec_fallback\n"
-          "actions:\n"
-          "  - {id: a1, python_import: spec_ns_pkg.act.fn}\n"
-          "stages:\n"
-          "  - {name: s1, python_action: {action_id: a1}}\n"
-      )
+      f.write("""name: spec_fallback
+actions:
+  - id: a1
+    python_import: spec_ns_pkg.act.fn
+stages:
+  - name: s1
+    python_action:
+      action_id: a1
+""")
     eng = engine.LightflowEngine(
         engine.load_lightflow(manifest), lightflow_path=manifest
     )
@@ -6434,20 +6793,32 @@ stages:
       f.write("def fn(p):\n  return {'v': 'run2'}, 'run2'\n")
     manifest = os.path.join(wf_dir, "lightflow.yaml")
     with open(manifest, "w", encoding="utf-8") as f:
-      f.write(
-          "name: conc_imp\nmax_concurrency: 2\nstrict_expressions: true\n"
-          "actions:\n  - {id: a1, python_import: conc_imp_mod.fn}\n"
-          "stages:\n  - {name: s1, python_action: {action_id: a1}}\n"
-      )
+      f.write("""name: conc_imp
+max_concurrency: 2
+strict_expressions: true
+actions:
+  - id: a1
+    python_import: conc_imp_mod.fn
+stages:
+  - name: s1
+    python_action:
+      action_id: a1
+""")
     manifest2 = os.path.join(wf_dir2, "lightflow.yaml")
     with open(manifest2, "w", encoding="utf-8") as f:
-      f.write(
-          "name: conc_imp2\nmax_concurrency: 2\nstrict_expressions: true\n"
-          "actions:\n"
-          "  - {id: a1, python_import: conc_imp_mod.fn}\n"
-          "  - {id: a2, python_import: unique_run2_mod.fn}\n"
-          "stages:\n  - {name: s1, python_action: {action_id: a2}}\n"
-      )
+      f.write("""name: conc_imp2
+max_concurrency: 2
+strict_expressions: true
+actions:
+  - id: a1
+    python_import: conc_imp_mod.fn
+  - id: a2
+    python_import: unique_run2_mod.fn
+stages:
+  - name: s1
+    python_action:
+      action_id: a2
+""")
     orig_sys_path = list(sys.path)
     orig_hashes = dict(engine.executor_lib._LOADED_MODULE_HASHES)
 

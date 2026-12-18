@@ -107,7 +107,14 @@ def _rewrite_readme(text: str) -> str:
 
 def _rewrite_reference(text: str) -> str:
   text = _clean_markdown(text)
-  return text.replace("](../README.md)", "](index.md)")
+  replacements = [("](../README.md)", "](index.md)")]
+  for slug, _, _ in EXAMPLES:
+    replacements.append((f"](../examples/{slug}/README.md)", f"](examples/{slug}.md)"))
+    replacements.append((f"](../examples/{slug}/)", f"](examples/{slug}.md)"))
+  replacements.append(("](../examples/", f"]({REPO_URL}/tree/main/examples/"))
+  for old, new in replacements:
+    text = text.replace(old, new)
+  return text
 
 
 def _rewrite_benchmarks(text: str) -> str:
