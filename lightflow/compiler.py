@@ -36,6 +36,7 @@ except ImportError:
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
 EngineError = cel_lite.EngineError
+_STAGE_OUTPUTS_KEY = "outputs"
 parse_expression = cel_lite.parse_expression
 extract_payload_output_stage_refs = cel_lite.extract_payload_output_stage_refs
 extract_top_level_payload_refs = cel_lite.extract_top_level_payload_refs
@@ -394,6 +395,7 @@ class CompilerMixin:
       action_ids.add(action.id)
 
     stage_names: set[str] = set()
+    secret_key_set = set(self.workflow.secret_keys)
     for stage in self.workflow.stages:
       if not stage.name or not stage.name.strip():
         raise EngineError("Stage definition is missing a non-empty 'name'.")
@@ -413,6 +415,12 @@ class CompilerMixin:
             " dotted access in expressions (payload.outputs.<name>.<key>), so"
             " use letters, digits, and underscores, starting with a letter or"
             " underscore."
+        )
+      if stage.name in secret_key_set:
+        raise EngineError(
+            f"Stage name '{stage.name}' collides with secret_keys; rename the"
+            f" stage and store sensitive values under key '{stage.name}'"
+            " inside the stage output instead."
         )
       stage_names.add(stage.name)
 
@@ -586,11 +594,16 @@ class CompilerMixin:
         try:
           wait_instr_tree = parse_expression(policy.waiting_instructions)
         except (SyntaxError, ValueError) as e:
+          hint = ""
+          if "exceeds maximum" not in str(e):
+            hint = (
+                ". It is evaluated, not emitted verbatim, so a constant has"
+                " to be quoted inside the string -- \"'some text'\" rather"
+                ' than "some text".'
+            )
           raise EngineError(
               f"Stage '{stage.name}': polling_policy.waiting_instructions is"
-              f" not a parseable expression: {e}. It is evaluated, not emitted"
-              " verbatim, so a constant has to be quoted inside the string"
-              ' -- "\'some text\'" rather than "some text".'
+              f" not a parseable expression: {e}{hint}"
           ) from e
         parsed_expressions.setdefault(stage.name, []).append(
             ("polling_policy.waiting_instructions", wait_instr_tree)
@@ -636,11 +649,16 @@ class CompilerMixin:
       try:
         instr_tree = parse_expression(expression)
       except (SyntaxError, ValueError) as e:
+        hint = ""
+        if "exceeds maximum" not in str(e):
+          hint = (
+              ". It is evaluated, not emitted verbatim, so a constant has to"
+              " be quoted inside the string -- \"'some text'\" rather than"
+              ' "some text".'
+          )
         raise EngineError(
             f"Stage '{stage.name}': operator_action.instructions is not a"
-            f" parseable expression: {e}. It is evaluated, not emitted"
-            " verbatim, so a constant has to be quoted inside the string"
-            ' -- "\'some text\'" rather than "some text".'
+            f" parseable expression: {e}{hint}"
         ) from e
       parsed_expressions.setdefault(stage.name, []).append(
           ("operator_action.instructions", instr_tree)
@@ -659,6 +677,17 @@ class CompilerMixin:
             f"Stage '{stage.name}': operator_action has an invalid"
             f" json_schema: {e}"
         ) from e
+      required_keys = (
+          schema_dict.get("required") if isinstance(schema_dict, dict) else None
+      )
+      if (
+          isinstance(required_keys, list)
+          and _STAGE_OUTPUTS_KEY in required_keys
+      ):
+        raise EngineError(
+            f"Stage '{stage.name}': operator_action.json_schema cannot require"
+            f" reserved key '{_STAGE_OUTPUTS_KEY}'."
+        )
     if stage.HasField("subagent_action") and stage.subagent_action:
       self._validate_subagent_action(stage, parsed_expressions)
     if stage.HasField("timeout_seconds") and stage.timeout_seconds is not None:
@@ -748,16 +777,30 @@ class CompilerMixin:
             f"Stage '{stage.name}': subagent_action.json_schema must describe"
             f" a JSON object (type: 'object'), got type={schema_type!r}."
         )
+      required_keys = schema_dict.get("required")
+      if (
+          isinstance(required_keys, list)
+          and _STAGE_OUTPUTS_KEY in required_keys
+      ):
+        raise EngineError(
+            f"Stage '{stage.name}': subagent_action.json_schema cannot require"
+            f" reserved key '{_STAGE_OUTPUTS_KEY}'."
+        )
     effective_subagent_toolset(action)
     effective_subagent_workspace(action)
     try:
       prompt_tree = parse_expression(action.prompt)
     except (SyntaxError, ValueError) as e:
+      hint = ""
+      if "exceeds maximum" not in str(e):
+        hint = (
+            ". It is evaluated, not emitted verbatim, so a constant has to"
+            " be quoted inside the string -- \"'some text'\" rather than"
+            ' "some text".'
+        )
       raise EngineError(
           f"Stage '{stage.name}': subagent_action.prompt is not a parseable"
-          f" expression: {e}. It is evaluated, not emitted verbatim, so a"
-          " constant has to be quoted inside the string -- \"'some text'\""
-          ' rather than "some text".'
+          f" expression: {e}{hint}"
       ) from e
     parsed_expressions.setdefault(stage.name, []).append(
         ("subagent_action.prompt", prompt_tree)
@@ -774,11 +817,15 @@ class CompilerMixin:
       try:
         file_tree = parse_expression(file_expr)
       except (SyntaxError, ValueError) as e:
+        hint = ""
+        if "exceeds maximum" not in str(e):
+          hint = (
+              ". Wrap literal paths in quotes (e.g. \"'docs/spec.md'\") or"
+              " reference payload.outputs.<stage>.<key>."
+          )
         raise EngineError(
             f"Stage '{stage.name}': subagent_action.context_files[{idx}] is"
-            f" not a parseable expression: {e}. Wrap literal paths in quotes"
-            " (e.g. \"'docs/spec.md'\") or reference"
-            " payload.outputs.<stage>.<key>."
+            f" not a parseable expression: {e}{hint}"
         ) from e
       label = f"subagent_action.context_files[{idx}]"
       parsed_expressions.setdefault(stage.name, []).append((label, file_tree))

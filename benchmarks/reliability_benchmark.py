@@ -1505,14 +1505,18 @@ def extract_transcript_metrics(
       in fallback mode, to find the transcript.
     arm: "A" or "B" (Arm B transcripts are also checked for `lightflow` use).
     conversation_id: The agent session's conversation id, when known.
-    brain_root: Override for the Jetski brain directory.
+    brain_root: Override for the agent transcript root directory.
     min_mtime: Epoch seconds when the trial started.
 
   Returns:
     The metrics dict stored under `transcript_metrics` in the trial record.
   """
   if not brain_root:
-    brain_root = os.path.expanduser("~/.gemini/jetski/brain")
+    brain_root = os.path.expanduser(
+        os.environ.get(
+            "LIGHTFLOW_TRANSCRIPT_ROOT", "~/.gemini/antigravity/brain"
+        )
+    )
   if not os.path.isdir(brain_root):
     return {"found_transcript": False, "metrics_source": "none"}
 

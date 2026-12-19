@@ -25,6 +25,7 @@ import copy
 import io
 import json
 import os
+import stat
 import sys
 import tempfile
 import threading
@@ -3701,7 +3702,7 @@ stages:
           ("'use ' + payload['api_' + 'token']", True),
           ("'use ' + [payload][0].api_token", True),
           ("string(payload)", True),
-          ("'use ' + payload.outputs.api_token.public_id", False),
+          ("'use ' + payload.outputs.auth_stage.public_id", False),
       ):
         wf_sec = schema.Lightflow.from_dict({
             "name": "sub_sec",
@@ -3709,10 +3710,10 @@ stages:
             "actions": [{"id": "noop", "python_import": "m.noop"}],
             "stages": [
                 {"name": "seed", "python_action": {"action_id": "noop"}},
-                {"name": "api_token", "python_action": {"action_id": "noop"}},
+                {"name": "auth_stage", "python_action": {"action_id": "noop"}},
                 {
                     "name": "sub",
-                    "run_after": ["seed", "api_token"],
+                    "run_after": ["seed", "auth_stage"],
                     "subagent_action": {
                         "prompt": expr,
                         "json_schema": obj_schema,
@@ -3726,6 +3727,18 @@ stages:
             eng_sec.compile()
         else:
           eng_sec.compile()
+
+      # Stage named after a secret_keys entry is rejected at compile time.
+      wf_sec_name = schema.Lightflow.from_dict({
+          "name": "sub_sec_name",
+          "secret_keys": ["api_token"],
+          "actions": [{"id": "noop", "python_import": "m.noop"}],
+          "stages": [
+              {"name": "api_token", "python_action": {"action_id": "noop"}}
+          ],
+      })
+      with self.assertRaisesRegex(engine.EngineError, "secret_keys"):
+        engine.LightflowEngine(wf_sec_name, lightflow_path=wf_path).compile()
 
   def test_subagent_action_context_files_redaction_and_executor(self) -> None:
     obj_schema = {
@@ -3887,30 +3900,35 @@ stages:
       self.assertEqual(receipts["s_ro"].status, "COMPLETED")
       self.assertEqual(receipts["s_ro"].output, {"ok": True})
 
-  def test_oss_subagent_runner_falls_back_from_research_to_research_google(
+  def test_oss_subagent_runner_honors_configured_read_only_fallback(
       self,
   ):
     with tempfile.TemporaryDirectory() as tmp:
-      bundle = engine.subagent_dispatch.write_dispatch_bundle(
-          tmp,
-          "d0001",
-          "oss_fb",
-          [
-              engine.SubagentDispatchRequest(
-                  stage_name="s_ro",
-                  prompt="Inspect diff",
-                  json_schema={"type": "object"},
-                  toolset="READ_ONLY",
-              )
-          ],
-          resume_command="lightflow resume --log_id=oss_fb",
-      )
+      with mock.patch.dict(
+          engine.subagent_dispatch._READ_ONLY_FALLBACK_TYPES,
+          {"research": "ro-fallback"},
+          clear=True,
+      ):
+        bundle = engine.subagent_dispatch.write_dispatch_bundle(
+            tmp,
+            "d0001",
+            "oss_fb",
+            [
+                engine.SubagentDispatchRequest(
+                    stage_name="s_ro",
+                    prompt="Inspect diff",
+                    json_schema={"type": "object"},
+                    toolset="READ_ONLY",
+                )
+            ],
+            resume_command="lightflow resume --log_id=oss_fb",
+        )
       with open(bundle.runner_script_path, "r", encoding="utf-8") as f:
         gen_src = f.read()
       tried: list[str] = []
 
-      class _JetskiLikeAgent:
-        """Simulates Google-internal Jetski where only research-google exists."""
+      class _FallbackHostAgent:
+        """Simulates a host where only the configured read-only fallback exists."""
 
         def __init__(self, type_name):
           self.type_name = type_name
@@ -3933,7 +3951,7 @@ stages:
       ns: dict[str, Any] = {
           "log": lambda *a: None,
           "phase": lambda _n: contextlib.nullcontext(),
-          "agent": lambda prompt=None, schema=None, role=None, type_name="self", workspace="inherit", model=None: _JetskiLikeAgent(
+          "agent": lambda prompt=None, schema=None, role=None, type_name="self", workspace="inherit", model=None: _FallbackHostAgent(
               type_name
           ),
           "with_budget": lambda aw, max_seconds=None, max_tokens=None: aw,
@@ -3942,12 +3960,12 @@ stages:
       exec(compile(wrapped, bundle.runner_script_path, "exec"), ns)  # pylint: disable=exec-used
       asyncio.run(ns["_entry"]())
 
-      self.assertEqual(tried, ["research", "research-google"])
+      self.assertEqual(tried, ["research", "ro-fallback"])
       receipts = engine.subagent_dispatch.read_dispatch_receipts(
           tmp, "d0001", ["s_ro"]
       )
       self.assertEqual(receipts["s_ro"].status, "COMPLETED")
-      self.assertEqual(receipts["s_ro"].output, {"used": "research-google"})
+      self.assertEqual(receipts["s_ro"].output, {"used": "ro-fallback"})
 
   def test_oss_subagent_context_files_validation_and_textproto_repeated(self):
     with self.assertRaisesRegex(ValueError, "expression string"):
@@ -4096,8 +4114,13 @@ stages:
         eng_big.build_subagent_dispatch_request("s_big", {})
 
   def test_cel_lite_ast_depth_node_caps_and_parse_cache(self):
-    deep_expr = " + ".join(["1"] * 200)
-    with self.assertRaisesRegex(SyntaxError, "maximum nesting depth"):
+    flat_concat = " + ".join(["'x'"] * 150)
+    self.assertEqual(engine.evaluate_cel(flat_concat, {}), "x" * 150)
+
+    deep_expr = "a" + ".b" * 140
+    with self.assertRaisesRegex(
+        SyntaxError, r"maximum nesting depth.*python_action"
+    ):
       engine.parse_expression(deep_expr)
 
     wide_expr = "[" + ", ".join(["1"] * 2100) + "]"
@@ -4255,6 +4278,427 @@ stages:
       self.assertIn("async def _run_batch", loaded)
     finally:
       sd._load_runner_template.cache_clear()
+
+  def test_subagent_outputs_only_parser_and_dispatch_hardening(self):
+    # Sequential (max_concurrency=1) subagent_action writes ONLY under
+    # payload.outputs.<stage>, never overwrites top-level keys, and clearing it
+    # preserves initial and upstream top-level keys.
+    wf_seq = schema.Lightflow.from_dict({
+        "name": "sub_seq_isolated_oss",
+        "max_concurrency": 1,
+        "actions": [{"id": "prep_act", "python_import": "m.prep"}],
+        "stages": [
+            {"name": "prep", "python_action": {"action_id": "prep_act"}},
+            {
+                "name": "reviewer",
+                "run_after": ["prep"],
+                "subagent_action": {
+                    "prompt": "'Review ' + payload.target_env",
+                    "json_schema": {
+                        "type": "object",
+                        "required": ["ok"],
+                        "properties": {
+                            "ok": {"type": "boolean"},
+                            "target_env": {"type": "string"},
+                            "status": {"type": "string"},
+                            "operator": {"type": "string"},
+                        },
+                    },
+                },
+            },
+        ],
+    })
+    eng_seq = engine.LightflowEngine(
+        wf_seq,
+        subagent_executor=lambda _req: {
+            "ok": True,
+            "target_env": "staging",
+            "status": "clean",
+            "operator": "spoofed",
+        },
+    )
+    pp_seq = schema.Passport()
+    engine.set_payload(
+        pp_seq.payload, {"target_env": "staging", "operator": "alice"}
+    )
+    fake_prep = mock.NonCallableMock(
+        prep=lambda unused_p: ({"status": "clean"}, "prepped")
+    )
+    with (
+        mock.patch.object(
+            eng_seq,
+            "_import_action_module",
+            autospec=True,
+            return_value=fake_prep,
+        ),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+      eng_seq.execute(pp_seq)
+    pd_seq = engine.payload_to_dict(pp_seq.payload)
+    self.assertEqual(pd_seq["target_env"], "staging")
+    self.assertEqual(pd_seq["status"], "clean")
+    self.assertEqual(pd_seq["operator"], "alice")
+    self.assertNotIn("ok", pd_seq)
+    self.assertEqual(
+        pd_seq["outputs"]["reviewer"],
+        {
+            "ok": True,
+            "target_env": "staging",
+            "status": "clean",
+            "operator": "spoofed",
+        },
+    )
+    prov = engine.top_level_key_provenance(
+        pd_seq,
+        stage_order=["prep", "reviewer"],
+        exclude_stages=eng_seq.subagent_stage_names(),
+    )
+    self.assertEqual(prov["target_env"], ("initial payload", []))
+    self.assertEqual(prov["status"], ("prep", []))
+
+    eng_seq.clear_stage_outputs(
+        pp_seq, ["reviewer"], stage_order=["prep", "reviewer"]
+    )
+    pd_after_sub_clear = engine.payload_to_dict(pp_seq.payload)
+    self.assertEqual(pd_after_sub_clear["target_env"], "staging")
+    self.assertEqual(pd_after_sub_clear["status"], "clean")
+    self.assertNotIn("reviewer", pd_after_sub_clear["outputs"])
+
+    eng_seq.apply_stage_result(
+        pd_after_sub_clear, "reviewer", {"ok": True, "status": "clean"}
+    )
+    engine.set_payload(pp_seq.payload, pd_after_sub_clear)
+    eng_seq.clear_stage_outputs(
+        pp_seq, ["prep"], stage_order=["prep", "reviewer"]
+    )
+    pd_after_prep_clear = engine.payload_to_dict(pp_seq.payload)
+    self.assertNotIn("status", pd_after_prep_clear)
+    self.assertEqual(pd_after_prep_clear["target_env"], "staging")
+
+    # Built-in YAML fallback matches PyYAML on `toolset: None` while explicit
+    # `toolset: null` / `~` and `workspace: null` raise ValueError.
+    yaml_none = (
+        "name: parser_none_parity\n"
+        "stages:\n"
+        "  - name: s1\n"
+        "    subagent_action:\n"
+        "      prompt: \"'Summarize'\"\n"
+        "      toolset: None\n"
+    )
+    with mock.patch.object(schema, "yaml", None):
+      wf_none = schema.parse_lightflow_text(yaml_none, fmt="yaml")
+    assert wf_none.stages[0].subagent_action is not None
+    self.assertEqual(
+        wf_none.stages[0].subagent_action.toolset, schema.SubagentToolset.NONE
+    )
+    if schema.yaml is not None:
+      wf_pyyaml = schema.parse_lightflow_text(yaml_none, fmt="yaml")
+      assert wf_pyyaml.stages[0].subagent_action is not None
+      self.assertEqual(
+          wf_pyyaml.stages[0].subagent_action.toolset,
+          schema.SubagentToolset.NONE,
+      )
+    for null_tok in ("null", "~"):
+      yaml_null = (
+          "name: parser_null\n"
+          "stages:\n"
+          "  - name: s1\n"
+          "    subagent_action:\n"
+          "      prompt: \"'Hi'\"\n"
+          f"      toolset: {null_tok}\n"
+      )
+      with mock.patch.object(schema, "yaml", None):
+        with self.assertRaisesRegex(ValueError, "toolset cannot be null"):
+          schema.parse_lightflow_text(yaml_null, fmt="yaml")
+    with self.assertRaisesRegex(ValueError, "workspace cannot be null"):
+      schema.SubagentAction.from_dict({"prompt": "'Hi'", "workspace": None})
+
+    # json_schema.required containing 'outputs' is rejected at compile time.
+    bad_schema = {"type": "object", "required": ["outputs"]}
+    for stage_def in (
+        {
+            "name": "s1",
+            "operator_action": {
+                "instructions": "'Approve?'",
+                "json_schema": bad_schema,
+            },
+        },
+        {
+            "name": "s1",
+            "subagent_action": {
+                "prompt": "'Check'",
+                "json_schema": bad_schema,
+            },
+        },
+    ):
+      wf_out = schema.Lightflow.from_dict(
+          {"name": "req_out", "stages": [stage_def]}
+      )
+      with self.assertRaisesRegex(engine.EngineError, "reserved.*outputs"):
+        engine.LightflowEngine(wf_out).compile()
+
+    # Compiler omits quoting tip on AST cap errors while keeping it on genuine
+    # unquoted literal syntax errors.
+    wf_deep = schema.Lightflow.from_dict({
+        "name": "deep_prompt_oss",
+        "stages": [{
+            "name": "s1",
+            "subagent_action": {"prompt": "payload" + ".a" * 140},
+        }],
+    })
+    with self.assertRaises(engine.EngineError) as deep_ctx:
+      engine.LightflowEngine(wf_deep).compile()
+    self.assertIn("maximum nesting depth", str(deep_ctx.exception))
+    self.assertNotIn("emitted verbatim", str(deep_ctx.exception))
+
+    wf_cf_deep = schema.Lightflow.from_dict({
+        "name": "deep_cf_oss",
+        "stages": [{
+            "name": "s1",
+            "subagent_action": {
+                "prompt": "'ok'",
+                "context_files": ["payload" + ".a" * 140],
+            },
+        }],
+    })
+    with self.assertRaises(engine.EngineError) as cf_deep_ctx:
+      engine.LightflowEngine(wf_cf_deep).compile()
+    self.assertIn("maximum nesting depth", str(cf_deep_ctx.exception))
+    self.assertNotIn("Wrap literal paths in quotes", str(cf_deep_ctx.exception))
+
+    wf_unquoted = schema.Lightflow.from_dict({
+        "name": "unquoted_oss",
+        "stages": [{"name": "s1", "subagent_action": {"prompt": "Review now"}}],
+    })
+    with self.assertRaisesRegex(engine.EngineError, "emitted verbatim"):
+      engine.LightflowEngine(wf_unquoted).compile()
+
+    # Flat '+' chains inside nested containers evaluate and inspect
+    # iteratively without RecursionError, while non-'+' chains hit depth cap.
+    deep_plus_expr = "[" * 60 + " + ".join(["1"] * 500) + "]" * 60
+    deep_plus_ast = engine.parse_expression(deep_plus_expr)
+    self.assertIsNotNone(deep_plus_ast)
+    self.assertEqual(engine.extract_top_level_payload_refs(deep_plus_ast), [])
+    self.assertFalse(engine.has_opaque_payload_access(deep_plus_ast))
+    evaluated = engine.evaluate_cel(deep_plus_expr, {})
+    for _ in range(60):
+      evaluated = evaluated[0]
+    self.assertEqual(evaluated, 500)
+    with self.assertRaisesRegex(SyntaxError, "maximum nesting depth"):
+      engine.parse_expression(" - ".join(["1"] * 150))
+    with self.assertRaisesRegex(SyntaxError, "maximum nesting depth"):
+      engine.parse_expression("1 + (" * 135 + "1" + ")" * 135)
+
+    # Stdlib JSON Schema fallback accepts whole-number floats like 3.0 for
+    # type: integer (matching JSON Schema Draft 7) while rejecting 3.5 / bool.
+    int_schema = {
+        "type": "object",
+        "required": ["n"],
+        "properties": {"n": {"type": "integer"}},
+    }
+    schema._validate_json_schema_stdlib({"n": 3.0}, int_schema)
+    for bad_int in (3.5, True, float("inf")):
+      with self.assertRaises(ValueError):
+        schema._validate_json_schema_stdlib({"n": bad_int}, int_schema)
+
+    # JSON-escaped secrets (quotes + non-ASCII) are scrubbed cleanly.
+    secret_val = 'tok"é\\val'
+    rendered = json.dumps({"note": secret_val}, ensure_ascii=False)
+    self.assertNotIn(
+        'tok\\"é',
+        engine.redact_text(rendered, {"api_token": secret_val}, ["api_token"]),
+    )
+
+    # Dispatch ID/stage regexes, nonce binding, fresh_batch_dir, umask 002
+    # receipts vs world-writable rejection, and huge-int JSON handling.
+    sd = engine.subagent_dispatch
+    with self.assertRaisesRegex(engine.EngineError, "Invalid dispatch_id"):
+      sd._validate_dispatch_id("d0001\n")
+    with self.assertRaisesRegex(engine.EngineError, "Invalid dispatch_id"):
+      sd._validate_dispatch_id("d" + "9" * 5000)
+    with self.assertRaisesRegex(engine.EngineError, "Invalid subagent stage"):
+      sd.validate_stage_name("review\n")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      custom_root = os.path.join(tmp, "shared_dispatch_root")
+      os.makedirs(custom_root, mode=0o755)
+      if os.name == "posix":
+        os.chmod(custom_root, 0o755)
+      fake_pp = os.path.join(tmp, "passport.json")
+      with mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": custom_root}):
+        run_dir = sd.dispatch_dir_for_run(fake_pp, create_root=True)
+      if os.name == "posix":
+        self.assertEqual(stat.S_IMODE(os.stat(custom_root).st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(os.stat(run_dir).st_mode), 0o700)
+        os.chmod(custom_root, 0o777)
+        try:
+          with mock.patch.dict(
+              os.environ, {"LIGHTFLOW_DISPATCH_DIR": custom_root}
+          ):
+            with self.assertRaisesRegex(engine.EngineError, "world-writable"):
+              sd.dispatch_dir_for_run(fake_pp, create_root=True)
+        finally:
+          os.chmod(custom_root, 0o755)
+
+      pp_ids = schema.Passport()
+      did1 = sd.next_dispatch_id(pp_ids)
+      self.assertRegex(did1, r"^d0001_[0-9a-f]{12}$")
+      req = engine.SubagentDispatchRequest(
+          stage_name="s1", prompt="Hi", json_schema={"type": "object"}
+      )
+      bundle = sd.write_dispatch_bundle(
+          run_dir,
+          did1,
+          "wf",
+          [req],
+          resume_command="lightflow resume --log_id=x",
+          fresh_batch_dir=True,
+      )
+      with self.assertRaisesRegex(
+          engine.EngineError, "pre-existing batch directory"
+      ):
+        sd.write_dispatch_bundle(
+            run_dir,
+            did1,
+            "wf",
+            [req],
+            resume_command="lightflow resume --log_id=x",
+            fresh_batch_dir=True,
+        )
+
+      # Receipt missing dispatch_id or stage_name is rejected unconditionally.
+      rec_missing = sd.result_path_for_stage(run_dir, did1, "s_no_id")
+      with open(rec_missing, "w", encoding="utf-8") as f:
+        json.dump(
+            {"stage_name": "s_no_id", "status": "COMPLETED", "output": {}}, f
+        )
+      with self.assertRaisesRegex(
+          engine.EngineError, rf"dispatch_id=None, expected '{did1}'"
+      ):
+        sd.read_dispatch_receipts(run_dir, did1, ["s_no_id"])
+      rec_no_stage = sd.result_path_for_stage(run_dir, did1, "s_no_stage")
+      with open(rec_no_stage, "w", encoding="utf-8") as f:
+        json.dump({"dispatch_id": did1, "status": "COMPLETED", "output": {}}, f)
+      with self.assertRaisesRegex(
+          engine.EngineError, r"stage_name=None, expected 's_no_stage'"
+      ):
+        sd.read_dispatch_receipts(run_dir, did1, ["s_no_stage"])
+
+      # umask 002 (0o664) receipt inside 0o700 batch_dir is accepted, while
+      # 0o666 receipt, 0o777 batch_dir, and 0o666 manifest are rejected.
+      rec_path = sd.write_stage_receipt(
+          run_dir, did1, "s1", "COMPLETED", output={"ok": True}
+      )
+      batch_dir = sd.batch_dir_for_dispatch(run_dir, did1)
+      if os.name == "posix":
+        os.chmod(rec_path, 0o664)
+      with mock.patch.object(subagent_runner_template, "DISPATCH_ID", did1):
+        self.assertTrue(subagent_runner_template._is_completed(rec_path, "s1"))
+        if os.name == "posix":
+          os.chmod(rec_path, 0o666)
+          self.assertFalse(
+              subagent_runner_template._is_completed(rec_path, "s1")
+          )
+          with self.assertRaisesRegex(engine.EngineError, "world-writable"):
+            sd.read_dispatch_receipts(run_dir, did1, ["s1"])
+          os.chmod(rec_path, 0o664)
+          for bad_dir_mode in (0o750, 0o777):
+            os.chmod(batch_dir, bad_dir_mode)
+            try:
+              self.assertFalse(
+                  subagent_runner_template._is_completed(rec_path, "s1")
+              )
+              with self.assertRaisesRegex(
+                  engine.EngineError, "group/world-(accessible|writable)"
+              ):
+                sd.read_dispatch_receipts(run_dir, did1, ["s1"])
+              with self.assertRaisesRegex(
+                  engine.EngineError, "group/world-(accessible|writable)"
+              ):
+                sd.load_existing_bundle(run_dir, did1, ["s1"])
+              self.assertEqual(
+                  sd.list_ready_receipt_stages(run_dir, did1, ["s1"]), []
+              )
+              self.assertNotIn(
+                  "run_",
+                  sd.format_status_dispatch_hint(
+                      "wf", run_dir, did1, ["s1"], resume_command="lf resume"
+                  ),
+              )
+            finally:
+              os.chmod(batch_dir, 0o700)
+      if os.name == "posix":
+        sym_dir = os.path.join(tmp, "sym_dispatch")
+        os.symlink(run_dir, sym_dir)
+        with self.assertRaisesRegex(engine.EngineError, "symlink"):
+          sd.write_stage_receipt(
+              sym_dir, did1, "s1", "COMPLETED", output={"ok": True}
+          )
+      bad_manifest = os.path.join(batch_dir, "bad_manifest.json")
+      for raw_bad in (
+          "[]",
+          '{"stages": [{"stage_name": "s1", "timeout_seconds": "bad"}]}',
+          '{"stages": [{"stage_name": "s1", "timeout_seconds": 1e400}]}',
+      ):
+        with open(bad_manifest, "w", encoding="utf-8") as f:
+          f.write(raw_bad)
+        if os.name == "posix":
+          os.chmod(bad_manifest, 0o600)
+        self.assertIsNone(sd.load_requests_from_manifest(bad_manifest, ["s1"]))
+      self.assertFalse(subagent_runner_template._is_completed(rec_path, "s1"))
+      self.assertEqual(
+          sd.read_dispatch_receipts(run_dir, did1, ["s1"])["s1"].output,
+          {"ok": True},
+      )
+      if os.name == "posix":
+        os.chmod(bundle.manifest_path, 0o666)
+        try:
+          with self.assertRaisesRegex(
+              engine.EngineError, "group/world-writable"
+          ):
+            sd.load_existing_bundle(run_dir, did1, ["s1"])
+        finally:
+          os.chmod(bundle.manifest_path, 0o600)
+
+      # Huge integer exceeding Python's int-str limit reports filename on read
+      # and can be safely overwritten by write_stage_receipt.
+      bad_path = sd.result_path_for_stage(run_dir, did1, "s_big_int")
+      with open(bad_path, "w", encoding="utf-8") as f:
+        f.write(
+            '{"dispatch_id": "'
+            + did1
+            + '", "stage_name": "s_big_int", "status": "COMPLETED", "output":'
+            ' {"n": '
+            + ("9" * 5000)
+            + "}}"
+        )
+      with self.assertRaisesRegex(
+          engine.EngineError, r"Corrupt JSON receipt.*result_s_big_int\.json"
+      ):
+        sd.read_dispatch_receipts(run_dir, did1, ["s_big_int"])
+      sd.write_stage_receipt(
+          run_dir, did1, "s_big_int", "COMPLETED", output={"fixed": True}
+      )
+      self.assertEqual(
+          sd.read_dispatch_receipts(run_dir, did1, ["s_big_int"])[
+              "s_big_int"
+          ].output,
+          {"fixed": True},
+      )
+      ovf_path = sd.result_path_for_stage(run_dir, did1, "s_ovf")
+      with open(ovf_path, "w", encoding="utf-8") as f:
+        f.write(
+            '{"dispatch_id": "'
+            + did1
+            + '", "stage_name": "s_ovf", "status": "COMPLETED", "output": {},'
+            ' "elapsed_seconds": '
+            + ("9" * 400)
+            + "}"
+        )
+      with self.assertRaisesRegex(
+          engine.EngineError, r"result_s_ovf\.json.*elapsed_seconds"
+      ):
+        sd.read_dispatch_receipts(run_dir, did1, ["s_ovf"])
 
 
 if __name__ == "__main__":

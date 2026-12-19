@@ -7,8 +7,8 @@ STRICT SANDBOX CONFINEMENT RULES:
 1.  You may ONLY read files or execute commands inside the specific
     `/tmp/ops_bench_...` directory named in the user prompt.
 2.  NEVER read, list, search, or modify any file outside that
-    `/tmp/ops_bench_...` directory (never touch `/google/src/cloud/...`,
-    `/usr/local/google/home/...`, or any global skill file).
+    `/tmp/ops_bench_...` directory (never touch files in your home directory,
+    source repositories, or any global skill file).
 3.  NEVER call `code_search`, `moma_search`, `skill_search`, or
     `search_marketplace`.
 4.  Execute the procedure strictly by reading `<sandbox_dir>/SKILL.md` and

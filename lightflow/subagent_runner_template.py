@@ -37,6 +37,7 @@ DISPATCH_ID: str = ""
 MAX_CONCURRENCY: int = 1
 RESUME_COMMAND: str = ""
 ENV_NOTE: str = ""
+READ_ONLY_FALLBACK_TYPES: dict[str, str] = {}
 # __LIGHTFLOW_CONFIG_END__
 
 _MAX_MANIFEST_BYTES = 2 * 1024 * 1024
@@ -67,7 +68,25 @@ def _phase(name: str) -> None:
     fn(name)
 
 
-def _read_private_bytes(path: str, max_bytes: int) -> bytes:
+def _verify_private_batch_dir(path: str) -> bool:
+  """Returns True when `path` is a non-symlink, same-UID, owner-only dir."""
+  norm = path.rstrip(os.sep) or path
+  try:
+    st = os.lstat(norm)
+  except OSError:
+    return False
+  if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    return False
+  if hasattr(os, "getuid") and st.st_uid != os.getuid():
+    return False
+  if os.name == "posix" and (st.st_mode & 0o077):
+    return False
+  return True
+
+
+def _read_private_bytes(
+    path: str, max_bytes: int, *, reject_mode_mask: int = 0o022
+) -> bytes:
   """Reads a regular, owner-private file up to `max_bytes` without symlinks."""
   flags = (
       os.O_RDONLY
@@ -82,8 +101,14 @@ def _read_private_bytes(path: str, max_bytes: int) -> bytes:
       raise ValueError(f"Expected regular file: {path!r}")
     if hasattr(os, "getuid") and st.st_uid != os.getuid():
       raise PermissionError(f"File owned by another user: {path!r}")
-    if os.name == "posix" and (st.st_mode & 0o022):
-      raise PermissionError(f"Refusing group/world-writable file: {path!r}")
+    if (
+        reject_mode_mask
+        and os.name == "posix"
+        and (st.st_mode & reject_mode_mask)
+    ):
+      raise PermissionError(
+          f"Refusing unsafe file mode {oct(stat.S_IMODE(st.st_mode))}: {path!r}"
+      )
     if st.st_size > max_bytes:
       raise ValueError(f"File exceeds {max_bytes} bytes: {path!r}")
     with os.fdopen(fd, "rb") as fh:
@@ -148,8 +173,12 @@ def _atomic_write_json(path: str, data: dict[str, Any]) -> None:
 
 def _is_completed(result_path: str, stage_name: str) -> bool:
   """Returns True if `result_path` already records COMPLETED for this batch."""
+  if not _verify_private_batch_dir(os.path.dirname(result_path)):
+    return False
   try:
-    raw = _read_private_bytes(result_path, _MAX_RECEIPT_BYTES)
+    raw = _read_private_bytes(
+        result_path, _MAX_RECEIPT_BYTES, reject_mode_mask=0o002
+    )
   except (OSError, ValueError):
     return False
   try:
@@ -371,10 +400,8 @@ async def _run_batch() -> None:
         primary_type = stage.get("run_workflow_type_name") or "self"
         candidate_types = [primary_type]
         if not stage.get("subagent_type") and toolset in ("READ_ONLY", "NONE"):
-          alt_type = (
-              "research-google" if primary_type == "research" else "research"
-          )
-          if alt_type not in candidate_types:
+          alt_type = READ_ONLY_FALLBACK_TYPES.get(primary_type, "")
+          if alt_type and alt_type not in candidate_types:
             candidate_types.append(alt_type)
         timeout = int(stage.get("timeout_seconds") or 0)
         result = None

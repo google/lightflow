@@ -6938,6 +6938,8 @@ stages:
         with self.assertRaises(lib.LightflowSubagentDispatchedError) as exc_ctx:
           cli.start(lightflow=manifest, log_id="oss_sub")
       self.assertIsNotNone(exc_ctx.exception.bundle)
+      oss_did = exc_ctx.exception.bundle.dispatch_id
+      self.assertRegex(oss_did, r"^d0001_[0-9a-f]{12}$")
       self.assertIn("Option 1 -- Antigravity", buf.getvalue())
       self.assertIn("Option 2 -- Claude Code", buf.getvalue())
 
@@ -6963,7 +6965,7 @@ stages:
           cli.status(log_id="oss_sub")
       self.assertEqual(st_ext.getvalue().count("Continue with:"), 1)
       self.assertNotIn(", then run:", st_ext.getvalue())
-      self.assertIn('"dispatch_id": "d0001"', st_ext.getvalue())
+      self.assertIn(f'"dispatch_id": "{oss_did}"', st_ext.getvalue())
       self.assertIn("do not run with python3", st_ext.getvalue())
       self.assertIn("--payload=@result.json", st_ext.getvalue())
 
@@ -6973,12 +6975,20 @@ stages:
       d_dir = engine.subagent_dispatch.dispatch_dir_for_run(pm.resolved_path)
       with open(
           engine.subagent_dispatch.result_path_for_stage(
-              d_dir, "d0001", "sub2"
+              d_dir, oss_did, "sub2"
           ),
           "w",
           encoding="utf-8",
       ) as f:
-        json.dump({"status": "COMPLETED", "output": {"v": 30}}, f)
+        json.dump(
+            {
+                "dispatch_id": oss_did,
+                "stage_name": "sub2",
+                "status": "COMPLETED",
+                "output": {"v": 30},
+            },
+            f,
+        )
 
       done_buf = io.StringIO()
       with contextlib.redirect_stdout(done_buf):
@@ -7070,14 +7080,15 @@ stages:
     cli = lib.LightflowRunnerCLI()
     with mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dispatch_root}):
       with contextlib.redirect_stdout(io.StringIO()):
-        with self.assertRaises(lib.LightflowSubagentDispatchedError):
+        with self.assertRaises(lib.LightflowSubagentDispatchedError) as sp_ctx:
           cli.start(lightflow=manifest, log_id="oss_status_polish")
+      sp_did1 = sp_ctx.exception.bundle.dispatch_id
       pm = lib.PassportManager("oss_status_polish")
       d_dir = engine.subagent_dispatch.dispatch_dir_for_run(
           pm.resolved_path, create_root=False
       )
       engine.subagent_dispatch.write_stage_receipt(
-          d_dir, "d0001", "sub_a", "COMPLETED", output={"v": 10}
+          d_dir, sp_did1, "sub_a", "COMPLETED", output={"v": 10}
       )
       pp = pm.load_passport()
       assert pp is not None
@@ -7161,8 +7172,9 @@ stages:
     with mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dispatch_root}):
       start_buf = io.StringIO()
       with contextlib.redirect_stdout(start_buf):
-        with self.assertRaises(lib.LightflowSubagentDispatchedError):
+        with self.assertRaises(lib.LightflowSubagentDispatchedError) as two_ctx:
           cli.start(lightflow=manifest, log_id="oss_two_fail_status")
+      two_did = two_ctx.exception.bundle.dispatch_id
       self.assertIn("toolset=NONE (prompt-enforced)", start_buf.getvalue())
 
       with self.assertRaises(ValueError) as bad_ctx:
@@ -7178,10 +7190,10 @@ stages:
           pm.resolved_path, create_root=False
       )
       engine.subagent_dispatch.write_stage_receipt(
-          d_dir, "d0001", "sub_a", "FAILED", error="a failed"
+          d_dir, two_did, "sub_a", "FAILED", error="a failed"
       )
       engine.subagent_dispatch.write_stage_receipt(
-          d_dir, "d0001", "sub_b", "FAILED", error="b failed"
+          d_dir, two_did, "sub_b", "FAILED", error="b failed"
       )
       res_fail_buf = io.StringIO()
       with contextlib.redirect_stdout(res_fail_buf):
@@ -7220,6 +7232,421 @@ stages:
         with self.assertRaises(lib.LightflowAlreadyPausedError):
           cli.status(log_id="oss_two_fail_status")
       self.assertIn("Note: preserve active", paused_buf.getvalue())
+
+  def test_subagent_isolation_bundle_materialization_and_cli_hardening(self):
+    dispatch_root = os.path.join(self.temp_dir, "oss_dispatch_hardening")
+    # Sequential workflow (max_concurrency=1) keeps subagent output strictly
+    # under payload.outputs.<stage> in both dry_run and live execution, rejects
+    # --stage=<unstarted subagent>, and rejects --status=COMPLETED without
+    # --payload / --payload_file.
+    m_seq = os.path.join(self.temp_dir, "seq_isolated.yaml")
+    with open(m_seq, "w", encoding="utf-8") as f:
+      f.write(
+          "name: seq_isolated\n"
+          "stages:\n"
+          "  - name: gate\n"
+          "    operator_action:\n"
+          "      instructions: \"'Proceed?'\"\n"
+          "  - name: sub_audit\n"
+          "    run_after:\n"
+          "      - gate\n"
+          "    subagent_action:\n"
+          "      prompt: \"'Audit ' + payload.target_env\"\n"
+          '      json_schema: \'{"type": "object", "required": ["ok"],'
+          ' "properties": {"ok": {"type": "boolean"}, "target_env": {"type":'
+          ' "string"}}}\'\n'
+          "  - name: post_check\n"
+          "    run_after:\n"
+          "      - sub_audit\n"
+          "    run_if: \"payload.target_env == 'staging' &&"
+          ' payload.outputs.sub_audit.ok == true"\n'
+          "    operator_action:\n"
+          "      instructions: \"'Final check'\"\n"
+      )
+    cli = lib.LightflowRunnerCLI()
+    dry_buf = io.StringIO()
+    with contextlib.redirect_stdout(dry_buf):
+      cli.dry_run(lightflow=m_seq, payload='{"target_env": "staging"}')
+    dry_out = dry_buf.getvalue()
+    self.assertIn("Output Namespace: payload.outputs.sub_audit", dry_out)
+    self.assertIn("Stage: post_check", dry_out)
+    self.assertIn(
+        "Condition 'payload.target_env == 'staging' &&"
+        " payload.outputs.sub_audit.ok == true' -> True",
+        dry_out,
+    )
+
+    with mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dispatch_root}):
+      with contextlib.redirect_stdout(io.StringIO()):
+        with self.assertRaises(engine.OperatorActionSuspended):
+          cli.start(
+              lightflow=m_seq,
+              log_id="oss_seq_run",
+              payload='{"target_env": "staging"}',
+          )
+      with self.assertRaisesRegex(ValueError, "is not dispatched"):
+        cli.resume(
+            log_id="oss_seq_run",
+            stage="sub_audit",
+            payload='{"ok": true, "target_env": "PRODUCTION"}',
+        )
+      with contextlib.redirect_stdout(io.StringIO()):
+        with self.assertRaises(lib.LightflowSubagentDispatchedError):
+          cli.resume(log_id="oss_seq_run", stage="gate", resolution="APPROVE")
+      with self.assertRaisesRegex(ValueError, "requires '--payload="):
+        cli.resume(log_id="oss_seq_run", stage="sub_audit", status="COMPLETED")
+      pf_json = os.path.join(self.temp_dir, "oss_sub_payload.json")
+      with open(pf_json, "w", encoding="utf-8") as f:
+        f.write('{"ok": true, "target_env": "PRODUCTION"}')
+      with contextlib.redirect_stdout(io.StringIO()):
+        with self.assertRaises(engine.OperatorActionSuspended):
+          cli.resume(
+              log_id="oss_seq_run",
+              stage="sub_audit",
+              status="COMPLETED",
+              payload_file=pf_json,
+          )
+      pp_after = lib.PassportManager("oss_seq_run").load_passport()
+      assert pp_after is not None
+      self.assertEqual(pp_after.payload["target_env"], "staging")
+      self.assertEqual(
+          pp_after.payload["outputs"]["sub_audit"]["target_env"], "PRODUCTION"
+      )
+
+      # REJECT at operator_action + ALL_DONE subagent_action materializes the
+      # bundle on disk while exiting 1.
+      m_rej = os.path.join(self.temp_dir, "rej_all_done.yaml")
+      with open(m_rej, "w", encoding="utf-8") as f:
+        f.write(
+            "name: rej_all_done\n"
+            "max_concurrency: 2\n"
+            "strict_expressions: true\n"
+            "stages:\n"
+            "  - name: gate\n"
+            "    operator_action:\n"
+            "      instructions: \"'Approve?'\"\n"
+            "  - name: postmortem\n"
+            "    run_after:\n"
+            "      - gate\n"
+            "    trigger_rule: ALL_DONE\n"
+            "    subagent_action:\n"
+            "      prompt: \"'Summarize'\"\n"
+            '      json_schema: \'{"type": "object", "required": ["ok"]}\'\n'
+        )
+      with contextlib.redirect_stdout(io.StringIO()):
+        with self.assertRaises(engine.OperatorActionSuspended):
+          cli.start(lightflow=m_rej, log_id="oss_rej_all")
+      rej_buf = io.StringIO()
+      with contextlib.redirect_stdout(rej_buf):
+        with self.assertRaises(lib.LightflowRunFailedError):
+          cli.resume(log_id="oss_rej_all", stage="gate", resolution="REJECT")
+      self.assertIn("Dispatch manifest:", rej_buf.getvalue())
+      self.assertNotIn("bundle not yet materialized", rej_buf.getvalue())
+      pm_rej = lib.PassportManager("oss_rej_all")
+      pp_rej = pm_rej.load_passport()
+      assert pp_rej is not None
+      pm_stamp = [s for s in pp_rej.stamps if s.stage_name == "postmortem"][-1]
+      d_dir_rej = engine.subagent_dispatch.dispatch_dir_for_run(
+          pm_rej.resolved_path, create_root=False
+      )
+      self.assertTrue(
+          os.path.isfile(
+              os.path.join(
+                  engine.subagent_dispatch.batch_dir_for_dispatch(
+                      d_dir_rej, pm_stamp.dispatch_id
+                  ),
+                  f"dispatch_{pm_stamp.dispatch_id}.json",
+              )
+          )
+      )
+
+      # Exit-6 + yielded poll prints "(re-polled once dispatches finish)".
+      m_poll = self._write_yaml_dag(
+          "poll_and_sub.yaml",
+          "poll_and_sub",
+          ("act_tick",),
+          """  - name: sub1
+    subagent_action:
+      prompt: "'Check'"
+  - name: poll1
+    polling_policy:
+      poll_tick_action:
+        action_id: act_tick
+      condition: "payload.outputs.poll1.done == true"
+      interval_seconds: 1
+      timeout_seconds: 60""",
+          max_concurrency=2,
+      )
+      self._patch_actions(act_tick=lambda _p: ({"done": False}, "waiting"))
+      poll_buf = io.StringIO()
+      with contextlib.redirect_stdout(poll_buf):
+        with self.assertRaises(lib.LightflowSubagentDispatchedError):
+          cli.start(
+              lightflow=m_poll, log_id="oss_poll_sub", max_poll_wait_seconds=0
+          )
+      self.assertIn(
+          "Also waiting on external condition(s): poll1 (re-polled once"
+          " dispatches finish)",
+          poll_buf.getvalue(),
+      )
+
+      # Deleting state_dir and restarting the SAME log_id with a new payload
+      # mints a fresh nonce and never reuses the old bundle; an empty leftover
+      # batch_dir also mints a fresh nonce instead of failing.
+      m_stale = os.path.join(self.temp_dir, "stale_restart.yaml")
+      with open(m_stale, "w", encoding="utf-8") as f:
+        f.write(
+            "name: stale_restart\n"
+            "stages:\n"
+            "  - name: s1\n"
+            "    subagent_action:\n"
+            "      prompt: \"'Topic=' + payload.topic\"\n"
+        )
+      state_dir = os.path.join(self.temp_dir, "oss_state_stale")
+      with mock.patch.dict(os.environ, {"LIGHTFLOW_STATE_DIR": state_dir}):
+        with contextlib.redirect_stdout(io.StringIO()):
+          with self.assertRaises(lib.LightflowSubagentDispatchedError) as c_old:
+            cli.start(
+                lightflow=m_stale,
+                log_id="reused_oss",
+                payload='{"topic": "OLD-TOPIC"}',
+            )
+        old_did = c_old.exception.bundle.dispatch_id
+        os.unlink(c_old.exception.bundle.manifest_path)
+        os.unlink(c_old.exception.bundle.runner_script_path)
+        with contextlib.redirect_stdout(io.StringIO()):
+          with self.assertRaises(lib.LightflowSubagentDispatchedError) as c_rec:
+            cli.resume(log_id="reused_oss")
+        self.assertNotEqual(c_rec.exception.bundle.dispatch_id, old_did)
+
+        shutil.rmtree(state_dir)
+        with contextlib.redirect_stdout(io.StringIO()):
+          with self.assertRaises(lib.LightflowSubagentDispatchedError) as c_new:
+            cli.start(
+                lightflow=m_stale,
+                log_id="reused_oss",
+                payload='{"topic": "NEW-TOPIC"}',
+            )
+        new_did = c_new.exception.bundle.dispatch_id
+        self.assertNotEqual(old_did, new_did)
+        with open(
+            c_new.exception.bundle.manifest_path, "r", encoding="utf-8"
+        ) as f:
+          self.assertEqual(
+              json.load(f)["stages"][0]["prompt"], "Topic=NEW-TOPIC"
+          )
+
+      # Partial prep failure alongside failing Python sibling still materializes
+      # surviving dispatched subagent and prints it in the exit-1 footer.
+      self._patch_actions(
+          act_boom=lambda _p: (_ for _ in ()).throw(RuntimeError("boom"))
+      )
+      m_pp = self._write_yaml_dag(
+          "partial_prep.yaml",
+          "partial_prep",
+          ("act_boom",),
+          """  - name: py_fail
+    python_action:
+      action_id: act_boom
+  - name: sub_bad
+    subagent_action:
+      prompt: "'Bad'"
+      context_files:
+        - "'missing_file.txt'"
+  - name: sub_ok
+    subagent_action:
+      prompt: "'Ok'" """,
+          max_concurrency=3,
+      )
+      pp_buf = io.StringIO()
+      with contextlib.redirect_stdout(pp_buf):
+        with self.assertRaises(lib.LightflowRunFailedError):
+          cli.start(lightflow=m_pp, log_id="oss_partial_prep")
+      self.assertIn("Dispatch manifest:", pp_buf.getvalue())
+      self.assertIn(
+          "Ingest receipt(s) without re-running failed stage(s):",
+          pp_buf.getvalue(),
+      )
+      self.assertIn("--stage=sub_ok", pp_buf.getvalue())
+      self.assertIn("sub_ok", pp_buf.getvalue())
+      st_pp_buf = io.StringIO()
+      with contextlib.redirect_stdout(st_pp_buf):
+        with self.assertRaises(lib.LightflowRunFailedError):
+          cli.status(log_id="oss_partial_prep")
+      self.assertIn(
+          "To ingest receipt(s) without re-running failed stage(s):",
+          st_pp_buf.getvalue(),
+      )
+      self.assertIn("--stage=sub_ok", st_pp_buf.getvalue())
+      with self.assertRaisesRegex(ValueError, "operator_action"):
+        cli.resume(
+            log_id="oss_partial_prep", stage="sub_bad", resolution="APPROVE"
+        )
+
+      # Exercise `_materialize_dispatched_bundle` prep_failures directly on
+      # resume (both fail_immediately=True and fail_immediately=False).
+      ctx_file = os.path.join(self.temp_dir, "oss_ephemeral_ctx.txt")
+      with open(ctx_file, "w", encoding="utf-8") as f:
+        f.write("hello")
+      m_remat = os.path.join(self.temp_dir, "remat_prep.yaml")
+      with open(m_remat, "w", encoding="utf-8") as f:
+        f.write(
+            "name: remat_prep\n"
+            "max_concurrency: 2\n"
+            "strict_expressions: true\n"
+            "stages:\n"
+            "  - name: sub_bad\n"
+            "    subagent_action:\n"
+            "      prompt: \"'Bad'\"\n"
+            "      context_files:\n"
+            f"        - {json.dumps(repr(ctx_file))}\n"
+            "  - name: sub_ok\n"
+            "    subagent_action:\n"
+            "      prompt: \"'Ok'\"\n"
+        )
+      with contextlib.redirect_stdout(io.StringIO()):
+        with self.assertRaises(
+            lib.LightflowSubagentDispatchedError
+        ) as remat_ctx:
+          cli.start(lightflow=m_remat, log_id="oss_remat_prep")
+      os.unlink(ctx_file)
+      os.unlink(remat_ctx.exception.bundle.manifest_path)
+      os.unlink(remat_ctx.exception.bundle.runner_script_path)
+      remat_buf = io.StringIO()
+      with contextlib.redirect_stdout(remat_buf):
+        with self.assertRaises(lib.LightflowRunFailedError):
+          cli.resume(log_id="oss_remat_prep")
+      self.assertIn(
+          "Lightflow failed while preparing subagent dispatch:",
+          remat_buf.getvalue(),
+      )
+      self.assertIn("Also dispatched subagent stage(s)", remat_buf.getvalue())
+      self.assertIn("Dispatch manifest:", remat_buf.getvalue())
+
+      with open(ctx_file, "w", encoding="utf-8") as f:
+        f.write("hello again")
+      m_remat_rej = os.path.join(self.temp_dir, "remat_prep_rej.yaml")
+      with open(m_remat_rej, "w", encoding="utf-8") as f:
+        f.write(
+            "name: remat_prep_rej\n"
+            "max_concurrency: 3\n"
+            "strict_expressions: true\n"
+            "stages:\n"
+            "  - name: gate\n"
+            "    operator_action:\n"
+            "      instructions: \"'Go?'\"\n"
+            "  - name: sub_bad\n"
+            "    subagent_action:\n"
+            "      prompt: \"'Bad'\"\n"
+            "      context_files:\n"
+            f"        - {json.dumps(repr(ctx_file))}\n"
+            "  - name: sub_ok\n"
+            "    subagent_action:\n"
+            "      prompt: \"'Ok'\"\n"
+        )
+      with contextlib.redirect_stdout(io.StringIO()):
+        with self.assertRaises(
+            lib.LightflowSubagentDispatchedError
+        ) as remat_rej_ctx:
+          cli.start(lightflow=m_remat_rej, log_id="oss_remat_prep_rej")
+      os.unlink(ctx_file)
+      os.unlink(remat_rej_ctx.exception.bundle.manifest_path)
+      os.unlink(remat_rej_ctx.exception.bundle.runner_script_path)
+      remat_rej_buf = io.StringIO()
+      with contextlib.redirect_stdout(remat_rej_buf):
+        with self.assertRaises(lib.LightflowRunFailedError):
+          cli.resume(
+              log_id="oss_remat_prep_rej", stage="gate", resolution="REJECT"
+          )
+      self.assertIn("Dispatch manifest:", remat_rej_buf.getvalue())
+      self.assertIn("--stage=sub_ok", remat_rej_buf.getvalue())
+
+    # Sequential strict_expressions dry_run catches flat payload.<key> reads of
+    # subagent outputs instead of falsely deferring as a --payload seed.
+    m_seq_strict = os.path.join(self.temp_dir, "seq_strict_flat.yaml")
+    with open(m_seq_strict, "w", encoding="utf-8") as f:
+      f.write(
+          "name: seq_strict_flat\n"
+          "strict_expressions: true\n"
+          "stages:\n"
+          "  - name: review\n"
+          "    subagent_action:\n"
+          "      prompt: \"'Check'\"\n"
+          '      json_schema: \'{"type": "object", "required": ["ok"],'
+          ' "properties": {"ok": {"type": "boolean"}}}\'\n'
+          "  - name: after\n"
+          "    run_after:\n"
+          "      - review\n"
+          '    run_if: "payload.ok == true"\n'
+          "    operator_action:\n"
+          "      instructions: \"'Done'\"\n"
+      )
+    dry_strict_buf = io.StringIO()
+    with contextlib.redirect_stdout(dry_strict_buf):
+      with self.assertRaises(lib.LightflowRunFailedError):
+        cli.dry_run(lightflow=m_seq_strict)
+    self.assertIn("payload.outputs.review.ok", dry_strict_buf.getvalue())
+
+    # OSS runner passes --payload raw to state._parse_payload_arg (strict JSON,
+    # never coercing non-JSON Python literals via ast.literal_eval).
+    seen_payloads: list[Any] = []
+
+    class _FakeOssCli:
+
+      def resume(
+          self,
+          log_id: str = "",
+          payload: str | dict[str, Any] | None = None,
+      ) -> None:
+        del log_id
+        seen_payloads.append(payload)
+        lib.state_lib._parse_payload_arg(payload or "{}")
+
+    raw_json = (
+        '{"note": null, "flag": "true", "items": ["false", "x"],'
+        ' "nested": "{\\"a\\": 1}"}'
+    )
+    runner_mod._dispatch_argv(
+        runner_mod.CliWrapper(_FakeOssCli()),
+        ["resume", "--log_id=r1", f"--payload={raw_json}"],
+    )
+    self.assertEqual(seen_payloads, [raw_json])
+    with self.assertRaisesRegex(ValueError, "Failed to parse --payload JSON"):
+      runner_mod._dispatch_argv(
+          runner_mod.CliWrapper(_FakeOssCli()),
+          ["resume", "--log_id=r1", "--payload={'a': True}"],
+      )
+
+    # Relative --payload=@file prefers cwd over BUILD_WORKING_DIRECTORY (and a
+    # same-named directory in cwd falls back to a real file in BWD).
+    cwd_dir = os.path.join(self.temp_dir, "rel_cwd")
+    bwd_dir = os.path.join(self.temp_dir, "rel_bwd")
+    os.makedirs(cwd_dir, exist_ok=True)
+    os.makedirs(bwd_dir, exist_ok=True)
+    with open(os.path.join(cwd_dir, "seed.json"), "w", encoding="utf-8") as f:
+      f.write('{"from": "cwd"}')
+    with open(os.path.join(bwd_dir, "seed.json"), "w", encoding="utf-8") as f:
+      f.write('{"from": "bwd"}')
+    with open(
+        os.path.join(bwd_dir, "only_bwd.json"), "w", encoding="utf-8"
+    ) as f:
+      f.write('{"from": "bwd_fallback"}')
+    os.makedirs(os.path.join(cwd_dir, "only_bwd.json"), exist_ok=True)
+    prev_cwd = os.getcwd()
+    try:
+      os.chdir(cwd_dir)
+      with mock.patch.dict(
+          os.environ, {"BUILD_WORKING_DIRECTORY": bwd_dir}, clear=False
+      ):
+        self.assertEqual(
+            lib.state_lib._parse_payload_arg("@seed.json"), {"from": "cwd"}
+        )
+        self.assertEqual(
+            lib.state_lib._parse_payload_arg("@only_bwd.json"),
+            {"from": "bwd_fallback"},
+        )
+    finally:
+      os.chdir(prev_cwd)
 
 
 if __name__ == "__main__":

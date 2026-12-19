@@ -404,6 +404,14 @@ class LightflowEngine(
       allowed.add(stage_name)
     return filter_outputs_for_stage(payload_dict, allowed)
 
+  def subagent_stage_names(self) -> frozenset[str]:
+    """Returns names of all `subagent_action` stages (always outputs-only)."""
+    return frozenset(
+        name
+        for name, stage in self._stages_by_name.items()
+        if _is_subagent_stage(stage)
+    )
+
   def apply_stage_result(
       self,
       payload_dict: dict[str, Any],
@@ -412,10 +420,12 @@ class LightflowEngine(
       *,
       replace: bool = False,
       warn_collisions: bool = False,
+      outputs_only: Optional[bool] = None,
   ) -> list[tuple[str, str]]:
     """Records `stage_output` into `payload_dict` for the active payload mode.
 
-    In outputs-only mode (`manifest.max_concurrency > 1`), writes strictly to
+    In outputs-only mode (`manifest.max_concurrency > 1`, or when
+    `outputs_only=True` as for `subagent_action` stages), writes strictly to
     `payload.outputs.<stage_name>` (honouring `replace`). In sequential mode,
     flat-merges into the top level and mirrors into `payload.outputs.<stage>`
     (preserving legacy accumulation semantics; `replace` is ignored).
@@ -427,12 +437,20 @@ class LightflowEngine(
       replace: Replace `payload.outputs.<stage_name>` in outputs-only mode.
       warn_collisions: Emit console warnings for top-level overwrites read by an
         expression (sequential mode only).
+      outputs_only: Optional override forcing outputs-only isolation regardless
+        of `max_concurrency`.
 
     Returns:
       List of `(key, previous_owner)` top-level collisions (empty in
       outputs-only mode).
     """
-    if self.is_outputs_only_mode():
+    if outputs_only is None:
+      use_outputs_only = self.is_outputs_only_mode() or _is_subagent_stage(
+          self._stages_by_name.get(stage_name)
+      )
+    else:
+      use_outputs_only = outputs_only
+    if use_outputs_only:
       effective_output = payload_lib.extract_effective_output(
           stage_output, payload_dict
       )
@@ -440,7 +458,12 @@ class LightflowEngine(
           payload_dict, stage_name, effective_output, replace=replace
       )
       return []
-    collisions = merge_stage_payload(payload_dict, stage_name, stage_output)
+    collisions = merge_stage_payload(
+        payload_dict,
+        stage_name,
+        stage_output,
+        exclude_stages=self.subagent_stage_names(),
+    )
     if warn_collisions:
       _print_merge_collisions(stage_name, collisions, self._top_level_keys_read)
     return collisions
@@ -487,7 +510,11 @@ class LightflowEngine(
         else (self._compiled_order or None)
     )
     payload_lib.replace_sequential_stage_outputs(
-        payload_dict, stage_name, stage_output, stage_order=effective_order
+        payload_dict,
+        stage_name,
+        stage_output,
+        stage_order=effective_order,
+        exclude_stages=self.subagent_stage_names(),
     )
     payload_dict["operator"] = operator
 
@@ -540,9 +567,19 @@ class LightflowEngine(
         if stage_order is not None
         else (self._compiled_order or None)
     )
+    subagent_stages = self.subagent_stage_names()
+    outputs = payload_dict.get(STAGE_OUTPUTS_KEY)
     for name in stage_list:
+      if name in subagent_stages:
+        if isinstance(outputs, dict):
+          outputs.pop(name, None)
+        continue
       payload_lib.replace_sequential_stage_outputs(
-          payload_dict, name, {}, stage_order=effective_order
+          payload_dict,
+          name,
+          {},
+          stage_order=effective_order,
+          exclude_stages=subagent_stages,
       )
     set_payload(passport.payload, payload_dict)
 
@@ -1434,6 +1471,10 @@ class LightflowEngine(
         timeout_seconds=timeout_s,
     )
 
+  def has_pending_subagent_request(self, stage_name: str) -> bool:
+    """Returns True when `execute()` freshly prepared a request for `stage_name`."""
+    return stage_name in self._pending_subagent_requests
+
   def consume_pending_subagent_request(
       self, stage_name: str
   ) -> Optional[subagent_dispatch.SubagentDispatchRequest]:
@@ -1532,7 +1573,12 @@ class LightflowEngine(
     )
     self.scrub_passport_stamps(passport, payload_dict)
     self.apply_stage_result(
-        payload_dict, stage_name, output, replace=True, warn_collisions=True
+        payload_dict,
+        stage_name,
+        output,
+        replace=True,
+        warn_collisions=False,
+        outputs_only=True,
     )
     set_payload(passport.payload, payload_dict)
     details: list[str] = []
@@ -2051,6 +2097,7 @@ class LightflowEngine(
     payload_dict = payload_to_dict(passport.payload)
     stage = self._stages_by_name.get(stage_name)
     is_polling = _is_polling_stage(stage)
+    is_subagent = _is_subagent_stage(stage)
 
     if outcome.stage_output is not None:
       replace_stage = not is_polling and outcome.status == _COMPLETED
@@ -2060,7 +2107,8 @@ class LightflowEngine(
           stage_name,
           outcome.stage_output,
           replace=replace_stage,
-          warn_collisions=True,
+          warn_collisions=not is_subagent,
+          outputs_only=True if is_subagent else None,
       )
       set_payload(passport.payload, payload_dict)
 

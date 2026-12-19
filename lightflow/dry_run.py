@@ -368,6 +368,20 @@ class _DryRunContext:
       missing_seed = [
           k for k in missing_seed if not engine.find_output_locations(snap, k)
       ]
+    elif self.workflow_proto.strict_expressions:
+      # Subagent outputs stay isolated under `payload.outputs.<stage>` even in
+      # sequential mode; let strict evaluation surface the runtime hint instead
+      # of falsely deferring as a `--payload` seed.
+      subagent_stages = self.runner.subagent_stage_names()
+      if subagent_stages:
+        missing_seed = [
+            k
+            for k in missing_seed
+            if not any(
+                st in subagent_stages
+                for st in engine.find_output_locations(snap, k)
+            )
+        ]
     if missing_refs:
       also = ""
       if missing_seed:
@@ -442,7 +456,11 @@ class _DryRunContext:
     failed_stamp.status = schema.StampStatus.FAILED
 
   def record_mock_stage_output(
-      self, stage_name: str, mock_output: dict[str, Any]
+      self,
+      stage_name: str,
+      mock_output: dict[str, Any],
+      *,
+      outputs_only: bool = False,
   ) -> None:
     """Applies seeded overrides and records a mock gate or subagent output."""
     existing_outputs = self.initial_base.get(engine.STAGE_OUTPUTS_KEY)
@@ -450,7 +468,7 @@ class _DryRunContext:
         existing_outputs.get(stage_name), dict
     ):
       mock_output.update(existing_outputs[stage_name])
-    if self.outputs_only:
+    if self.outputs_only or outputs_only:
       engine.record_stage_outputs(
           self.current_payload, stage_name, mock_output, replace=True
       )
@@ -805,13 +823,7 @@ class _DryRunContext:
           "    ⚠️ inherit_context=true shares recent parent conversation"
           " turns with the subagent; avoid pasting secrets in the main chat."
       )
-    if self.outputs_only:
-      print(f"    Output Namespace: payload.outputs.{stage_name}")
-    else:
-      print(
-          f"    Output Namespace: payload.outputs.{stage_name}"
-          " (and top-level payload)"
-      )
+    print(f"    Output Namespace: payload.outputs.{stage_name}")
     schema_str = (
         subagent_action.json_schema
         if subagent_action.json_schema and subagent_action.json_schema.strip()
@@ -820,7 +832,7 @@ class _DryRunContext:
     print(f"    Output Schema: {schema_str}")
     mock_subagent = _synthesize_mock_schema_payload(schema_str)
     self.subagent_count += 1
-    self.record_mock_stage_output(stage_name, mock_subagent)
+    self.record_mock_stage_output(stage_name, mock_subagent, outputs_only=True)
     return True
 
   def print_summary(

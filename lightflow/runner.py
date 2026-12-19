@@ -158,16 +158,21 @@ class CliWrapper:
       except (ValueError, TypeError):
         pass
 
+      def _is_raw_param(param: Optional[inspect.Parameter]) -> bool:
+        return param is not None and (
+            param.name == "payload" or _is_str_only_param(param)
+        )
+
       @functools.wraps(attr)
       def wrapper(*args: Any, **kwargs: Any) -> Any:
         parsed_args = [
             arg
-            if idx < len(pos_params) and _is_str_only_param(pos_params[idx])
+            if idx < len(pos_params) and _is_raw_param(pos_params[idx])
             else _parse_arg(arg)
             for idx, arg in enumerate(args)
         ]
         parsed_kwargs = {
-            k: v if _is_str_only_param(param_map.get(k)) else _parse_arg(v)
+            k: v if _is_raw_param(param_map.get(k)) else _parse_arg(v)
             for k, v in kwargs.items()
         }
         res = attr(*parsed_args, **parsed_kwargs)

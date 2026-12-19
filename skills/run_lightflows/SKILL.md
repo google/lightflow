@@ -55,13 +55,13 @@ lightflow cleanup --log_id=<id>    # deletes saved state and local subagent disp
 -   **`0` COMPLETED**: done; report the stage outputs printed to `stdout`.
 -   **`6` DISPATCHED (`subagent_action`)**: **not** a human gate — proceed
     autonomously and follow the printed handoff instead of answering inline.
-    Never run `run_<id>.py` with `python3` (use `run_workflow` on Antigravity /
-    Jetski; on Claude Code / Codex / other hosts read `dispatch_<id>.json`,
-    spawn isolated subagent(s) honoring `toolset`, `context_files`, `workspace`,
-    and `inherit_context`, and write atomic `result_<stage>.json` receipts or
-    submit via `--stage=<name> --payload=@result.json` / `--payload='{...}'`),
-    then run bare `lightflow resume --log_id=<id>` (bare `resume` is only needed
-    after receipts or `run_workflow`; `--stage=... --payload=...` advances
+    Never run `run_<id>.py` with `python3` (use `run_workflow` on Antigravity;
+    on Claude Code / Codex / other hosts read `dispatch_<id>.json`, spawn
+    isolated subagent(s) honoring `toolset`, `context_files`, `workspace`, and
+    `inherit_context`, and write atomic `result_<stage>.json` receipts or submit
+    via `--stage=<name> --payload=@result.json` / `--payload='{...}'`), then run
+    bare `lightflow resume --log_id=<id>` (bare `resume` is only needed after
+    receipts or `run_workflow`; `--stage=... --payload=...` advances
     automatically). See
     [docs/reference.md](https://github.com/google/lightflow/blob/main/docs/reference.md)
     for details.

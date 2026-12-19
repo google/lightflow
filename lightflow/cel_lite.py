@@ -126,7 +126,9 @@ def _rewrite_cel_ternary(expr: str) -> str:
   def _rewrite(s: str, rec_depth: int = 0) -> str:
     if rec_depth > _MAX_AST_DEPTH:
       raise SyntaxError(
-          f"CEL expression exceeds maximum nesting depth ({_MAX_AST_DEPTH})."
+          f"CEL expression exceeds maximum nesting depth ({_MAX_AST_DEPTH});"
+          " simplify nested expressions or compute intermediate values in a"
+          " python_action."
       )
     if "?" not in s:
       return s
@@ -218,11 +220,15 @@ def _validate_ast(node: ast.AST) -> None:
     node_count += 1
     if depth > _MAX_AST_DEPTH:
       raise SyntaxError(
-          f"CEL expression exceeds maximum nesting depth ({_MAX_AST_DEPTH})."
+          f"CEL expression exceeds maximum nesting depth ({_MAX_AST_DEPTH});"
+          " simplify nested expressions or compute intermediate values in a"
+          " python_action."
       )
     if node_count > _MAX_AST_NODES:
       raise SyntaxError(
-          f"CEL expression exceeds maximum AST node count ({_MAX_AST_NODES})."
+          f"CEL expression exceeds maximum AST node count ({_MAX_AST_NODES});"
+          " shorten the expression or compute intermediate text in a"
+          " python_action."
       )
     if isinstance(sub, ast.Call):
       if sub.keywords:
@@ -244,9 +250,18 @@ def _validate_ast(node: ast.AST) -> None:
       )
     if not isinstance(sub, allowed):
       raise SyntaxError(f"Unsupported AST node type: {type(sub).__name__}")
-    next_depth = depth + 1
     for child in ast.iter_child_nodes(sub):
-      stack.append((child, next_depth))
+      if (
+          isinstance(sub, ast.BinOp)
+          and child is sub.left
+          and isinstance(child, ast.BinOp)
+          and isinstance(sub.op, ast.Add)
+          and isinstance(child.op, ast.Add)
+      ):
+        child_depth = depth
+      else:
+        child_depth = depth + 1
+      stack.append((child, child_depth))
 
 
 @functools.lru_cache(maxsize=512)
@@ -275,7 +290,9 @@ def _parse_expression_cached(expr: str) -> Optional[ast.Expression]:
     )
   except RecursionError as exc:
     raise SyntaxError(
-        f"CEL expression exceeds maximum nesting depth ({_MAX_AST_DEPTH})."
+        f"CEL expression exceeds maximum nesting depth ({_MAX_AST_DEPTH});"
+        " simplify the expression or compute intermediate text in a"
+        " python_action."
     ) from exc
   _validate_ast(tree.body)
   return tree
@@ -359,14 +376,16 @@ def _extract_dict_key_refs(
     if key is not None and key not in exclude_keys and key not in refs:
       refs.append(key)
 
-  def _visit(node: ast.AST) -> None:
+  stack: list[ast.AST] = [tree]
+  while stack:
+    node = stack.pop()
     if (
         skip_has_calls
         and isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id == "has"
     ):
-      return
+      continue
     if (
         isinstance(node, ast.Attribute)
         and node not in call_funcs
@@ -408,10 +427,8 @@ def _extract_dict_key_refs(
         ):
           _record(prev.value)
         prev = comp
-    for child in ast.iter_child_nodes(node):
-      _visit(child)
-
-  _visit(tree)
+    children = list(ast.iter_child_nodes(node))
+    stack.extend(reversed(children))
   return refs
 
 
@@ -471,30 +488,31 @@ def extract_top_level_payload_refs(
 
 def _is_rooted_on_payload(node: ast.AST) -> bool:
   """Returns True when `node` is `payload` or an expression derived from it."""
-  if _is_payload_node(node):
-    return True
-  if isinstance(node, (ast.Attribute, ast.Subscript)):
-    return _is_rooted_on_payload(node.value)
-  if (
-      isinstance(node, ast.Call)
-      and isinstance(node.func, ast.Attribute)
-      and node.func.attr == "get"
-  ):
-    return _is_rooted_on_payload(node.func.value)
-  if isinstance(node, ast.IfExp):
-    return _is_rooted_on_payload(node.body) or _is_rooted_on_payload(
-        node.orelse
-    )
-  if isinstance(node, (ast.List, ast.Tuple)):
-    return any(_is_rooted_on_payload(elt) for elt in node.elts)
-  if isinstance(node, ast.Dict):
-    return any(
-        val is not None and _is_rooted_on_payload(val) for val in node.values
-    )
-  if isinstance(node, ast.BoolOp):
-    return any(_is_rooted_on_payload(val) for val in node.values)
-  if isinstance(node, ast.BinOp):
-    return _is_rooted_on_payload(node.left) or _is_rooted_on_payload(node.right)
+  stack: list[ast.AST] = [node]
+  while stack:
+    cur = stack.pop()
+    if _is_payload_node(cur):
+      return True
+    if isinstance(cur, (ast.Attribute, ast.Subscript)):
+      stack.append(cur.value)
+    elif (
+        isinstance(cur, ast.Call)
+        and isinstance(cur.func, ast.Attribute)
+        and cur.func.attr == "get"
+    ):
+      stack.append(cur.func.value)
+    elif isinstance(cur, ast.IfExp):
+      stack.append(cur.body)
+      stack.append(cur.orelse)
+    elif isinstance(cur, (ast.List, ast.Tuple)):
+      stack.extend(cur.elts)
+    elif isinstance(cur, ast.Dict):
+      stack.extend(val for val in cur.values if val is not None)
+    elif isinstance(cur, ast.BoolOp):
+      stack.extend(cur.values)
+    elif isinstance(cur, ast.BinOp):
+      stack.append(cur.left)
+      stack.append(cur.right)
   return False
 
 
@@ -938,12 +956,23 @@ class SafeCelEvaluator:
       )
 
     elif isinstance(node, ast.BinOp):
+      op_type = type(node.op)
+      if op_type not in self.OPERATOR_MAP:
+        raise TypeError(f"Unsupported binary operator: {op_type.__name__}")
+      if op_type is ast.Add:
+        terms: list[ast.AST] = []
+        cur: ast.AST = node
+        while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Add):
+          terms.append(cur.right)
+          cur = cur.left
+        acc = self._eval(cur)
+        add_op = self.OPERATOR_MAP[ast.Add]
+        for term in reversed(terms):
+          acc = add_op(acc, self._eval(term))
+        return acc
       left = self._eval(node.left)
       right = self._eval(node.right)
-      op_type = type(node.op)
-      if op_type in self.OPERATOR_MAP:
-        return self.OPERATOR_MAP[op_type](left, right)
-      raise TypeError(f"Unsupported binary operator: {op_type.__name__}")
+      return self.OPERATOR_MAP[op_type](left, right)
 
     elif isinstance(node, ast.UnaryOp):
       operand = self._eval(node.operand)

@@ -555,6 +555,16 @@ class SubagentAction:
           "SubagentAction.inherit_context must be a boolean, got"
           f" {raw_inherit!r}."
       )
+    if "toolset" in data and data["toolset"] is None:
+      raise ValueError(
+          "SubagentAction.toolset cannot be null; omit it for READ_WRITE or"
+          " specify 'READ_WRITE', 'READ_ONLY', or 'NONE'."
+      )
+    if "workspace" in data and data["workspace"] is None:
+      raise ValueError(
+          "SubagentAction.workspace cannot be null; omit it for INHERIT or"
+          " specify 'INHERIT', 'BRANCH', or 'SHARE'."
+      )
     return cls(
         prompt=str(data.get("prompt") or ""),
         json_schema=str(schema_val or ""),

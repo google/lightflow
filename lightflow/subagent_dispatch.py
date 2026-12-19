@@ -35,6 +35,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shlex
 import shutil
 import stat
@@ -54,9 +55,10 @@ def default_json_schema() -> dict[str, Any]:
 
 
 _DEFAULT_READ_ONLY_TYPE_NAME = "research"
+_READ_ONLY_FALLBACK_TYPES: dict[str, str] = {}
 
-_DISPATCH_ID_RE = re.compile(r"^d([0-9]+)$")
-_STAGE_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+_DISPATCH_ID_RE = re.compile(r"^d([0-9]{1,12})(?:_[0-9a-f]{8,32})?\Z")
+_STAGE_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*\Z")
 
 _MAX_RECEIPT_BYTES = 4 * 1024 * 1024
 _MAX_MANIFEST_BYTES = 2 * 1024 * 1024
@@ -127,7 +129,7 @@ class SubagentDispatchBundle:
   """On-disk artifacts emitted for one exit-6 subagent dispatch batch.
 
   Attributes:
-    dispatch_id: Monotonic batch ID (`dNNNN`).
+    dispatch_id: Monotonic nonce-bound batch ID (`dNNNN_<12hex>`).
     batch_dir: Private directory holding manifest, runner script, and receipts.
     manifest_path: Path to `dispatch_<id>.json`.
     runner_script_path: Path to `run_<id>.py` for `run_workflow`.
@@ -148,7 +150,7 @@ class SubagentDispatchReceipt:
   """Parsed per-stage `result_<stage>.json` receipt written by a runner.
 
   Attributes:
-    dispatch_id: Batch ID (`dNNNN`) this receipt belongs to.
+    dispatch_id: Batch ID (`dNNNN_<12hex>`) this receipt belongs to.
     stage_name: Stage name this receipt resolves.
     status: `"COMPLETED"` or `"FAILED"`.
     output: Parsed JSON object returned by the subagent when `COMPLETED`.
@@ -187,11 +189,22 @@ def validate_stage_name(stage_name: str) -> None:
 
 
 def _validate_dispatch_id(dispatch_id: str) -> None:
-  """Ensures `dispatch_id` matches `dNNNN`."""
+  """Ensures `dispatch_id` matches `dNNNN` or `dNNNN_<hex>`."""
   if not isinstance(dispatch_id, str) or not _DISPATCH_ID_RE.match(dispatch_id):
     raise cel_lite.EngineError(
-        f"Invalid dispatch_id {dispatch_id!r}; expected 'dNNNN'."
+        f"Invalid dispatch_id {dispatch_id!r}; expected 'dNNNN' or"
+        " 'dNNNN_<hex>'."
     )
+
+
+def dispatch_sequence_number(dispatch_id: str) -> int:
+  """Returns the monotonic sequence number embedded in `dispatch_id`, or 0."""
+  m = (
+      _DISPATCH_ID_RE.match(dispatch_id)
+      if isinstance(dispatch_id, str)
+      else None
+  )
+  return int(m.group(1)) if m else 0
 
 
 def _validate_dispatch_root_path(path: str) -> None:
@@ -199,7 +212,9 @@ def _validate_dispatch_root_path(path: str) -> None:
   del path
 
 
-def _ensure_private_dir(path: str) -> None:
+def _ensure_private_dir(
+    path: str, *, enforce_private_existing: bool = True
+) -> None:
   """Creates or validates a private (0700), non-symlink directory."""
   norm = path.rstrip(os.sep) or path
   if os.path.islink(norm):
@@ -215,15 +230,21 @@ def _ensure_private_dir(path: str) -> None:
           f"Dispatch directory {path!r} is owned by another user (uid"
           f" {st.st_uid})."
       )
-    try:
-      os.chmod(norm, 0o700)
-    except OSError:
-      pass
-    st2 = os.lstat(norm)
-    if os.name == "posix" and (st2.st_mode & 0o022):
+    if enforce_private_existing:
+      try:
+        os.chmod(norm, 0o700)
+      except OSError:
+        pass
+      st2 = os.lstat(norm)
+      if os.name == "posix" and (st2.st_mode & 0o022):
+        raise cel_lite.EngineError(
+            f"Dispatch directory {path!r} is group/world-writable"
+            f" (mode {oct(stat.S_IMODE(st2.st_mode))}); refusing to use it."
+        )
+    elif os.name == "posix" and (st.st_mode & 0o002):
       raise cel_lite.EngineError(
-          f"Dispatch directory {path!r} is group/world-writable"
-          f" (mode {oct(stat.S_IMODE(st2.st_mode))}); refusing to use it."
+          f"Dispatch directory {path!r} is world-writable"
+          f" (mode {oct(stat.S_IMODE(st.st_mode))}); refusing to use it."
       )
     return
   os.makedirs(norm, mode=0o700, exist_ok=True)
@@ -249,7 +270,9 @@ def _ensure_private_dir(path: str) -> None:
     )
 
 
-def _verify_private_dir_no_create(path: str) -> bool:
+def _verify_private_dir_no_create(
+    path: str, *, reject_mode_mask: int = 0o022
+) -> bool:
   """Returns True when `path` exists as a private non-symlink dir owned by us."""
   norm = path.rstrip(os.sep) or path
   try:
@@ -265,15 +288,27 @@ def _verify_private_dir_no_create(path: str) -> bool:
         f"Dispatch directory {path!r} is owned by another user (uid"
         f" {st.st_uid})."
     )
-  if os.name == "posix" and (st.st_mode & 0o022):
+  if (
+      reject_mode_mask
+      and os.name == "posix"
+      and (st.st_mode & reject_mode_mask)
+  ):
+    if reject_mode_mask == 0o002:
+      label = "world-writable"
+    elif st.st_mode & 0o022:
+      label = "group/world-writable"
+    else:
+      label = "group/world-accessible"
     raise cel_lite.EngineError(
-        f"Dispatch directory {path!r} is group/world-writable"
+        f"Dispatch directory {path!r} is {label}"
         f" (mode {oct(stat.S_IMODE(st.st_mode))}); refusing to trust it."
     )
   return True
 
 
-def _read_private_file_bytes(path: str, max_bytes: int) -> Optional[bytes]:
+def _read_private_file_bytes(
+    path: str, max_bytes: int, *, reject_mode_mask: int = 0o022
+) -> Optional[bytes]:
   """Reads a regular, non-symlink, same-UID file safely with a byte cap."""
   flags = (
       os.O_RDONLY
@@ -299,9 +334,18 @@ def _read_private_file_bytes(path: str, max_bytes: int) -> Optional[bytes]:
       raise cel_lite.EngineError(
           f"Dispatch file {path!r} is owned by another user (uid {st.st_uid})."
       )
-    if os.name == "posix" and (st.st_mode & 0o022):
+    if (
+        reject_mode_mask
+        and os.name == "posix"
+        and (st.st_mode & reject_mode_mask)
+    ):
+      label = (
+          "world-writable"
+          if reject_mode_mask == 0o002
+          else "group/world-writable"
+      )
       raise cel_lite.EngineError(
-          f"Dispatch file {path!r} is group/world-writable"
+          f"Dispatch file {path!r} is {label}"
           f" (mode {oct(stat.S_IMODE(st.st_mode))}); refusing to trust it."
       )
     if st.st_size > max_bytes:
@@ -340,15 +384,18 @@ def dispatch_root_dir(*, create: bool = True) -> str:
     )
   _validate_dispatch_root_path(root)
   if create:
-    _ensure_private_dir(root)
+    _ensure_private_dir(root, enforce_private_existing=not bool(env_dir))
   return root
 
 
 def dispatch_dir_for_run(state_dir: str, *, create_root: bool = True) -> str:
   """Returns the dispatch directory scoped to a run's `state_dir`."""
+  env_dir = os.environ.get("LIGHTFLOW_DISPATCH_DIR", "").strip()
   root = dispatch_root_dir(create=create_root)
   if not create_root:
-    _verify_private_dir_no_create(root)
+    _verify_private_dir_no_create(
+        root, reject_mode_mask=0o002 if env_dir else 0o022
+    )
   digest = hashlib.sha256(
       os.path.abspath(state_dir).encode("utf-8")
   ).hexdigest()[:16]
@@ -377,8 +424,11 @@ def result_path_for_stage(
 
 def cleanup_dispatch_dir(state_dir: str) -> bool:
   """Deletes the local dispatch directory for `state_dir`, if present."""
+  env_dir = os.environ.get("LIGHTFLOW_DISPATCH_DIR", "").strip()
   root = dispatch_root_dir(create=False)
-  if not _verify_private_dir_no_create(root):
+  if not _verify_private_dir_no_create(
+      root, reject_mode_mask=0o002 if env_dir else 0o022
+  ):
     return False
   target = dispatch_dir_for_run(state_dir, create_root=False)
   if not _verify_private_dir_no_create(target):
@@ -388,7 +438,7 @@ def cleanup_dispatch_dir(state_dir: str) -> bool:
 
 
 def next_dispatch_id(passport: Any) -> str:
-  """Returns the next monotonic `dNNNN` dispatch batch ID for `passport`."""
+  """Returns the next monotonic `dNNNN_<nonce>` dispatch batch ID."""
   max_num = 0
   for stamp in getattr(passport, "stamps", ()):
     did = (
@@ -399,7 +449,7 @@ def next_dispatch_id(passport: Any) -> str:
     m = _DISPATCH_ID_RE.match(did)
     if m:
       max_num = max(max_num, int(m.group(1)))
-  return f"d{max_num + 1:04d}"
+  return f"d{max_num + 1:04d}_{secrets.token_hex(6)}"
 
 
 def _is_within_root(path: str, root: str) -> bool:
@@ -636,6 +686,7 @@ def _render_runner_script(
       f"MAX_CONCURRENCY = {int(max_concurrency)!r}",
       f"RESUME_COMMAND = {resume_command!r}",
       f"ENV_NOTE = {active_env_note()!r}",
+      f"READ_ONLY_FALLBACK_TYPES = {_READ_ONLY_FALLBACK_TYPES!r}",
   ])
   rendered, replacements = _CONFIG_BLOCK_RE.subn(
       lambda _: config_block, template
@@ -660,7 +711,9 @@ def load_requests_from_manifest(
     return None
   try:
     data = json.loads(raw.decode("utf-8"))
-  except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+  except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+    return None
+  if not isinstance(data, dict):
     return None
   raw_stages = data.get("stages")
   if not isinstance(raw_stages, list):
@@ -675,6 +728,19 @@ def load_requests_from_manifest(
     st = by_name.get(s_name)
     if st is None:
       return None
+    raw_cf = st.get("context_files")
+    if raw_cf is not None and not isinstance(raw_cf, (list, tuple)):
+      return None
+    raw_timeout = st.get("timeout_seconds")
+    if raw_timeout is None:
+      timeout_seconds = 0
+    elif isinstance(raw_timeout, bool):
+      return None
+    else:
+      try:
+        timeout_seconds = int(raw_timeout)
+      except (TypeError, ValueError, OverflowError):
+        return None
     reqs.append(
         SubagentDispatchRequest(
             stage_name=s_name,
@@ -684,14 +750,14 @@ def load_requests_from_manifest(
                 if isinstance(st.get("json_schema"), dict)
                 else default_json_schema()
             ),
-            context_files=tuple(str(p) for p in st.get("context_files") or ()),
+            context_files=tuple(str(p) for p in raw_cf or ()),
             toolset=str(st.get("toolset") or "READ_WRITE"),
             role=str(st.get("role") or ""),
             subagent_type=str(st.get("subagent_type") or ""),
             workspace=str(st.get("workspace") or "inherit"),
             model=str(st.get("model") or ""),
             inherit_context=bool(st.get("inherit_context", False)),
-            timeout_seconds=int(st.get("timeout_seconds") or 0),
+            timeout_seconds=timeout_seconds,
         )
     )
   return reqs
@@ -734,7 +800,7 @@ def load_existing_bundle(
   if not _verify_private_dir_no_create(dispatch_dir):
     return None
   batch_dir = batch_dir_for_dispatch(dispatch_dir, dispatch_id)
-  if not _verify_private_dir_no_create(batch_dir):
+  if not _verify_private_dir_no_create(batch_dir, reject_mode_mask=0o077):
     return None
   manifest_path = os.path.join(batch_dir, f"dispatch_{dispatch_id}.json")
   runner_script_path = os.path.join(batch_dir, f"run_{dispatch_id}.py")
@@ -749,7 +815,7 @@ def load_existing_bundle(
   digest = hashlib.sha256(raw).hexdigest()
   try:
     data = json.loads(raw.decode("utf-8"))
-  except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+  except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
     return None
   if not isinstance(data, dict) or data.get("dispatch_id") != dispatch_id:
     return None
@@ -814,6 +880,7 @@ def write_dispatch_bundle(
     *,
     max_concurrency: int = 1,
     resume_command: str = "",
+    fresh_batch_dir: bool = False,
 ) -> SubagentDispatchBundle:
   """Writes `dispatch_<id>.json` and `run_<id>.py` atomically."""
   _validate_dispatch_id(dispatch_id)
@@ -825,6 +892,14 @@ def write_dispatch_bundle(
     validate_stage_name(req.stage_name)
   _ensure_private_dir(dispatch_dir)
   batch_dir = batch_dir_for_dispatch(dispatch_dir, dispatch_id)
+  if fresh_batch_dir:
+    try:
+      os.mkdir(batch_dir, 0o700)
+    except FileExistsError as exc:
+      raise cel_lite.EngineError(
+          f"Refusing to adopt pre-existing batch directory {batch_dir!r} for"
+          f" fresh dispatch {dispatch_id!r}."
+      ) from exc
   _ensure_private_dir(batch_dir)
 
   manifest_data = {
@@ -893,10 +968,14 @@ def write_stage_receipt(
     raise cel_lite.EngineError(
         f"Receipt status must be 'COMPLETED' or 'FAILED', got {status!r}."
     )
+  _ensure_private_dir(dispatch_dir)
   batch_dir = batch_dir_for_dispatch(dispatch_dir, dispatch_id)
   _ensure_private_dir(batch_dir)
+  _verify_private_dir_no_create(batch_dir, reject_mode_mask=0o077)
   result_path = result_path_for_stage(dispatch_dir, dispatch_id, stage_name)
-  existing_raw = _read_private_file_bytes(result_path, _MAX_RECEIPT_BYTES)
+  existing_raw = _read_private_file_bytes(
+      result_path, _MAX_RECEIPT_BYTES, reject_mode_mask=0o002
+  )
   if existing_raw is not None:
     try:
       existing = json.loads(existing_raw.decode("utf-8"))
@@ -907,7 +986,12 @@ def write_stage_receipt(
           and str(existing.get("status", "")).upper() == "COMPLETED"
       ):
         return result_path
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        RecursionError,
+    ):
       pass
   record = {
       "dispatch_id": dispatch_id,
@@ -932,18 +1016,25 @@ def read_dispatch_receipts(
   if not _verify_private_dir_no_create(dispatch_dir):
     return {}
   batch_dir = batch_dir_for_dispatch(dispatch_dir, dispatch_id)
-  if not _verify_private_dir_no_create(batch_dir):
+  if not _verify_private_dir_no_create(batch_dir, reject_mode_mask=0o077):
     return {}
   receipts: dict[str, SubagentDispatchReceipt] = {}
   for s_name in stage_names:
     validate_stage_name(s_name)
     result_path = os.path.join(batch_dir, f"result_{s_name}.json")
-    raw_bytes = _read_private_file_bytes(result_path, _MAX_RECEIPT_BYTES)
+    raw_bytes = _read_private_file_bytes(
+        result_path, _MAX_RECEIPT_BYTES, reject_mode_mask=0o002
+    )
     if raw_bytes is None:
       continue
     try:
       data = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as e:
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        RecursionError,
+    ) as e:
       raise cel_lite.EngineError(
           f"Corrupt JSON receipt for stage '{s_name}' at {result_path!r}: {e}."
           " Fix or delete the file and re-run."
@@ -954,13 +1045,13 @@ def read_dispatch_receipts(
           f" object, got {type(data).__name__}."
       )
     rec_did = data.get("dispatch_id")
-    if rec_did is not None and rec_did != dispatch_id:
+    if rec_did != dispatch_id:
       raise cel_lite.EngineError(
           f"Receipt at {result_path!r} has dispatch_id={rec_did!r}, expected"
           f" {dispatch_id!r}."
       )
     rec_stage = data.get("stage_name")
-    if rec_stage is not None and rec_stage != s_name:
+    if rec_stage != s_name:
       raise cel_lite.EngineError(
           f"Receipt at {result_path!r} has stage_name={rec_stage!r}, expected"
           f" {s_name!r}."
@@ -980,12 +1071,19 @@ def read_dispatch_receipts(
     )
     raw_elapsed = data.get("elapsed_seconds")
     elapsed: Optional[float] = None
-    if (
-        isinstance(raw_elapsed, (int, float))
-        and not isinstance(raw_elapsed, bool)
-        and math.isfinite(float(raw_elapsed))
+    if isinstance(raw_elapsed, (int, float)) and not isinstance(
+        raw_elapsed, bool
     ):
-      elapsed = float(raw_elapsed)
+      try:
+        elapsed_float = float(raw_elapsed)
+      except OverflowError as e:
+        raise cel_lite.EngineError(
+            f"Corrupt JSON receipt for stage '{s_name}' at {result_path!r}:"
+            f" elapsed_seconds overflows float ({e}). Fix or delete the file"
+            " and re-run."
+        ) from e
+      if math.isfinite(elapsed_float):
+        elapsed = elapsed_float
     receipts[s_name] = SubagentDispatchReceipt(
         dispatch_id=dispatch_id,
         stage_name=s_name,
@@ -1010,7 +1108,7 @@ def list_ready_receipt_stages(
     if not _verify_private_dir_no_create(dispatch_dir):
       return []
     batch_dir = batch_dir_for_dispatch(dispatch_dir, dispatch_id)
-    if not _verify_private_dir_no_create(batch_dir):
+    if not _verify_private_dir_no_create(batch_dir, reject_mode_mask=0o077):
       return []
   except cel_lite.EngineError:
     return []
@@ -1100,7 +1198,7 @@ def _format_handoff_instructions(
   ]
   if is_antigravity:
     lines.extend([
-        "Option 1 -- Antigravity / Jetski (`run_workflow` tool):",
+        "Option 1 -- Antigravity (`run_workflow` tool):",
         (
             f"  run_workflow(ScriptPath={bundle.runner_script_path!r},"
             f" Description={desc!r})"
@@ -1208,7 +1306,7 @@ def _format_handoff_instructions(
     lines.extend([
         "",
         (
-            "Antigravity / Jetski (`run_workflow` tool):"
+            "Antigravity (`run_workflow` tool):"
             f" run_workflow(ScriptPath={bundle.runner_script_path!r},"
             f" Description={desc!r}), then {resume_command}"
         ),
@@ -1303,7 +1401,7 @@ def format_status_dispatch_hint(
   try:
     dir_ok = _verify_private_dir_no_create(
         dispatch_dir
-    ) and _verify_private_dir_no_create(batch_dir)
+    ) and _verify_private_dir_no_create(batch_dir, reject_mode_mask=0o077)
     raw = (
         _read_private_file_bytes(manifest_path, _MAX_MANIFEST_BYTES)
         if dir_ok
@@ -1324,7 +1422,12 @@ def format_status_dispatch_hint(
     lines.append(f"  Dispatch manifest: {manifest_path}")
     try:
       manifest = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        RecursionError,
+    ):
       manifest = None
       runner_ok = False
     extra_uncompleted: list[str] = []

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Iterator, Optional
 
@@ -373,7 +374,7 @@ def _parse_yaml_scalar(val_str: str) -> Any:
     return True
   if s in ("false", "False"):
     return False
-  if s in ("null", "None", "~"):
+  if s in ("null", "Null", "NULL", "~"):
     return None
   try:
     if "." in s:
@@ -668,7 +669,11 @@ def _matches_json_type(val: Any, expected_type: str) -> bool:
   if expected_type == "boolean":
     return isinstance(val, bool)
   if expected_type == "integer":
-    return isinstance(val, int) and not isinstance(val, bool)
+    if isinstance(val, bool):
+      return False
+    if isinstance(val, int):
+      return True
+    return isinstance(val, float) and math.isfinite(val) and val.is_integer()
   if expected_type == "number":
     return isinstance(val, (int, float)) and not isinstance(val, bool)
   if expected_type == "null":

@@ -106,6 +106,7 @@ def extract_secret_values(
         _add_if_nonempty(value)
         _add_if_nonempty(repr(value)[1:-1])
         _add_if_nonempty(json.dumps(value)[1:-1])
+        _add_if_nonempty(json.dumps(value, ensure_ascii=False)[1:-1])
       elif isinstance(value, (bytes, bytearray)):
         _add_if_nonempty(value.decode("utf-8", errors="ignore"))
         _add_if_nonempty(str(value))
@@ -436,6 +437,8 @@ def merge_stage_payload(
     payload_dict: dict[str, Any],
     stage_name: str,
     stage_output: dict[str, Any],
+    *,
+    exclude_stages: Collection[str] = (),
 ) -> list[tuple[str, str]]:
   """Merges stage output into the payload and records it under `outputs`.
 
@@ -453,6 +456,8 @@ def merge_stage_payload(
     payload_dict: The live payload, mutated in place.
     stage_name: The stage whose output is being merged.
     stage_output: The dict returned by the stage's action.
+    exclude_stages: Outputs-only stages (such as `subagent_action`) that never
+      mirror into top-level `payload` and must be ignored for ownership.
 
   Returns:
     A list of `(key, previous_owner)` pairs for every top-level key whose
@@ -464,7 +469,10 @@ def merge_stage_payload(
   for key, value in effective_output.items():
     if key in payload_dict and not json_values_equal(payload_dict[key], value):
       previous_owner = _top_level_key_owner(
-          payload_dict, key, prefer=stage_name
+          payload_dict,
+          key,
+          prefer=stage_name,
+          exclude_stages=exclude_stages,
       )
       # A stage replacing a value it wrote itself (poll ticks, retries,
       # rollbacks) is progress, not a collision.
@@ -481,6 +489,7 @@ def _top_level_key_owner(
     *,
     prefer: str = "",
     stage_order: Optional[Sequence[str]] = None,
+    exclude_stages: Collection[str] = (),
 ) -> str:
   """Names the last stage whose recorded output matches top-level `key` value.
 
@@ -492,6 +501,7 @@ def _top_level_key_owner(
       earlier.
     stage_order: Optional stage execution order; when given, breaks ties by
       latest stage in `stage_order`.
+    exclude_stages: Outputs-only stages that never write top-level keys.
 
   Returns:
     The owning stage name, or `"initial payload"` if `key` is absent or no
@@ -503,6 +513,7 @@ def _top_level_key_owner(
   outputs = payload_dict.get(STAGE_OUTPUTS_KEY)
   if not isinstance(outputs, dict):
     return "initial payload"
+  excluded = set(exclude_stages)
   current = payload_dict[key]
   if stage_order is not None:
     rank = {name: idx for idx, name in enumerate(stage_order)}
@@ -513,9 +524,11 @@ def _top_level_key_owner(
     )
   else:
     candidates = list(reversed(list(outputs.items())))
-  if prefer and prefer in outputs:
+  if prefer and prefer in outputs and prefer not in excluded:
     candidates.sort(key=lambda item: item[0] != prefer)
   for owner, recorded in candidates:
+    if owner in excluded:
+      continue
     if (
         isinstance(recorded, dict)
         and key in recorded
@@ -529,6 +542,7 @@ def top_level_key_provenance(
     payload_dict: dict[str, Any],
     *,
     stage_order: Optional[Sequence[str]] = None,
+    exclude_stages: Collection[str] = (),
 ) -> dict[str, tuple[str, list[str]]]:
   """Maps each top-level payload key to `(owner, other_stages_that_set_it)`.
 
@@ -539,22 +553,32 @@ def top_level_key_provenance(
   Args:
     payload_dict: The payload to inspect.
     stage_order: Optional stage execution order for deterministic attribution.
+    exclude_stages: Outputs-only stages that never write top-level keys.
 
   Returns:
     A dict keyed by top-level payload key (excluding `outputs`).
   """
   outputs = payload_dict.get(STAGE_OUTPUTS_KEY)
+  excluded = set(exclude_stages)
   provenance: dict[str, tuple[str, list[str]]] = {}
   for key in payload_dict:
     if key == STAGE_OUTPUTS_KEY:
       continue
-    owner = _top_level_key_owner(payload_dict, key, stage_order=stage_order)
+    owner = _top_level_key_owner(
+        payload_dict,
+        key,
+        stage_order=stage_order,
+        exclude_stages=excluded,
+    )
     others: list[str] = []
     if isinstance(outputs, dict):
       others = [
           str(stage)
           for stage, recorded in outputs.items()
-          if stage != owner and isinstance(recorded, dict) and key in recorded
+          if stage != owner
+          and stage not in excluded
+          and isinstance(recorded, dict)
+          and key in recorded
       ]
     provenance[key] = (owner, others)
   return provenance
@@ -566,6 +590,7 @@ def replace_sequential_stage_outputs(
     stage_output: dict[str, Any],
     *,
     stage_order: Optional[Sequence[str]] = None,
+    exclude_stages: Collection[str] = (),
 ) -> None:
   """Replaces `payload.outputs.<stage>` and prunes stale top-level mirrors.
 
@@ -581,6 +606,7 @@ def replace_sequential_stage_outputs(
     stage_output: Replacement output dictionary (empty dict clears outputs).
     stage_order: Optional stage execution order for deterministic ownership
       tie-breaking.
+    exclude_stages: Outputs-only stages that never write top-level keys.
   """
   outputs = payload_dict.get(STAGE_OUTPUTS_KEY)
   if not isinstance(outputs, dict):
@@ -592,7 +618,9 @@ def replace_sequential_stage_outputs(
   }
   previous = outputs.get(stage_name)
   if isinstance(previous, dict) and previous:
-    provenance = top_level_key_provenance(payload_dict, stage_order=stage_order)
+    provenance = top_level_key_provenance(
+        payload_dict, stage_order=stage_order, exclude_stages=exclude_stages
+    )
     for key in previous:
       owner = provenance.get(key, ("", []))[0]
       if (

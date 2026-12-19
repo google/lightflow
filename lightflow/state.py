@@ -1070,16 +1070,23 @@ def _parse_payload_arg(
       else:
         file_path = os.path.expanduser(file_ref)
         if not os.path.isabs(file_path):
-          for env_var in (
-              "BUILD_WORKING_DIRECTORY",
-              "BUILD_WORKSPACE_DIRECTORY",
-          ):
-            base = os.environ.get(env_var, "").strip()
-            if base:
-              candidate = os.path.join(base, file_path)
-              if os.path.exists(candidate):
-                file_path = candidate
-                break
+          try:
+            in_runfiles = any(
+                part.endswith(".runfiles") for part in os.getcwd().split(os.sep)
+            )
+          except OSError:
+            in_runfiles = False
+          if in_runfiles or not os.path.isfile(file_path):
+            for env_var in (
+                "BUILD_WORKING_DIRECTORY",
+                "BUILD_WORKSPACE_DIRECTORY",
+            ):
+              base = os.environ.get(env_var, "").strip()
+              if base:
+                candidate = os.path.join(base, file_path)
+                if os.path.isfile(candidate):
+                  file_path = candidate
+                  break
         try:
           with open(file_path, "r", encoding="utf-8-sig") as f:
             raw_json = f.read()

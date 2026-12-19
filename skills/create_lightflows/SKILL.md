@@ -281,17 +281,18 @@ def fetch_metrics(
     (`READ_WRITE` default, `READ_ONLY`, or `NONE`, which pre-validates UTF-8 &
     128 KiB total before exit 6, inlines `context_files`, and instructs the
     subagent not to invoke tools). Optional fields: `role`, `subagent_type`
-    (explicit host override, e.g. `research`, `research-google`, `self`,
-    `Explore`), `workspace` (`INHERIT`/`inherit`, `BRANCH`/`branch`,
-    `SHARE`/`share`; `branch`/`share` are ephemeral — commit/push or return
-    patches in JSON output), `model`, and `inherit_context` (`false` default;
-    set `true` to forward bounded parent context). Supports stage-level
-    `timeout_seconds` and `rollback_action` (not `retry_policy`); `secret_keys`
-    are rejected in `prompt` and `context_files` expressions at compile time and
-    redacted at runtime. Exits with code `6` (`DISPATCHED`). Use
-    `operator_action` (`exit 2`) when you need the main agent or a human with
-    full conversation context; use `subagent_action` (`exit 6`) when you want
-    isolated subagent(s) with controlled files and tools. See
+    (explicit host override, e.g. `research`, `self`, `Explore`), `workspace`
+    (`INHERIT`/`inherit`, `BRANCH`/`branch`, `SHARE`/`share`; `branch`/`share`
+    are ephemeral — commit/push or return patches in JSON output), `model`, and
+    `inherit_context` (`false` default; set `true` to forward bounded parent
+    context). Subagent outputs are always written strictly to
+    `payload.outputs.<stage>` (even when `max_concurrency: 1`). Supports
+    stage-level `timeout_seconds` and `rollback_action` (not `retry_policy`);
+    `secret_keys` are rejected in `prompt` and `context_files` expressions at
+    compile time and redacted at runtime. Exits with code `6` (`DISPATCHED`).
+    Use `operator_action` (`exit 2`) when you need the main agent or a human
+    with full conversation context; use `subagent_action` (`exit 6`) when you
+    want isolated subagent(s) with controlled files and tools. See
     `examples/subagent_review_pipeline/`:
 
     ```yaml
@@ -309,11 +310,19 @@ def fetch_metrics(
         json_schema:
           type: object
           additionalProperties: false
-          required: [has_breaking, breaking_items, summary]
+          required:
+            - has_breaking
+            - breaking_items
+            - summary
           properties:
-            has_breaking: {type: boolean}
-            breaking_items: {type: array, items: {type: string}}
-            summary: {type: string}
+            has_breaking:
+              type: boolean
+            breaking_items:
+              type: array
+              items:
+                type: string
+            summary:
+              type: string
     ```
 
 ## 4. Validating Your New Workflow

@@ -760,11 +760,10 @@ class PublicationScrubTest(unittest.TestCase):
         bundle = json.load(f)
       with self.subTest(bundle=name):
         self.assertEqual(rb.raw_session_ids_in_bundle(bundle), [])
-        self.assertNotIn("Jetski", json.dumps(bundle))
 
 
 class TranscriptMetricsTest(unittest.TestCase):
-  """Token/turn extraction from fake Jetski transcripts."""
+  """Token/turn extraction from fake agent transcripts."""
 
   def _write_transcript(
       self, brain: str, conv: str, steps: list[dict[str, Any]]

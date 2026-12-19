@@ -17,8 +17,8 @@ graph TD
 ### Why Each Stage Uses Its Mechanism
 
 - **`prepare_brief` (`python_action`)**: Writes the change diff and design note to disk and returns only file paths in `passport.json` (large artifacts never bloat state).
-- **`security_review` & `design_review` (`subagent_action`, `toolset: READ_ONLY`, `max_concurrency: 2`)**: Both dispatch together in a single `exit 6` batch (`d0001`). Each subagent starts with a clean isolated slate, sees only the `context_files` declared for it, and returns schema-validated JSON.
-- **`synthesize_verdict` (`subagent_action`, `toolset: NONE`)**: Runs in batch `d0002` after both reviews finish. With `toolset: NONE`, Lightflow inlines the small `design_note.md` context file directly into the prompt and instructs the subagent to synthesize the verdict purely from the attached text without invoking tools.
+- **`security_review` & `design_review` (`subagent_action`, `toolset: READ_ONLY`, `max_concurrency: 2`)**: Both dispatch together in a single `exit 6` batch (`d0001_<nonce>`). Each subagent starts with a clean isolated slate, sees only the `context_files` declared for it, and returns schema-validated JSON.
+- **`synthesize_verdict` (`subagent_action`, `toolset: NONE`)**: Runs in batch `d0002_<nonce>` after both reviews finish. With `toolset: NONE`, Lightflow inlines the small `design_note.md` context file directly into the prompt and instructs the subagent to synthesize the verdict purely from the attached text without invoking tools.
 - **`release_approval` (`operator_action`, `exit 2`)**: Hands control back to the main agent and human operator (who hold the full conversation context) for explicit sign-off before publishing.
 - **`publish_report` (`python_action` + `rollback_action`)**: Deterministically writes the final Markdown report to disk once approved.
 
@@ -40,26 +40,26 @@ Start the workflow:
 lightflow start --lightflow=examples/subagent_review_pipeline/lightflow.yaml --log_id=rev1
 ```
 
-Lightflow runs `prepare_brief`, writes batch `d0001` (`dispatch_d0001.json` + `run_d0001.py`) to `$LIGHTFLOW_DISPATCH_DIR`, prints the handoff instructions, and exits with code **`6` (`DISPATCHED`)**.
+Lightflow runs `prepare_brief`, writes batch `d0001_<nonce>` (`dispatch_<dispatch_id>.json` + `run_<dispatch_id>.py`) to `$LIGHTFLOW_DISPATCH_DIR`, prints the handoff instructions, and exits with code **`6` (`DISPATCHED`)**.
 
-### Option A: Antigravity (`agy`) / Jetski (`run_workflow`)
+### Option A: Antigravity (`run_workflow`)
 
-Execute the printed `run_workflow(ScriptPath=".../d0001/run_d0001.py", ...)` call. The generated script runs `security_review` and `design_review` in parallel, enforces `timeout_seconds`, and writes atomic `result_security_review.json` and `result_design_review.json` receipts. Then resume:
+Execute the printed `run_workflow(ScriptPath=".../run_<dispatch_id>.py", ...)` call. The generated script runs `security_review` and `design_review` in parallel, enforces `timeout_seconds`, and writes atomic `result_security_review.json` and `result_design_review.json` receipts. Then resume:
 
 ```bash
 lightflow resume --log_id=rev1
 ```
 
-Lightflow auto-ingests both receipts, dispatches `synthesize_verdict` (`d0002`, `exit 6`), and after `d0002` completes, pauses at `release_approval` (`exit 2`).
+Lightflow auto-ingests both receipts, dispatches `synthesize_verdict` (`d0002_<nonce>`, `exit 6`), and after that batch completes, pauses at `release_approval` (`exit 2`).
 
 ### Option B: Claude Code (`Agent` Tool)
 
-For each stage in `dispatch_d0001.json`, spawn an isolated `Agent` subagent in parallel (mapping `toolset: READ_ONLY` to read-only tools / `Explore` and `toolset: NONE` to pure reasoning with no tools), then write one atomic receipt per stage to `<batch_dir>/result_<stage>.json`:
+For each stage in `dispatch_<dispatch_id>.json`, spawn an isolated `Agent` subagent in parallel (mapping `toolset: READ_ONLY` to read-only tools / `Explore` and `toolset: NONE` to pure reasoning with no tools), then write one atomic receipt per stage to `<batch_dir>/result_<stage>.json` (copying the exact `dispatch_id` from `dispatch_<dispatch_id>.json`):
 
 ```json
 {
   "stage_name": "security_review",
-  "dispatch_id": "d0001",
+  "dispatch_id": "<dispatch_id>",
   "status": "COMPLETED",
   "output": {
     "risk_level": "LOW",

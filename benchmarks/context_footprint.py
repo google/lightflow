@@ -82,7 +82,7 @@ _TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?")
 # The passport records the operator identity; pin it so the measurement does
 # not depend on the invoking user name, and drop agent-session provenance.
 _PINNED_ENV = {"LIGHTFLOW_OPERATOR": "operator"}
-_SCRUBBED_ENV = ("ANTIGRAVITY_CONVERSATION_ID",)
+_SCRUBBED_ENV = ("ANTIGRAVITY_CONVERSATION_ID", "LIGHTFLOW_DISPATCH_DIR")
 
 README_BEGIN = "<!-- context_footprint:begin -->"
 README_END = "<!-- context_footprint:end -->"

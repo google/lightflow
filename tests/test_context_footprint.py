@@ -100,6 +100,7 @@ class ContextFootprintTest(unittest.TestCase):
     )
 
   def test_invocation_restores_process_state(self) -> None:
+    self.assertIn("LIGHTFLOW_DISPATCH_DIR", cf._SCRUBBED_ENV)
     cwd, argv = os.getcwd(), list(sys.argv)
     env_before = dict(os.environ)
     with cf.FootprintRunner() as fp:
