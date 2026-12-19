@@ -123,9 +123,15 @@ def _unescape_proto_string(s: str) -> str:
   )
 
 
-_REPEATED_KEYS = frozenset(
-    {"actions", "stages", "run_after", "secret_keys", "fields", "values"}
-)
+_REPEATED_KEYS = frozenset({
+    "actions",
+    "stages",
+    "run_after",
+    "secret_keys",
+    "context_files",
+    "fields",
+    "values",
+})
 
 
 def parse_textproto_to_dict(text: str) -> dict[str, Any]:

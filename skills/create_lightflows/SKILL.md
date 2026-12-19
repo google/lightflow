@@ -1,6 +1,6 @@
 ---
 name: create_lightflows
-description: Guides the design, authoring, compilation, and verification of new Python DAG workflows using Lightflow (YAML or JSON). Use when building a new multi-stage pipeline, authoring `actions.py` and `lightflow.yaml`, or scaffolding a workflow with the `create_lightflow` meta-workflow. For merely running or resuming an existing workflow, use `run_lightflows` instead.
+description: Guides the design, authoring, compilation, and verification of new Python DAG workflows using Lightflow (YAML or JSON), including `python_action`, `operator_action`, `polling_policy`, `subagent_action`, and `max_concurrency`. Use when building a new multi-stage pipeline, authoring `actions.py` and `lightflow.yaml`, or scaffolding a workflow with the `create_lightflow` meta-workflow. For merely running or resuming an existing workflow, use `run_lightflows` instead.
 ---
 
 # Creating Lightflow Workflows (`create_lightflows`)
@@ -33,8 +33,8 @@ is not on `PATH`.)
 
 1.  **`align_on_design`** (`operator_action`): Align with the user on stage
     boundaries (separate read/compute stages from external write/mutate stages),
-    `operator_action` gates, and the output keys each stage produces under
-    `payload.outputs.<stage>`.
+    `subagent_action` stages, `operator_action` gates, and the output keys each
+    stage produces under `payload.outputs.<stage>`.
 2.  **`implement_and_test_actions` $\rightarrow$ `verify_actions`**: Write
     `actions.py` + unit tests (or pass `sample_payload`); `verify_actions`
     parses the AST, smoke-tests that every action returns a JSON-serializable
@@ -51,11 +51,11 @@ Most procedures worth moving into Lightflow already exist as a skill: a numbered
 list of steps an agent follows by hand. The translation is mechanical once each
 step is classified:
 
-A step that…                                                                             | becomes                                                               | because
----------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | -------
-runs a command, calls an API, transforms data, writes a file                             | `python_action`                                                       | deterministic, testable, retryable; the agent never re-derives it
-needs judgment but no outside decision (triage findings, draft text, pick a remediation) | `operator_action` whose `instructions` tell the agent what to produce | the gate pauses the run, the agent does the work, then resumes with the result as payload
-needs a decision from a person (approve spend, confirm a destructive change)             | `operator_action` whose `instructions` say who must decide            | the resume stamp records who decided and from which session
+A step that…                                                                         | becomes                                                                          | because
+------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------- | -------
+runs a command, calls an API, transforms data, writes a file                         | `python_action`                                                                  | deterministic, testable, retryable; the agent never re-derives it
+needs isolated subagent reasoning (review, draft, fan-out) with scoped files & tools | `subagent_action` (`prompt`, optional `context_files`, `toolset`, `json_schema`) | runs in a fresh isolated subagent (`exit 6`) with controlled toolset, schema validation, and secret redaction
+needs a human decision or main-thread operator sign-off                              | `operator_action` whose `instructions` say who/what must be confirmed            | pauses with `exit 2` and records who decided and from which session
 
 Worked example. A skill that reads:
 
@@ -70,6 +70,7 @@ maps to:
 
 ```yaml
 name: weekly_incident_digest
+strict_expressions: true
 actions:
   - {id: fetch,  python_import: digest.actions.fetch_incidents}
   - {id: group,  python_import: digest.actions.group_by_service}
@@ -81,11 +82,19 @@ stages:
   - name: group_by_service                      # step 2a: mechanical
     run_after: [fetch_incidents]
     python_action: {action_id: group}
-  - name: draft_summary                         # step 2b: agent judgment
+  - name: draft_summary                         # step 2b: isolated subagent
     run_after: [group_by_service]
-    operator_action:
-      instructions: "'Draft a 5-line summary of ' + string(payload.outputs.group_by_service.count) + ' incidents grouped by service; resume with summary_md.'"
-      json_schema: '{"type": "object", "required": ["summary_md"], "properties": {"summary_md": {"type": "string"}}}'
+    subagent_action:
+      toolset: NONE
+      context_files:
+        - "payload.outputs.group_by_service.grouped_path"
+      prompt: "'Draft a 5-line summary of the ' + string(payload.outputs.group_by_service.count) + ' attached incidents grouped by service.'"
+      json_schema:
+        type: object
+        required: [summary_md]
+        properties:
+          summary_md:
+            type: string
   - name: lead_confirms                         # step 3: a person decides
     run_after: [draft_summary]
     operator_action:
@@ -96,10 +105,11 @@ stages:
 ```
 
 Keep the skill: replace its step list with `lightflow start --lightflow=<dir>`
-and the gate-handling rules from `skills/run_lightflows/SKILL.md`. The judgment
-and the decision stay where they were; only the mechanical steps and the
-ordering move into code. Run the `create_lightflow` meta-workflow above to
-scaffold and prove the result.
+and the gate/dispatch rules from `skills/run_lightflows/SKILL.md`. Human and
+main-agent decisions stay in `operator_action` (`exit 2`), isolated subagent
+reasoning moves to `subagent_action` (`exit 6`), and mechanical steps move into
+`python_action`. Run the `create_lightflow` meta-workflow above to scaffold and
+prove the result.
 
 ## 2. Workflow Manifest Reference (`lightflow.yaml`)
 
@@ -114,7 +124,8 @@ strict_expressions: true
 # Optional: run independent branches concurrently (2..64; requires strict_expressions: true).
 # max_concurrency: 4
 # Optional: payload keys (any depth) shown as <redacted> in the visualizer,
-# status --verbose and dry-run output. passport.json keeps the real values.
+# status --verbose, dry-run output, and subagent_action dispatches (and rejected
+# at compile time in subagent_action.prompt / context_files). passport.json keeps the real values.
 secret_keys: [api_token]
 
 actions:
@@ -173,9 +184,11 @@ stages:
 from typing import Any
 
 def fetch_metrics(
-    payload: dict[str, Any], **static_kwargs: Any
+    payload: dict[str, Any], dry_run: bool = False, **static_kwargs: Any
 ) -> tuple[dict[str, Any], str]:
   limit = static_kwargs.get("limit", 100)
+  if dry_run or payload.get("dry_run"):
+    return {"row_count": 0, "summary": "0 rows (dry run)"}, "[DRY RUN] Skipped"
   return {"row_count": limit, "summary": f"{limit} rows"}, "Fetched metrics"
 ```
 
@@ -192,8 +205,10 @@ def fetch_metrics(
     so untouched pass-through keys are omitted from `payload.outputs.<stage>`);
     avoid shallow copies like `{**payload, "k": v}`.
 3.  **Cross-Check `payload.outputs.<stage>` Against `run_after`**: Any stage
-    whose `run_if` or `instructions` reads `payload.outputs.<upstream>.<key>`
-    must list `<upstream>` (directly or transitively) in `run_after`.
+    whose `run_if`, `instructions`, `waiting_instructions`,
+    `subagent_action.prompt`, or `subagent_action.context_files` reads
+    `payload.outputs.<upstream>.<key>` must list `<upstream>` (directly or
+    transitively) in `run_after`.
 4.  **Timeouts, Polling & Resilience**: Set stage-level `timeout_seconds`
     (`0`–`86400`; `0` disables the bound) on a stage to bound a `python_action`
     (or individual poll tick); for long-running external jobs, prefer
@@ -238,8 +253,9 @@ def fetch_metrics(
 7.  **Strict Expressions \& Explicit Namespaces**: Set top-level
     `strict_expressions: true` on new lightflows so a misspelled or
     not-yet-populated key in `run_if` / `condition` / `waiting_instructions` /
-    `instructions` fails the stage instead of silently evaluating to `null`
-    (guard optional keys with `has(...)`). Read upstream values as
+    `instructions` / `subagent_action.prompt` / `subagent_action.context_files`
+    fails the stage instead of silently evaluating to `null` (guard optional
+    keys with `has(...)`). Read upstream values as
     `payload.outputs.<stage>.<key>`: in sequential (`max_concurrency: 1`)
     workflows the top-level mirror is last-writer-wins across stages (and the
     engine warns when a stage overwrites a top-level key that an expression
@@ -256,6 +272,49 @@ def fetch_metrics(
     deltas; pass `--max_concurrency=<1..N>` to throttle down (e.g. `1` to debug
     sequentially; values above the manifest ceiling are rejected). See
     `examples/parallel_release_checks/`.
+9.  **Isolated Subagents (`subagent_action`)**: Delegate judgment-heavy stages
+    to isolated subagents with a CEL `prompt` (**even static prompts must be
+    quoted as CEL string literals**, e.g. `"'Summarize the attached file.'"`),
+    optional `json_schema` (defaults to `{"type": "object"}`), optional
+    `context_files` (list of CEL expressions resolving to file path `str` or
+    `list[str]` so large artifacts stay out of `passport.json`), and `toolset`
+    (`READ_WRITE` default, `READ_ONLY`, or `NONE`, which pre-validates UTF-8 &
+    128 KiB total before exit 6, inlines `context_files`, and instructs the
+    subagent not to invoke tools). Optional fields: `role`, `subagent_type`
+    (explicit host override, e.g. `research`, `research-google`, `self`,
+    `Explore`), `workspace` (`INHERIT`/`inherit`, `BRANCH`/`branch`,
+    `SHARE`/`share`; `branch`/`share` are ephemeral — commit/push or return
+    patches in JSON output), `model`, and `inherit_context` (`false` default;
+    set `true` to forward bounded parent context). Supports stage-level
+    `timeout_seconds` and `rollback_action` (not `retry_policy`); `secret_keys`
+    are rejected in `prompt` and `context_files` expressions at compile time and
+    redacted at runtime. Exits with code `6` (`DISPATCHED`). Use
+    `operator_action` (`exit 2`) when you need the main agent or a human with
+    full conversation context; use `subagent_action` (`exit 6`) when you want
+    isolated subagent(s) with controlled files and tools. See
+    `examples/subagent_review_pipeline/`:
+
+    ```yaml
+    - name: breaking_check
+      run_after: [prepare_inputs]
+      timeout_seconds: 180
+      subagent_action:
+        toolset: READ_ONLY          # READ_WRITE (default), READ_ONLY, or NONE
+        role: Breaking Change Auditor
+        context_files:
+          - "payload.outputs.prepare_inputs.changelog_path"
+        prompt: >-
+          'Inspect the attached changelog for ' + payload.outputs.prepare_inputs.version +
+          ' and list any breaking API changes. Return strict JSON.'
+        json_schema:
+          type: object
+          additionalProperties: false
+          required: [has_breaking, breaking_items, summary]
+          properties:
+            has_breaking: {type: boolean}
+            breaking_items: {type: array, items: {type: string}}
+            summary: {type: string}
+    ```
 
 ## 4. Validating Your New Workflow
 

@@ -130,6 +130,8 @@
     .bg-emerald-500\/80 { background-color: rgba(16, 185, 129, 0.8); }
     .bg-amber-500\/80 { background-color: rgba(245, 158, 11, 0.8); }
     .bg-sky-500\/80 { background-color: rgba(14, 165, 233, 0.8); }
+    .bg-violet-500\/80 { background-color: rgba(139, 92, 246, 0.8); }
+    .border-violet-400 { border-color: #a78bfa; }
     .inspector-open #view-timeline, .inspector-open #view-payload, .inspector-open #view-raw { padding-right: 1.5rem; }
     @media (min-width: 640px) { .inspector-open #view-timeline, .inspector-open #view-payload, .inspector-open #view-raw { padding-right: calc(380px + 1.5rem); } }
     @media (min-width: 768px) { .inspector-open #view-timeline, .inspector-open #view-payload, .inspector-open #view-raw { padding-right: calc(420px + 1.5rem); } }
@@ -139,6 +141,7 @@
     .status-dot { background-color: #64748b; }
     .status-dot[data-status="COMPLETED"] { background-color: #10b981; }
     .status-dot[data-status="PENDING"] { background-color: #0ea5e9; }
+    .status-dot[data-status="DISPATCHED"] { background-color: #8b5cf6; animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
     .status-dot[data-status="PAUSED"] { background-color: #f59e0b; animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
     .status-dot[data-status="WAITING"] { background-color: #f59e0b; }
     .status-dot[data-status="FAILED"], .status-dot[data-status="REJECTED"] { background-color: #f43f5e; }
@@ -146,6 +149,7 @@
     .status-badge { background-color: #1e293b; color: #94a3b8; border: 1px solid transparent; }
     .status-badge[data-status="COMPLETED"] { background-color: #022c22; color: #6ee7b7; border-color: #065f46; font-weight: 600; }
     .status-badge[data-status="PENDING"], .status-badge[data-status="RUNNING"] { background-color: #082f49; color: #7dd3fc; border-color: #075985; }
+    .status-badge[data-status="DISPATCHED"] { background-color: #2e1065; color: #ddd6fe; border-color: #6d28d9; font-weight: 600; animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
     .status-badge[data-status="PAUSED"] { background-color: #451a03; color: #fcd34d; border-color: #92400e; font-weight: 600; animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
     .status-badge[data-status="WAITING"] { background-color: #451a03; color: #fcd34d; border-color: #92400e; font-weight: 600; }
     .status-badge[data-status="FAILED"], .status-badge[data-status="REJECTED"] { background-color: #4c0519; color: #fda4af; border-color: #9f1239; font-weight: 600; }
@@ -153,6 +157,7 @@
     .status-badge[data-status="REARMED"] { background-color: #1e293b; color: #cbd5e1; border-color: #475569; }
     .stage-card { outline: 2px solid transparent; outline-offset: 0; } /* outline, not ring: combines with box-shadow */
     .stage-card[data-status="COMPLETED"] { outline-color: rgba(16, 185, 129, 0.5); border-color: rgba(16, 185, 129, 0.6); }
+    .stage-card[data-status="DISPATCHED"] { outline-color: rgba(139, 92, 246, 0.6); border-color: #8b5cf6; }
     .stage-card[data-status="PAUSED"] { outline-color: rgba(245, 158, 11, 0.6); border-color: #f59e0b; animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
     .stage-card[data-status="PAUSED"] .status-badge { animation: none; }
     .stage-card[data-status="WAITING"] { outline-color: rgba(245, 158, 11, 0.5); border-color: rgba(245, 158, 11, 0.6); }
@@ -191,18 +196,23 @@
     .font-\[var\(--vscode-font-family\,system-ui\,-apple-system\,sans-serif\)\] { font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif); }
     .border-amber-500\/40 { border-color: rgba(245, 158, 11, 0.4); }
     .border-sky-500\/40 { border-color: rgba(14, 165, 233, 0.4); }
+    .border-violet-500\/40 { border-color: rgba(139, 92, 246, 0.4); }
     .text-amber-200 { color: #fde68a; }
     .text-amber-300 { color: #fcd34d; }
     .text-indigo-400 { color: #818cf8; }
     .text-sky-200 { color: #bae6fd; }
+    .text-violet-200 { color: #ddd6fe; }
+    .text-violet-300 { color: #c4b5fd; }
     .text-slate-400 { color: #94a3b8; }
     .text-slate-500 { color: #64748b; }
     .bg-emerald-500\/15 { background-color: rgba(16, 185, 129, 0.15); }
     .bg-amber-500\/15 { background-color: rgba(245, 158, 11, 0.15); }
     .bg-sky-500\/15 { background-color: rgba(14, 165, 233, 0.15); }
+    .bg-violet-500\/15 { background-color: rgba(139, 92, 246, 0.15); }
     .border-emerald-500\/30 { border-color: rgba(16, 185, 129, 0.3); }
     .border-amber-500\/30 { border-color: rgba(245, 158, 11, 0.3); }
     .border-sky-500\/30 { border-color: rgba(14, 165, 233, 0.3); }
+    .border-violet-500\/30 { border-color: rgba(139, 92, 246, 0.3); }
     .focus\:ring-0:focus { outline: none; }
     .hover\:shadow-2xl:hover { box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.6); }
     .hover\:scale-\[1\.03\]:hover { transform: scale(1.03); }
@@ -363,6 +373,7 @@
               <option value="ALL">All Types</option>
               <option value="python_action">Python Action</option>
               <option value="operator_action">Operator Action</option>
+              <option value="subagent_action">Subagent Action</option>
               <option value="polling_policy">Polling</option>
             </select>
           </div>
@@ -410,6 +421,7 @@
             <div class="font-semibold text-[var(--app-muted-foreground,#94a3b8)] uppercase tracking-wider text-[9px]">Node Types</div>
             <div class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded bg-emerald-500/80 border border-emerald-400"></span> <span>Python Action</span></div>
             <div class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded bg-amber-500/80 border border-amber-400"></span> <span>Operator Action</span></div>
+            <div class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded bg-violet-500/80 border border-violet-400"></span> <span>Subagent Action</span></div>
             <div class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded bg-sky-500/80 border border-sky-400"></span> <span>Polling Policy</span></div>
           </div>
         </div>
@@ -667,6 +679,7 @@
       ["COMPLETED", "Executed successfully."],
       ["PENDING", "Started."],
       ["REARMED", "Re-armed for resume."],
+      ["DISPATCHED", "Dispatched to external subagent runner."],
       ["PAUSED", "Paused."],
       ["WAITING", "Polling yielded."],
       ["REJECTED", "Rejected."],
@@ -681,6 +694,9 @@
       if (st === "PENDING") {
         const reason = stamp.reason || "";
         const msg = stamp.message || "";
+        if (reason === "SUBAGENT_DISPATCH") {
+          return "DISPATCHED";
+        }
         if (
           reason === "REARMED" ||
           reason === "POLL_RESUME" ||
@@ -875,6 +891,14 @@
           icon = "👤";
           accentBg = "bg-amber-500/15 text-amber-300 border border-amber-500/30";
           borderColor = "border-amber-500/40";
+        } else if (stage.subagent_action) {
+          kind = "subagent_action";
+          const ts = stage.subagent_action.toolset;
+          const tsLabel = (ts && ts !== "TOOLSET_UNSPECIFIED") ? ts : "READ_WRITE";
+          kindLabel = `Subagent (${tsLabel})`;
+          icon = "🤖";
+          accentBg = "bg-violet-500/15 text-violet-300 border border-violet-500/30";
+          borderColor = "border-violet-500/40";
         } else if (stage.polling_policy) {
           kind = "polling_policy";
           kindLabel = "Polling Policy";
@@ -964,13 +988,37 @@
       let icon = "⚡";
       let detailsHtml = "";
 
+      const formatSchemaJson = (raw) => {
+        if (!raw) return "";
+        if (typeof raw === "object") return JSON.stringify(raw, null, 2);
+        try {
+          return JSON.stringify(JSON.parse(raw), null, 2);
+        } catch (e) {
+          return String(raw);
+        }
+      };
+
       if (stage.operator_action) {
         kind = "Operator Action";
         icon = "👤";
         detailsHtml = `
           <div class="mt-1.5"><span class="text-slate-400 font-semibold">Instructions:</span> <div class="bg-slate-900 p-2 rounded text-amber-200 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(stage.operator_action.instructions || "None")}</div></div>
           <div class="mt-1.5"><span class="text-slate-400">Output Namespace:</span> <span class="font-mono text-sky-300">payload.outputs.${escapeHtml(stage.name)}</span></div>
-          ${stage.operator_action.json_schema ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">Payload Schema:</span> <div class="bg-slate-900 p-2 rounded text-sky-200 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(stage.operator_action.json_schema)}</div></div>` : ''}
+          ${stage.operator_action.json_schema ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">Payload Schema:</span> <pre class="bg-slate-900 p-2 rounded text-[10px] text-sky-200 font-mono mt-1 overflow-x-auto leading-relaxed">${escapeHtml(formatSchemaJson(stage.operator_action.json_schema))}</pre></div>` : ''}
+        `;
+      } else if (stage.subagent_action) {
+        kind = "Subagent Action";
+        icon = "🤖";
+        const sa = stage.subagent_action;
+        const tsLabel = (sa.toolset && sa.toolset !== "TOOLSET_UNSPECIFIED") ? sa.toolset : "READ_WRITE";
+        const wsLabel = (sa.workspace && sa.workspace !== "WORKSPACE_MODE_UNSPECIFIED") ? String(sa.workspace).toLowerCase() : "inherit";
+        const filesList = Array.isArray(sa.context_files) ? sa.context_files : [];
+        detailsHtml = `
+          ${sa.prompt ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">Prompt:</span> <div class="bg-slate-900 p-2 rounded text-violet-200 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(sa.prompt)}</div></div>` : ''}
+          ${filesList.length ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">Context Files:</span> <div class="bg-slate-900 p-2 rounded text-violet-300 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(filesList.join('\n'))}</div></div>` : ''}
+          <div class="mt-1.5"><span class="text-slate-400">Toolset / Config:</span> <span class="font-mono text-slate-300">${escapeHtml(tsLabel)}${sa.subagent_type ? ` / type=${escapeHtml(sa.subagent_type)}` : ''} / workspace=${escapeHtml(wsLabel)}${sa.model ? ` / model=${escapeHtml(sa.model)}` : ''}${sa.role ? ` / role=${escapeHtml(sa.role)}` : ''}${sa.inherit_context ? ' / inherit_context=true' : ''}</span></div>
+          <div class="mt-1.5"><span class="text-slate-400">Output Namespace:</span> <span class="font-mono text-sky-300">payload.outputs.${escapeHtml(stage.name)}</span></div>
+          ${sa.json_schema ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">Output Schema:</span> <pre class="bg-slate-900 p-2 rounded text-[10px] text-sky-200 font-mono mt-1 overflow-x-auto leading-relaxed">${escapeHtml(formatSchemaJson(sa.json_schema))}</pre></div>` : ''}
         `;
       } else if (stage.polling_policy) {
         kind = "Polling Policy";
@@ -1065,7 +1113,14 @@
         const s = stamps[stamps.length - 1];
         const sDisplay = getDisplayStatus(s);
         const sLabel = INSPECTOR_STATUS_LABELS.get(sDisplay) || sDisplay || "UNKNOWN";
-        stampMsg.textContent = `[${s.timestamp || "N/A"}] Status: ${sLabel}\n${s.message || "No execution message."}`;
+        let stampText = `[${s.timestamp || "N/A"}] Status: ${sLabel}\n${s.message || "No execution message."}`;
+        if (s.instructions) {
+          stampText += `\n\nEvaluated Instructions:\n${s.instructions}`;
+        }
+        if (s.resume_command) {
+          stampText += `\n\nResume with:\n${s.resume_command}`;
+        }
+        stampMsg.textContent = stampText;
       } else {
         stampBox.classList.add("hidden");
       }
@@ -1102,7 +1157,7 @@
         const statusLabel = CARD_BADGE_LABELS.get(displayStatus) || safeStatus || "PENDING";
         const tsMs = stamp.timestamp ? Date.parse(stamp.timestamp) : NaN;
         let durationSuffix = "";
-        if (displayStatus === "PENDING" && !Number.isNaN(tsMs)) {
+        if ((displayStatus === "PENDING" || displayStatus === "DISPATCHED") && !Number.isNaN(tsMs)) {
           lastStartMs.set(stamp.stage_name, tsMs);
         } else if (
           ["COMPLETED", "FAILED", "REJECTED", "PAUSED", "WAITING"].includes(displayStatus) &&
@@ -1325,12 +1380,15 @@
         let matchesSearch = s.name.toLowerCase().includes(searchQuery) ||
           (s.description && s.description.toLowerCase().includes(searchQuery)) ||
           (s.python_action && s.python_action.action_id && s.python_action.action_id.toLowerCase().includes(searchQuery)) ||
+          (s.subagent_action && s.subagent_action.subagent_type && s.subagent_action.subagent_type.toLowerCase().includes(searchQuery)) ||
+          (s.subagent_action && s.subagent_action.role && s.subagent_action.role.toLowerCase().includes(searchQuery)) ||
           (s.polling_policy && s.polling_policy.poll_tick_action && s.polling_policy.poll_tick_action.action_id &&
             s.polling_policy.poll_tick_action.action_id.toLowerCase().includes(searchQuery));
 
         let matchesType = true;
         if (typeFilter === "python_action") matchesType = !!s.python_action && !s.polling_policy;
         else if (typeFilter === "operator_action") matchesType = !!s.operator_action;
+        else if (typeFilter === "subagent_action") matchesType = !!s.subagent_action;
         else if (typeFilter === "polling_policy") matchesType = !!s.polling_policy;
 
         if (matchesSearch && matchesType) {

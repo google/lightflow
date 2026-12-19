@@ -16,27 +16,28 @@ This document covers the manifest schema, CEL-lite expression language, `passpor
 | `description` | `string` | No | Human-readable summary of the workflow. |
 | `actions` | `list[ActionDefinition]` | No | Registry mapping `id` to `python_import` (`pkg.module.func` or manifest-relative `actions.func`). |
 | `stages` | `list[Stage]` | Yes | Ordered or DAG-linked stages to execute. |
-| `secret_keys` | `list[string]` | No | Payload keys (matched at any depth, including `outputs.<stage>.<key>`) whose values and string occurrences are scrubbed as `<redacted>` in console output, `status`, `dry_run`, and `visualizer.html`. |
-| `strict_expressions` | `bool` | No | When `true`, selecting a missing key in a `run_if`, `condition`, `instructions`, or `waiting_instructions` expression fails the stage (naming the closest key match or pointing to `payload.outputs.<stage>.<key>`) instead of returning `null`. Guard optional fields with `has()`. Required when `max_concurrency > 1`. |
+| `secret_keys` | `list[string]` | No | Payload keys (matched at any depth, including `outputs.<stage>.<key>`) whose values and string occurrences are scrubbed as `<redacted>` in console output, `status`, `dry_run`, `visualizer.html`, and `subagent_action` dispatches (and rejected at compile time in `subagent_action.prompt` and `context_files`). |
+| `strict_expressions` | `bool` | No | When `true`, selecting a missing key in a `run_if`, `condition`, `instructions`, `waiting_instructions`, `subagent_action.prompt`, or `subagent_action.context_files` expression fails the stage (naming the closest key match or pointing to `payload.outputs.<stage>.<key>`) instead of returning `null`. Guard optional fields with `has()`. Required when `max_concurrency > 1`. |
 | `max_concurrency` | `int` | No | Maximum independent DAG stages executed concurrently (`1`–`64`, default `1` for sequential execution). Values `> 1` require `strict_expressions: true`, schedule ready branches concurrently in one Python process (actions must be thread-safe) with serialized `Passport` commits, and enable **outputs-only isolation** (stages write only to `payload.outputs.<stage>` and read only ancestor entries under `payload.outputs`). Acts as a ceiling: throttle down for a single CLI invocation with `--max_concurrency=<1..N>` (including `--max_concurrency=1` for sequential debugging; raising above the manifest ceiling via CLI is rejected). |
 | `runner_target` | `string` | No | Optional custom CLI command prefix echoed in printed `Resume with:` hints. |
 
 ### Stage Fields
 
-Each stage defines **exactly one** execution mechanism (`python_action`, `operator_action`, or `polling_policy`):
+Each stage defines **exactly one** execution mechanism (`python_action`, `operator_action`, `polling_policy`, or `subagent_action`):
 
 | Stage Field | Purpose |
 | :--- | :--- |
-| `name` | Unique stage identifier (must be a valid Python identifier and not a keyword). |
+| `name` | Unique stage identifier (must be a valid Python identifier; `subagent_action` stage names must additionally be ASCII `[A-Za-z_][A-Za-z0-9_]*` because receipt filenames embed the stage name). |
 | `description` | Short human-readable label displayed in `status`, `dry_run`, and `visualizer.html`. |
 | `run_after` | List of upstream stage names that must finish before this stage evaluates. |
 | `run_if` | CEL-like boolean expression evaluated against `payload`; stage is stamped `SKIPPED` if `false`. |
 | `trigger_rule` | `ALL_SUCCESS` (default: runs when all upstreams succeeded), `NONE_FAILED` (runs once upstreams finished and none failed — used for join stages after complementary `run_if` branches), or `ALL_DONE` (runs even after an upstream failure or rejection — used for cleanup stages). |
 | `python_action` | Calls a registered Python function (`action_id`, optional `static_kwargs` dict). |
-| `operator_action` | Suspends the process with `exit 2` (`instructions` CEL-like string expression, optional `json_schema` object). |
+| `operator_action` | Suspends the process with `exit 2` (`instructions` CEL-like string expression, optional `json_schema` object) and yields back to the main agent / human operator. |
 | `polling_policy` | Repeatedly runs `poll_tick_action` until `condition` evaluates to `true` (`interval_seconds`: integer `1`–`3600`, default `30`; `timeout_seconds`: integer `0`–`86400`, default `3600`; optional `max_attempts`: integer `0`–`1000`, where `0` disables the attempt cap; optional `waiting_instructions`: CEL string expression rendered redacted on `status` and exit-`5` yield to surface unblock links or next actions; setting `timeout_seconds: 0` requires a positive `max_attempts`; stage-level `python_action` is also accepted as a backwards-compatible fallback for `poll_tick_action`). Each tick's output dict is merged into `payload.outputs.<stage>` (and top-level `payload` in sequential `max_concurrency: 1` mode) before `condition` and `waiting_instructions` are checked; consecutive identical tick messages are deduplicated in console logs with a 10-minute heartbeat, and tick progress is saved to `passport.json`. |
+| `subagent_action` | Delegates the stage to an isolated subagent with a required CEL `prompt` (must evaluate to a non-empty string), optional object `json_schema` (defaults to `{"type": "object"}`), optional `context_files` (list of CEL expressions resolving to file path `str` or `list[str]`), and `toolset` (`READ_WRITE` default, `READ_ONLY`, or `NONE` — pre-validates UTF-8 & 128 KiB cap before exit 6). Optional fields: `role`, `subagent_type`, `workspace` (`INHERIT`/`inherit` default, `BRANCH`/`branch`, or `SHARE`/`share`; `branch`/`share` are ephemeral — commit/push or return patches in the JSON output), `model`, and `inherit_context` (`false` default; when `true`, forwards bounded parent context). Exits with `exit 6` (`DISPATCHED`), writes a SHA-256-pinned dispatch bundle under `$LIGHTFLOW_DISPATCH_DIR`, and ingests atomic `result_<stage>.json` receipts or manual `resume --stage=<name> --payload='{...}'` / `--status=FAILED --error='...'` submissions. Supports stage-level `timeout_seconds` and `rollback_action`; cannot be combined with `retry_policy`. |
 | `retry_policy` | Opt-in retry for `python_action` exceptions and timeouts (`max_attempts`: integer `1`–`20`, default `1`; `initial_backoff_seconds`: integer `1`–`3600` whole seconds, default `5`; `backoff_multiplier`: float `1.0`–`10.0`, default `2.0`, capped at `300`s) with ±10% random jitter. Syntax, import, and signature errors fail immediately without retry. |
-| `rollback_action` | Compensating `python_action` invoked automatically after a stage exhausts its retries or when an `operator_action` gate is rejected (`--resolution=REJECT`). Its returned dict delta is recorded under `payload.outputs.<stage>` (and merged into top-level `payload` in sequential `max_concurrency: 1` mode). |
+| `rollback_action` | Compensating `python_action` invoked automatically after a stage exhausts its retries, when an `operator_action` gate is rejected (`--resolution=REJECT`), or when a `subagent_action` fails. Its returned dict delta is recorded under `payload.outputs.<stage>` (and merged into top-level `payload` in sequential `max_concurrency: 1` mode). |
 | `timeout_seconds` | Bounds how long the engine waits per attempt (`0`–`86400`s; `0` disables the bound). See [Timeouts, Retries & Rollbacks](#timeouts-retries--rollbacks) below. |
 
 ### Stage Output Namespacing & Parallel Isolation
@@ -45,7 +46,7 @@ Each stage defines **exactly one** execution mechanism (`python_action`, `operat
   1. **Per-stage namespace (`payload.outputs.fetch.count`)** — immutable snapshot of that stage's output, immune to later stages returning the same key name.
   2. **Top-level `payload.count`** — flat convenience view (last writer wins; `outputs` is a reserved top-level key). If a later stage overwrites a top-level key set by an earlier stage *and* any expression reads `payload.<key>`, the engine prints `⚠️ [stage] overwrote top-level payload.<key>`. Run `lightflow status --log_id=<id> --verbose` to inspect per-key provenance.
 - **Parallel workflows (`max_concurrency > 1`):** Require `strict_expressions: true` and run in **outputs-only mode**:
-  1. Every stage (`python_action`, `polling_policy` ticks, `operator_action` decisions, and `rollback_action`) writes **only** to `payload.outputs.<stage>`. Top-level `payload` holds only initial `--payload` inputs, `resume --payload` overrides, and `operator`.
+  1. Every stage (`python_action`, `polling_policy` ticks, `operator_action` decisions, `subagent_action` results, and `rollback_action`) writes **only** to `payload.outputs.<stage>`. Top-level `payload` holds only initial `--payload` inputs, `resume --payload` overrides, and `operator`.
   2. Each stage receives an isolated snapshot whose `payload.outputs` is filtered to its transitive `run_after` ancestors (plus itself while polling), guaranteeing 100% thread-order-independent determinism across both expressions and Python actions.
   3. Accidental top-level reads (`payload.approved`) of keys produced by an ancestor fail loudly in both `dry_run` and runtime with an exact `payload.outputs.<stage>.<key>` suggestion, and `polling_policy.condition` must reference `payload.outputs.<self>` rather than top-level keys.
 
@@ -58,6 +59,7 @@ Python threads cannot be forcibly killed from user space. When `timeout_seconds`
 - If `retry_policy` has remaining attempts, the engine waits for the backoff interval and checks whether the timed-out thread finished during the backoff. If it is still running when the backoff ends, the engine **does not start a concurrent retry** (preventing overlapping side effects) and fails with an explicit `"not retried"` note.
 - Before invoking `rollback_action`, the engine waits up to one additional `timeout_seconds` window for any in-flight worker thread to exit; if the worker is still alive, rollback is skipped with an explicit warning in the stamp message.
 - A polling tick is additionally bounded by what is left of `polling_policy.timeout_seconds`, so a hung tick cannot outlive the polling budget even when the stage sets no `timeout_seconds`. Running out of polling budget *during* a tick is treated like running out *between* ticks: the stage yields (exit `5`, no rollback) and `resume` polls again. Only a `stage.timeout_seconds` expiry is a hard failure with rollback.
+- On a `subagent_action`, stage-level `timeout_seconds` bounds the subagent via `with_budget(..., max_seconds=...)` (falling back to `asyncio.wait_for`) inside `run_<id>.py`, or via a bounded daemon worker thread when running in-process through `subagent_executor`.
 
 ### Secret Redaction (`secret_keys`)
 
@@ -65,13 +67,42 @@ Listing key names in top-level `secret_keys` (e.g., `secret_keys: [api_token, db
 - **Key matching at any depth**: Both `payload.api_token` and `payload.outputs.<stage>.api_token` are replaced with `<redacted>`.
 - **Substring scrubbing**: Non-empty string values stored under a secret key are also scrubbed if interpolated into other payload strings, stamp messages, console progress lines, gate `Instructions`, `status` (including `--verbose`), `dry_run`, or `visualizer.html`.
 - **Opaque derived values**: If an action derives a new opaque secret (such as a hash or a server-minted session token) and returns it under a different key name, include that key name in `secret_keys` as well.
+- **Subagent isolation (`subagent_action`)**: `compile()` rejects any `subagent_action.prompt` or `context_files` expression that references a `secret_keys` field name (or performs opaque dynamic `payload[...]` / `string(payload)` access when `secret_keys` is set), and at runtime rendered prompts and error messages are redacted before leaving Lightflow.
 - **On-disk persistence**: `passport.json` retains the unredacted values so downstream stages can read them on `resume`. On POSIX, the state directory is created with mode `0700` (on Windows, rely on a user-private directory and avoid pointing `LIGHTFLOW_STATE_DIR` at a shared folder when using `secret_keys`).
+
+### Subagent Dispatch Protocol, Receipts & `subagent_executor`
+
+| `toolset` | Meaning | `context_files` Delivery | Antigravity / Jetski (`run_workflow`) | Claude Code (`Agent`) | Codex (`spawn_agent`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `READ_WRITE` *(default)* | Full edit/shell tools | Resolved absolute file paths | `type_name="self"` | Full tools | Default agent |
+| `READ_ONLY` | Read-only tools (no edits/shell) | Resolved absolute file paths | `type_name="research"` (auto-falls back to `"research-google"` on Google-internal Jetski; never downgrades to `"self"`) | `Explore` / read-only tools | `explorer` / read-only |
+| `NONE` | Pure reasoning (prompt-enforced no tools) | UTF-8 text pre-validated & inlined in prompt (<= 128 KiB total) | Read-only subagent (`"research"` / `"research-google"`) with explicit prompt constraint forbidding tool calls | No tool calls (inline `context_files`) | No tool calls (inline `context_files`) |
+
+- **JSON Schema validation (`json_schema`)**: Both `operator_action` and `subagent_action` validate against full JSON Schema Draft 7 when `jsonschema` is installed. In zero-dependency stdlib-fallback mode, Lightflow enforces `type` (string or union list), `const`, `enum`, `minimum`, `maximum`, `minLength`, `maxLength`, `required`, `properties` (including nested objects), `additionalProperties` (bool or schema), `items`, `minItems`, and `maxItems`. On `subagent_action` completion, `resume` prints a compact secret-redacted `Output:` preview (capped at 600 chars) to `stdout`.
+
+- **Dispatch bundle location (`$LIGHTFLOW_DISPATCH_DIR`)**: Bundles are written to `<LIGHTFLOW_DISPATCH_DIR>/<state_dir_hash>/dNNNN/` (defaulting to `/tmp/lightflow_dispatch_<uid>` on POSIX or `%TEMP%\lightflow_dispatch_<user>` on Windows, mode `0700`). Each batch directory holds `dispatch_<id>.json` and `run_<id>.py` (SHA-256-pinned to the manifest). Existing bundles are never overwritten in place; coalesced batches mint a fresh monotonic `dNNNN`.
+- **Receipt JSON schema (`result_<stage>.json`)**: External runners write one atomic JSON file per completed or failed stage into `<batch_dir>/result_<stage>.json`:
+
+  ```json
+  {
+    "stage_name": "security_review",
+    "dispatch_id": "d0001",
+    "status": "COMPLETED",
+    "output": {"risk_level": "LOW", "summary": "SQL parameterized."},
+    "error": "",
+    "conversation_ids": [],
+    "elapsed_seconds": 12.4
+  }
+  ```
+
+  Set `"status": "FAILED"` and a non-empty `"error"` string to report a failure (which triggers `rollback_action` if configured).
+- **In-process Python `subagent_executor`**: Pass a synchronous callable `(SubagentDispatchRequest) -> dict[str, Any]` to `LightflowRunnerCLI(subagent_executor=fn)` or `LightflowEngine(..., subagent_executor=fn)` to execute `subagent_action` stages in-process (ideal for unit tests and embedded Python applications). Note that `subagent_executor` receives the raw evaluated `SubagentDispatchRequest` (`prompt`, resolved `context_files` paths, `toolset`, `json_schema`, `model`, `workspace`, `inherit_context`); unlike the generated `run_<id>.py` runner, custom Python executors are responsible for reading/inlining `req.context_files` and enforcing `req.toolset` / `req.model` / `req.inherit_context` (Lightflow still validates the returned dict against `req.json_schema` and enforces stage `timeout_seconds`). See [`examples/subagent_review_pipeline/`](../examples/subagent_review_pipeline/README.md).
 
 ---
 
 ## 2. CEL-Lite Expression Reference
 
-`run_if`, `polling_policy.condition`, `polling_policy.waiting_instructions`, and `operator_action.instructions` use a safe, pure-Python AST evaluator supporting a subset of [Common Expression Language (CEL)](https://cel.dev) syntax (no `eval()` or native C/Go dependencies).
+`run_if`, `polling_policy.condition`, `polling_policy.waiting_instructions`, `operator_action.instructions`, `subagent_action.prompt`, and `subagent_action.context_files` use a safe, pure-Python AST evaluator supporting a subset of [Common Expression Language (CEL)](https://cel.dev) syntax (no `eval()` or native C/Go dependencies).
 
 - **Logical & Comparison Operators**: `&&` (or `and`), `||` (or `or`), `!` (or `not`), `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, ternary `cond ? a : b`
 - **Arithmetic & String Concatenation**: `+` (auto-coerces primitives when concatenated onto a string), `-`, `*`, `/`, `%` (numeric modulo only)
@@ -105,9 +136,13 @@ stateDiagram-v2
     PENDING --> COMPLETED: action returned
     PENDING --> FAILED: action raised (retries exhausted)
     PENDING --> PAUSED: operator_action reached (exit 2)
+    Unstamped --> DISPATCHED: subagent_action handed off (exit 6)
+    DISPATCHED --> COMPLETED: receipt or --stage --payload ingested
+    DISPATCHED --> FAILED: failed receipt, --status=FAILED, or bad on-disk receipt schema
+    FAILED --> COMPLETED: subagent manual recovery (--stage --payload; clears rollback keys)
     Unstamped --> SKIPPED: run_if false / upstream skipped
     Unstamped --> FAILED: upstream failed (ALL_SUCCESS)
-    PAUSED --> COMPLETED: resume --resolution=APPROVE
+    PAUSED --> COMPLETED: resume --resolution=APPROVE (auto-sets approved=true)
     PAUSED --> FAILED: resume --resolution=REJECT
     FAILED --> PENDING: start/resume re-arms subgraph
     COMPLETED --> [*]
@@ -120,6 +155,7 @@ stateDiagram-v2
 3. **Selective Subgraph Re-Arming**: Running `lightflow resume --log_id=<id>` appends a fresh `PENDING` stamp to failed stages and their collateral dependents—re-running only the broken subgraph while preserving completed upstream stages. Pass `--stage=<name> --cascade=false` to re-arm a single failed stage without re-arming its downstream dependents.
 4. **Automatic `ALL_DONE` Cleanup Re-Arming**: If an `ALL_DONE` cleanup stage already ran because an upstream stage failed or a gate was rejected, re-arming that failure or re-opening the rejected gate automatically re-arms the `ALL_DONE` stage (`↻ cleanup re-armed …`) and any completed stages downstream of it so cleanup and post-cleanup stages run again at the true end of the workflow.
 5. **Interrupted In-Flight Stages (At-Least-Once Semantics)**: If a process is killed while a stage is actively executing (`PENDING`), `status` reports it as `interrupted` (`INCOMPLETE`) and `resume` prints a warning (`⚠️ Stage '<name>' was interrupted mid-run and will be executed again; make sure it is idempotent.`) before re-executing it.
+6. **Manual `--stage` Validation vs. Receipt Ingestion**: Supplying invalid JSON or a schema-failing `--payload` manually via `resume --stage=<subagent> --payload=...` rejects the CLI call (`exit 1`) and leaves the stage `DISPATCHED` so you can fix and retry, whereas a malformed on-disk `result_<stage>.json` receipt stamps the stage `FAILED` (triggering `rollback_action` if configured).
 
 ---
 
@@ -137,11 +173,18 @@ lightflow dry_run --lightflow=<dir_or_manifest> [--payload='{...}'] [--max_concu
 lightflow start --lightflow=<dir_or_manifest> --log_id=<id> [--payload='{...}'] [--max_poll_wait_seconds=<N>] [--max_concurrency=<1..64>] [--force]
 
 # Resolve a paused operator_action gate (--lightflow is remembered from start;
+# --resolution=APPROVE automatically records approved=true in payload.outputs.<gate>,
+# so gates whose json_schema only requires approved need no --payload;
 # --resolution and --comment require --stage and are refused without it)
 lightflow resume --log_id=<id> --stage=<gate> --resolution=APPROVE [--payload='{...}'] [--max_concurrency=<1..64>]
 lightflow resume --log_id=<id> --stage=<gate> --resolution=REJECT [--comment="..."] [--max_concurrency=<1..64>]
 
-# Retry failed stages or re-probe waiting polling stages without repeating completed upstream stages
+# Submit a dispatched (or failed) subagent_action stage manually, report failure,
+# or call bare `lightflow resume --log_id=<id>` to auto-ingest result_<stage>.json receipts
+lightflow resume --log_id=<id> --stage=<subagent_stage> --payload='{...}'
+lightflow resume --log_id=<id> --stage=<subagent_stage> --status=FAILED --error='reason'
+
+# Retry failed stages, ingest subagent receipts, or re-probe waiting polling stages without repeating completed upstream stages
 lightflow resume --log_id=<id> [--payload='{...}'] [--max_poll_wait_seconds=<N>] [--max_concurrency=<1..64>]
 
 # Inspect run status (exits with the run's own status code; --verbose adds payload, sequential provenance, stamps, Mermaid)
@@ -156,7 +199,7 @@ lightflow visualize --log_id=<id> [--output=/tmp/viz.html]
 # Print a static Mermaid flowchart of the workflow DAG
 lightflow render --lightflow=<dir_or_manifest>
 
-# Delete saved state for a run (leaves external workflow artifacts untouched)
+# Delete saved state and local subagent dispatch bundles for a run (leaves external workflow artifacts untouched)
 lightflow cleanup --log_id=<id>
 ```
 
@@ -167,16 +210,17 @@ Both `start`/`resume` and `status` exit with the code corresponding to the run's
 | Exit Code | Meaning | Next Step |
 | :---: | :--- | :--- |
 | `0` | Workflow completed (or was already completed). | Done. |
-| `1` | Stage failure, rejected gate (`🛑`), interrupted stage, compile error, or invalid gate payload. | Inspect `lightflow status`, fix the cause, and run `lightflow resume`. |
-| `2` | Suspended at one or more `operator_action` gates awaiting human/agent input. | Follow the printed `Instructions` and run the printed `lightflow resume --stage=<name> --resolution=APPROVE ...` command. |
+| `1` | Stage failure, rejected gate (`🛑`), interrupted stage, compile error, or invalid gate/subagent payload. | Inspect `lightflow status`, fix the cause, and run `lightflow resume`. |
+| `2` | Suspended at one or more `operator_action` gates awaiting human/main-agent input. | Follow the printed `Instructions` and run the printed `lightflow resume --stage=<name> --resolution=APPROVE ...` command. |
 | `3` | No saved state found for `--log_id` (`status`, `resume`). | Check `lightflow list` or start a new run with `lightflow start`. |
 | `4` | Another process currently holds the run's advisory lock. | Wait for the active process to finish, then check `lightflow status`. |
 | `5` | Waiting: a `polling_policy` stage yielded (timeout, `--max_poll_wait_seconds`, or `max_attempts`) before its condition was met. | Follow any printed `Instructions:`, then run `lightflow resume --log_id=<id>` once the condition holds (add `--max_poll_wait_seconds=0` to probe once). |
+| `6` | Dispatched: one or more `subagent_action` stages were handed off (`dispatch_<id>.json` + `run_<id>.py`). Precedence: `1 > 6 > 2 > 5`. | Execute the printed `run_workflow(ScriptPath=...)` script (or spawn isolated subagents and write `result_<stage>.json` / pass `--stage=<subagent> --payload='{...}'` or `--status=FAILED --error='...'`), then run `lightflow resume --log_id=<id>`. |
 
 ### Actionable `dry_run` Diagnostics
 
-If a Python action function accepts `dry_run: bool = False` in its signature, `lightflow dry_run` invokes it with `dry_run=True` so downstream expressions and gate instructions can be previewed with simulated data. At the end of a preview, `dry_run` prints:
-- A `Summary:` line (`N simulated, M not simulated`, plus gates, skipped, deferred, and would-fail counts).
+If a Python action function accepts `dry_run: bool = False` in its signature, `lightflow dry_run` invokes it with `dry_run=True` so downstream expressions, `operator_action.instructions`, `subagent_action.prompt`, and `subagent_action.context_files` can be previewed with simulated data (both `operator_action` and `subagent_action` synthesize mock outputs from their `json_schema`, and `subagent_action` warns on ephemeral `workspace: branch|share` or `inherit_context: true` with `secret_keys`). At the end of a preview, `dry_run` prints:
+- A `Summary:` line (`N simulated, M not simulated`, plus gates, subagent stages, skipped, deferred, and would-fail counts).
 - A copy-pasteable `💡 --payload='{...}'` seed hint when `run_if` branches read top-level keys that were not supplied.
 - Any `stage→action` pairs whose Python functions do not yet accept `dry_run: bool = False`.
 

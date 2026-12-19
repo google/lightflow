@@ -18,10 +18,10 @@ lightflow dry_run --lightflow=lightflow.yaml
 #    and optional --max_concurrency=<1..64> on parallel manifests)
 lightflow start --lightflow=lightflow.yaml --log_id=my_run --payload='{}'
 
-# 3. Check status (exit 0 done, 1 failed, 2 paused, 3 no state, 4 running, 5 waiting on a poll;
-#    prints Passport path + per-stage lines with failure/pending progress messages;
-#    add --verbose for payload, sequential-mode per-key provenance + Mermaid). --lightflow is
-#    optional for runs started by this version. `lightflow list` shows all runs.
+# 3. Check status (exit 0 done, 1 failed, 2 paused, 3 no state, 4 running, 5 waiting on a poll,
+#    6 dispatched subagent stage(s); prints Passport path + per-stage lines with failure/pending progress
+#    messages; add --verbose for payload, sequential-mode per-key provenance + Mermaid). --lightflow
+#    is optional for runs started by this version. `lightflow list` shows all runs.
 lightflow status --log_id=my_run
 
 # 4. Resume paused gate after user approval (--resolution=APPROVE sets
@@ -29,6 +29,12 @@ lightflow status --log_id=my_run
 #    json_schema requires; --lightflow optional as for status)
 lightflow resume --log_id=my_run \
   --stage=approve --resolution=APPROVE --payload='{}'
+
+# 5. Resume after writing result_<stage>.json receipts (exit 6), submit one
+#    subagent_action stage manually, or report a subagent failure
+lightflow resume --log_id=my_run
+lightflow resume --log_id=my_run --stage=<subagent_stage> --payload='{...}'
+lightflow resume --log_id=my_run --stage=<subagent_stage> --status=FAILED --error='reason'
 ```
 
 ## Guardrail Rules for Agents
@@ -45,6 +51,27 @@ lightflow resume --log_id=my_run \
     (`SUSPENDED`), follow the stage's `instructions`, then `resume` with a
     payload matching its `json_schema`. The resume stamp records who decided and
     from which session.
+-   **Execute `subagent_action` dispatches autonomously (`exit 6`)**: Exit `6`
+    (`DISPATCHED`) is **not** a human gate — do **not** pause for human
+    approval. Follow the printed handoff:
+    -   In **Antigravity (`agy`) / `run_workflow` hosts**: invoke
+        `run_workflow(ScriptPath=".../run_<id>.py", ...)` directly (never run
+        `run_<id>.py` with `python3`), wait for it to finish, then run bare
+        `lightflow resume --log_id=<id>`.
+    -   In **Claude Code (`Agent`) / Codex (`spawn_agent`) / other subagent
+        hosts**: read `dispatch_<id>.json`, spawn an isolated subagent per stage
+        honoring `toolset` (`READ_WRITE` default; `READ_ONLY` -> `Explore` /
+        `explorer`; `NONE` -> no tools, inlining pre-validated `context_files`),
+        `context_files`, `workspace` (Claude Code `isolation="worktree"` for
+        `branch`; `branch`/`share` are ephemeral), `model`, and
+        `inherit_context`, write atomic `<batch_dir>/result_<stage>.json`
+        receipts (`{"stage_name": "...", "dispatch_id": "...", "status":
+        "COMPLETED", "output": {...}}` or `"status": "FAILED", "error": "..."`),
+        and run bare `lightflow resume --log_id=<id>`.
+    -   If your host has no subagent primitive (or for a single stage), run the
+        task honoring the declared `toolset` and submit via
+        `lightflow resume --log_id=<id> --stage=<name> --payload='{...}'` (or
+        `--status=FAILED --error='...'`).
 -   **Prefer `resume` over `start --force` after failures**: Lightflow's
     append-only `Passport` preserves completed stages so side effects are never
     duplicated. Fix the failing action and call `resume`.

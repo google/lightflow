@@ -170,11 +170,91 @@ class StampStatus(enum.IntEnum):
     return cls.STATUS_UNSPECIFIED
 
 
+class SubagentToolset(enum.IntEnum):
+  """Capability boundary for a subagent_action's toolset."""
+
+  TOOLSET_UNSPECIFIED = 0
+  READ_WRITE = 1
+  READ_ONLY = 2
+  NONE = 3
+
+  @classmethod
+  def Name(cls, val: int | str) -> str:  # pylint: disable=invalid-name
+    if isinstance(val, str):
+      return val.upper()
+    return cls(val).name
+
+  @classmethod
+  def from_value(cls, val: Any) -> SubagentToolset:
+    if isinstance(val, SubagentToolset):
+      return val
+    if val is None or (isinstance(val, str) and not val.strip()):
+      return cls.TOOLSET_UNSPECIFIED
+    if isinstance(val, int) and not isinstance(val, bool):
+      try:
+        return cls(val)
+      except ValueError as e:
+        raise ValueError(
+            f"Unknown subagent_action.toolset {val!r}; expected one of"
+            f" {', '.join(m for m in cls.__members__ if m != 'TOOLSET_UNSPECIFIED')}."
+        ) from e
+    if isinstance(val, str):
+      norm = val.strip().upper()
+      if norm in cls.__members__:
+        return cls[norm]
+      if norm.isdigit():
+        return cls.from_value(int(norm))
+    raise ValueError(
+        f"Unknown subagent_action.toolset {val!r}; expected one of"
+        f" {', '.join(m for m in cls.__members__ if m != 'TOOLSET_UNSPECIFIED')}."
+    )
+
+
+class SubagentWorkspace(enum.IntEnum):
+  """Workspace isolation mode for a subagent_action."""
+
+  WORKSPACE_MODE_UNSPECIFIED = 0
+  INHERIT = 1
+  BRANCH = 2
+  SHARE = 3
+
+  @classmethod
+  def Name(cls, val: int | str) -> str:  # pylint: disable=invalid-name
+    if isinstance(val, str):
+      return val.upper()
+    return cls(val).name
+
+  @classmethod
+  def from_value(cls, val: Any) -> SubagentWorkspace:
+    if isinstance(val, SubagentWorkspace):
+      return val
+    if val is None or (isinstance(val, str) and not val.strip()):
+      return cls.WORKSPACE_MODE_UNSPECIFIED
+    if isinstance(val, int) and not isinstance(val, bool):
+      try:
+        return cls(val)
+      except ValueError as e:
+        raise ValueError(
+            f"Unknown subagent_action.workspace {val!r}; expected one of"
+            f" {', '.join(m for m in cls.__members__ if m != 'WORKSPACE_MODE_UNSPECIFIED')}."
+        ) from e
+    if isinstance(val, str):
+      norm = val.strip().upper()
+      if norm in cls.__members__:
+        return cls[norm]
+      if norm.isdigit():
+        return cls.from_value(int(norm))
+    raise ValueError(
+        f"Unknown subagent_action.workspace {val!r}; expected one of"
+        f" {', '.join(m for m in cls.__members__ if m != 'WORKSPACE_MODE_UNSPECIFIED')}."
+    )
+
+
 class StampReason(enum.IntEnum):
   """Why a stamp was written when it represents a control-flow transition.
 
   Valid StampStatus pairings: REJECTED/UPSTREAM_FAILED/POLL_YIELD pair with
-  FAILED; REARMED/POLL_RESUME pair with PENDING.
+  FAILED; REARMED/POLL_RESUME/SUBAGENT_DISPATCH pair with PENDING.
   """
 
   REASON_UNSPECIFIED = 0
@@ -183,6 +263,9 @@ class StampReason(enum.IntEnum):
   POLL_YIELD = 3  # FAILED: a polling stage yielded control back
   REARMED = 4  # PENDING: re-armed for retry/cascade (outputs stale)
   POLL_RESUME = 5  # PENDING: queued to continue a yielded poll
+  SUBAGENT_DISPATCH = (
+      6  # PENDING: dispatched to external subagent runner (exit 6)
+  )
 
   @classmethod
   def Name(cls, val: int | str) -> str:  # pylint: disable=invalid-name
@@ -362,6 +445,134 @@ class OperatorAction:
 
 
 @dataclass
+class SubagentAction:
+  """Dispatches an isolated subagent with controlled context, files, and toolset."""
+
+  Toolset = SubagentToolset  # Class-level alias for Protobuf compatibility
+  TOOLSET_UNSPECIFIED = SubagentToolset.TOOLSET_UNSPECIFIED
+  READ_WRITE = SubagentToolset.READ_WRITE
+  READ_ONLY = SubagentToolset.READ_ONLY
+  NONE = SubagentToolset.NONE
+
+  WorkspaceMode = (
+      SubagentWorkspace  # Class-level alias for Protobuf compatibility
+  )
+  WORKSPACE_MODE_UNSPECIFIED = SubagentWorkspace.WORKSPACE_MODE_UNSPECIFIED
+  INHERIT = SubagentWorkspace.INHERIT
+  BRANCH = SubagentWorkspace.BRANCH
+  SHARE = SubagentWorkspace.SHARE
+
+  prompt: str = ""
+  json_schema: str = ""
+  context_files: list[str] = field(default_factory=list)
+  toolset: SubagentToolset = SubagentToolset.TOOLSET_UNSPECIFIED
+  role: str = ""
+  subagent_type: str = ""
+  workspace: SubagentWorkspace = SubagentWorkspace.WORKSPACE_MODE_UNSPECIFIED
+  model: str = ""
+  inherit_context: bool = False
+
+  def HasField(self, name: str) -> bool:  # pylint: disable=invalid-name
+    if name == "toolset":
+      return self.toolset != SubagentToolset.TOOLSET_UNSPECIFIED
+    if name == "workspace":
+      return self.workspace != SubagentWorkspace.WORKSPACE_MODE_UNSPECIFIED
+    if name == "inherit_context":
+      return bool(self.inherit_context)
+    val = getattr(self, name, None)
+    return bool(val)
+
+  def to_dict(self) -> dict[str, Any]:
+    res: dict[str, Any] = {}
+    if self.prompt:
+      res["prompt"] = self.prompt
+    if self.json_schema:
+      res["json_schema"] = self.json_schema
+    if self.context_files:
+      res["context_files"] = list(self.context_files)
+    if self.toolset != SubagentToolset.TOOLSET_UNSPECIFIED:
+      res["toolset"] = SubagentToolset.Name(self.toolset)
+    if self.role:
+      res["role"] = self.role
+    if self.subagent_type:
+      res["subagent_type"] = self.subagent_type
+    if self.workspace != SubagentWorkspace.WORKSPACE_MODE_UNSPECIFIED:
+      res["workspace"] = SubagentWorkspace.Name(self.workspace)
+    if self.model:
+      res["model"] = self.model
+    if self.inherit_context:
+      res["inherit_context"] = True
+    return res
+
+  @classmethod
+  def from_dict(cls, data: dict[str, Any]) -> SubagentAction:
+    if not data:
+      return cls()
+    if not isinstance(data, dict):
+      raise ValueError(
+          f"SubagentAction must be a mapping, got {type(data).__name__}."
+      )
+    _reject_unknown_keys(
+        data,
+        {
+            "prompt",
+            "json_schema",
+            "context_files",
+            "toolset",
+            "role",
+            "subagent_type",
+            "workspace",
+            "model",
+            "inherit_context",
+        },
+        "SubagentAction",
+    )
+    schema_val = data.get("json_schema", "")
+    if isinstance(schema_val, dict):
+      schema_val = json.dumps(schema_val)
+    raw_files = data.get("context_files")
+    if raw_files is None:
+      context_files: list[str] = []
+    elif isinstance(raw_files, str):
+      context_files = [raw_files]
+    elif isinstance(raw_files, list):
+      context_files = []
+      for idx, item in enumerate(raw_files):
+        if not isinstance(item, str):
+          raise ValueError(
+              f"SubagentAction.context_files[{idx}] must be an expression"
+              f" string, got {type(item).__name__} ({item!r})."
+          )
+        context_files.append(item)
+    else:
+      raise ValueError(
+          "SubagentAction.context_files must be a list of expression strings,"
+          f" got {type(raw_files).__name__}."
+      )
+    raw_inherit = data.get("inherit_context", False)
+    if not isinstance(raw_inherit, bool):
+      raise ValueError(
+          "SubagentAction.inherit_context must be a boolean, got"
+          f" {raw_inherit!r}."
+      )
+    return cls(
+        prompt=str(data.get("prompt") or ""),
+        json_schema=str(schema_val or ""),
+        context_files=context_files,
+        toolset=SubagentToolset.from_value(
+            data.get("toolset", SubagentToolset.TOOLSET_UNSPECIFIED)
+        ),
+        role=str(data.get("role") or ""),
+        subagent_type=str(data.get("subagent_type") or ""),
+        workspace=SubagentWorkspace.from_value(
+            data.get("workspace", SubagentWorkspace.WORKSPACE_MODE_UNSPECIFIED)
+        ),
+        model=str(data.get("model") or ""),
+        inherit_context=raw_inherit,
+    )
+
+
+@dataclass
 class RetryPolicy:
   """Stage retry configuration with exponential backoff."""
 
@@ -478,6 +689,7 @@ class Stage:
   run_after: list[str] = field(default_factory=list)
   python_action: Optional[PythonAction] = None
   operator_action: Optional[OperatorAction] = None
+  subagent_action: Optional[SubagentAction] = None
   run_if: str = ""
   trigger_rule: TriggerRule = TriggerRule.ALL_SUCCESS
   retry_policy: Optional[RetryPolicy] = None
@@ -490,7 +702,7 @@ class Stage:
     val = getattr(self, name, None)
     if name in ("python_action", "rollback_action"):
       return val is not None and bool(val.action_id)
-    if name == "operator_action":
+    if name in ("operator_action", "subagent_action"):
       return val is not None
     if name in ("retry_policy", "polling_policy"):
       return val is not None
@@ -508,6 +720,8 @@ class Stage:
       res["python_action"] = self.python_action.to_dict()
     if self.HasField("operator_action") and self.operator_action:
       res["operator_action"] = self.operator_action.to_dict()
+    if self.HasField("subagent_action") and self.subagent_action:
+      res["subagent_action"] = self.subagent_action.to_dict()
     if self.run_if:
       res["run_if"] = self.run_if
     if self.trigger_rule != TriggerRule.ALL_SUCCESS:
@@ -536,6 +750,7 @@ class Stage:
             "run_after",
             "python_action",
             "operator_action",
+            "subagent_action",
             "run_if",
             "trigger_rule",
             "retry_policy",
@@ -554,6 +769,12 @@ class Stage:
 
     py_act = data.get("python_action")
     op_act = data.get("operator_action")
+    sub_act = data.get("subagent_action")
+    if sub_act is not None and not isinstance(sub_act, dict):
+      raise ValueError(
+          f"Stage '{data.get('name', '<unnamed>')}': subagent_action must be a"
+          f" mapping, got {type(sub_act).__name__}."
+      )
     retry = data.get("retry_policy")
     poll = data.get("polling_policy")
     rollback = data.get("rollback_action")
@@ -574,6 +795,11 @@ class Stage:
         operator_action=(
             OperatorAction.from_dict(op_act)
             if isinstance(op_act, dict)
+            else None
+        ),
+        subagent_action=(
+            SubagentAction.from_dict(sub_act)
+            if isinstance(sub_act, dict)
             else None
         ),
         run_if=str(data.get("run_if", "")),
@@ -761,6 +987,7 @@ class Stamp:
   POLL_YIELD = StampReason.POLL_YIELD
   REARMED = StampReason.REARMED
   POLL_RESUME = StampReason.POLL_RESUME
+  SUBAGENT_DISPATCH = StampReason.SUBAGENT_DISPATCH
 
   stage_name: str = ""
   status: StampStatus = StampStatus.STATUS_UNSPECIFIED
@@ -769,6 +996,7 @@ class Stamp:
   instructions: str = ""
   resume_command: str = ""
   reason: StampReason = StampReason.REASON_UNSPECIFIED
+  dispatch_id: str = ""
 
   def to_dict(self) -> dict[str, Any]:
     res: dict[str, Any] = {
@@ -784,6 +1012,8 @@ class Stamp:
       res["resume_command"] = self.resume_command
     if self.reason:
       res["reason"] = StampReason.Name(self.reason)
+    if self.dispatch_id:
+      res["dispatch_id"] = self.dispatch_id
     return res
 
   @classmethod
@@ -801,6 +1031,9 @@ class Stamp:
         ),
         reason=StampReason.from_value(
             data.get("reason", StampReason.REASON_UNSPECIFIED)
+        ),
+        dispatch_id=str(
+            data.get("dispatch_id") or data.get("dispatchId") or ""
         ),
     )
 

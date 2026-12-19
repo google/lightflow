@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lightflow-dag"
-version = "0.9.0"
-description = "Lightweight, local-first deterministic DAG workflow engine and human-in-the-loop guardrails for AI agents."
+version = "0.9.1"
+description = "Lightweight, local-first deterministic DAG workflow engine with operator gates, parallel execution, and isolated subagent stages for AI agents."
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
@@ -17,6 +17,8 @@ keywords = [
   "workflow",
   "dag",
   "human-in-the-loop",
+  "subagents",
+  "claude-code",
   "claude",
   "antigravity"
 ]

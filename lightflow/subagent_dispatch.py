@@ -1,0 +1,1413 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Subagent dispatch bundle, runner template, and receipt I/O for Lightflow.
+
+`subagent_action` stages yield cleanly with exit code 6 (`EXIT_DISPATCHED`),
+writing one batch manifest (`dispatch_<id>.json`) and a self-contained
+`run_workflow` script (`run_<id>.py`) under a private local directory. The host
+agent executes the isolated subagent(s) with controlled context, optional
+`context_files`, and a portable `toolset` boundary, writes atomic
+`result_<stage>.json` receipts (or uses `resume --stage=<x> --payload=...`),
+and runs bare `resume` to auto-ingest results and continue the DAG.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+import getpass
+import hashlib
+import hmac
+import importlib.resources
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import stat
+import tempfile
+import time
+from typing import Any, Callable, Optional, Sequence
+
+from . import cel_lite
+
+VALID_SUBAGENT_WORKSPACES = frozenset({"", "inherit", "branch", "share"})
+VALID_TOOLSETS = frozenset({"READ_WRITE", "READ_ONLY", "NONE"})
+
+
+def default_json_schema() -> dict[str, Any]:
+  """Returns a fresh copy of the default subagent JSON object schema."""
+  return {"type": "object"}
+
+
+_DEFAULT_READ_ONLY_TYPE_NAME = "research"
+
+_DISPATCH_ID_RE = re.compile(r"^d([0-9]+)$")
+_STAGE_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+
+_MAX_RECEIPT_BYTES = 4 * 1024 * 1024
+_MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+_MAX_INLINE_CONTEXT_BYTES = 128 * 1024
+_MAX_RUNNER_SCRIPT_BYTES = 900 * 1024
+_WINDOWS_SHARE_RETRY_ATTEMPTS = 8
+_WINDOWS_SHARE_RETRY_BASE_SECONDS = 0.01
+
+
+@dataclasses.dataclass(frozen=True)
+class SubagentDispatchRequest:
+  """Evaluated dispatch specification for one `subagent_action` stage.
+
+  Attributes:
+    stage_name: DAG stage name.
+    prompt: Rendered non-empty task prompt (already redacted).
+    json_schema: Parsed JSON object schema validating the subagent's output.
+    context_files: Verified absolute file paths passed to the subagent.
+    toolset: Capability boundary (`"READ_WRITE"`, `"READ_ONLY"`, or `"NONE"`).
+    role: Optional short UI label (defaults to `stage_name` at runtime).
+    subagent_type: Optional host-specific subagent type override.
+    workspace: Workspace mode (`"inherit"`, `"branch"`, or `"share"`).
+    model: Optional model tier hint (empty string uses host default).
+    inherit_context: Whether to pass recent parent conversation turns.
+    timeout_seconds: Optional per-stage timeout in seconds (0 = host default).
+  """
+
+  stage_name: str
+  prompt: str
+  json_schema: dict[str, Any]
+  context_files: tuple[str, ...] = ()
+  toolset: str = "READ_WRITE"
+  role: str = ""
+  subagent_type: str = ""
+  workspace: str = "inherit"
+  model: str = ""
+  inherit_context: bool = False
+  timeout_seconds: int = 0
+
+  def resolved_type_name(self) -> str:
+    """Maps `subagent_type` / `toolset` to a `run_workflow` `type_name`."""
+    if self.subagent_type:
+      return self.subagent_type
+    if self.toolset in ("READ_ONLY", "NONE"):
+      return _DEFAULT_READ_ONLY_TYPE_NAME
+    return "self"
+
+  def to_manifest_entry(self) -> dict[str, Any]:
+    """Serializes this request for `dispatch_<id>.json`."""
+    return {
+        "stage_name": self.stage_name,
+        "prompt": self.prompt,
+        "json_schema": self.json_schema,
+        "context_files": list(self.context_files),
+        "toolset": self.toolset,
+        "role": self.role,
+        "subagent_type": self.subagent_type,
+        "run_workflow_type_name": self.resolved_type_name(),
+        "workspace": self.workspace or "inherit",
+        "model": self.model,
+        "inherit_context": self.inherit_context,
+        "timeout_seconds": self.timeout_seconds,
+    }
+
+
+@dataclasses.dataclass(frozen=True)
+class SubagentDispatchBundle:
+  """On-disk artifacts emitted for one exit-6 subagent dispatch batch.
+
+  Attributes:
+    dispatch_id: Monotonic batch ID (`dNNNN`).
+    batch_dir: Private directory holding manifest, runner script, and receipts.
+    manifest_path: Path to `dispatch_<id>.json`.
+    runner_script_path: Path to `run_<id>.py` for `run_workflow`.
+    manifest_sha256: Hex SHA-256 digest of `dispatch_<id>.json`.
+    stage_names: Ordered stage names included in this dispatch batch.
+  """
+
+  dispatch_id: str
+  batch_dir: str
+  manifest_path: str
+  runner_script_path: str
+  manifest_sha256: str
+  stage_names: tuple[str, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class SubagentDispatchReceipt:
+  """Parsed per-stage `result_<stage>.json` receipt written by a runner.
+
+  Attributes:
+    dispatch_id: Batch ID (`dNNNN`) this receipt belongs to.
+    stage_name: Stage name this receipt resolves.
+    status: `"COMPLETED"` or `"FAILED"`.
+    output: Parsed JSON object returned by the subagent when `COMPLETED`.
+    error: Error summary when `FAILED`.
+    conversation_ids: Subagent conversation IDs for audit logging.
+    elapsed_seconds: Optional execution duration in seconds.
+  """
+
+  dispatch_id: str
+  stage_name: str
+  status: str
+  output: Any = None
+  error: str = ""
+  conversation_ids: tuple[str, ...] = ()
+  elapsed_seconds: Optional[float] = None
+
+
+def _retry_on_windows_sharing(func: Callable[..., Any], *args: Any) -> Any:
+  """Retries transient Windows sharing/access errors on atomic replace."""
+  for attempt in range(_WINDOWS_SHARE_RETRY_ATTEMPTS):
+    try:
+      return func(*args)
+    except PermissionError:
+      if os.name != "nt" or attempt + 1 >= _WINDOWS_SHARE_RETRY_ATTEMPTS:
+        raise
+      time.sleep(_WINDOWS_SHARE_RETRY_BASE_SECONDS * (attempt + 1))
+
+
+def validate_stage_name(stage_name: str) -> None:
+  """Ensures `stage_name` is safe for filenames and receipt paths."""
+  if not isinstance(stage_name, str) or not _STAGE_NAME_RE.match(stage_name):
+    raise cel_lite.EngineError(
+        f"Invalid subagent stage name {stage_name!r}; must match"
+        f" {_STAGE_NAME_RE.pattern}."
+    )
+
+
+def _validate_dispatch_id(dispatch_id: str) -> None:
+  """Ensures `dispatch_id` matches `dNNNN`."""
+  if not isinstance(dispatch_id, str) or not _DISPATCH_ID_RE.match(dispatch_id):
+    raise cel_lite.EngineError(
+        f"Invalid dispatch_id {dispatch_id!r}; expected 'dNNNN'."
+    )
+
+
+def _validate_dispatch_root_path(path: str) -> None:
+  """No-op in OSS (any local user directory is allowed)."""
+  del path
+
+
+def _ensure_private_dir(path: str) -> None:
+  """Creates or validates a private (0700), non-symlink directory."""
+  norm = path.rstrip(os.sep) or path
+  if os.path.islink(norm):
+    raise cel_lite.EngineError(f"Dispatch path {path!r} must not be a symlink.")
+  if os.path.exists(norm):
+    st = os.lstat(norm)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+      raise cel_lite.EngineError(
+          f"Dispatch path {path!r} must be a regular directory."
+      )
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+      raise cel_lite.EngineError(
+          f"Dispatch directory {path!r} is owned by another user (uid"
+          f" {st.st_uid})."
+      )
+    try:
+      os.chmod(norm, 0o700)
+    except OSError:
+      pass
+    st2 = os.lstat(norm)
+    if os.name == "posix" and (st2.st_mode & 0o022):
+      raise cel_lite.EngineError(
+          f"Dispatch directory {path!r} is group/world-writable"
+          f" (mode {oct(stat.S_IMODE(st2.st_mode))}); refusing to use it."
+      )
+    return
+  os.makedirs(norm, mode=0o700, exist_ok=True)
+  st = os.lstat(norm)
+  if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise cel_lite.EngineError(
+        f"Dispatch path {path!r} must be a regular directory."
+    )
+  if hasattr(os, "getuid") and st.st_uid != os.getuid():
+    raise cel_lite.EngineError(
+        f"Dispatch directory {path!r} is owned by another user (uid"
+        f" {st.st_uid})."
+    )
+  try:
+    os.chmod(norm, 0o700)
+  except OSError:
+    pass
+  st2 = os.lstat(norm)
+  if os.name == "posix" and (st2.st_mode & 0o022):
+    raise cel_lite.EngineError(
+        f"Dispatch directory {path!r} is group/world-writable"
+        f" (mode {oct(stat.S_IMODE(st2.st_mode))}); refusing to use it."
+    )
+
+
+def _verify_private_dir_no_create(path: str) -> bool:
+  """Returns True when `path` exists as a private non-symlink dir owned by us."""
+  norm = path.rstrip(os.sep) or path
+  try:
+    st = os.lstat(norm)
+  except FileNotFoundError:
+    return False
+  if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise cel_lite.EngineError(
+        f"Dispatch path {path!r} must be a regular non-symlink directory."
+    )
+  if hasattr(os, "getuid") and st.st_uid != os.getuid():
+    raise cel_lite.EngineError(
+        f"Dispatch directory {path!r} is owned by another user (uid"
+        f" {st.st_uid})."
+    )
+  if os.name == "posix" and (st.st_mode & 0o022):
+    raise cel_lite.EngineError(
+        f"Dispatch directory {path!r} is group/world-writable"
+        f" (mode {oct(stat.S_IMODE(st.st_mode))}); refusing to trust it."
+    )
+  return True
+
+
+def _read_private_file_bytes(path: str, max_bytes: int) -> Optional[bytes]:
+  """Reads a regular, non-symlink, same-UID file safely with a byte cap."""
+  flags = (
+      os.O_RDONLY
+      | getattr(os, "O_BINARY", 0)
+      | getattr(os, "O_NOFOLLOW", 0)
+      | getattr(os, "O_NONBLOCK", 0)
+  )
+  try:
+    fd = os.open(path, flags)
+  except FileNotFoundError:
+    return None
+  except OSError as e:
+    raise cel_lite.EngineError(
+        f"Refusing to open unsafe dispatch file {path!r}: {e}"
+    ) from e
+  try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+      raise cel_lite.EngineError(
+          f"Dispatch file {path!r} must be a regular file."
+      )
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+      raise cel_lite.EngineError(
+          f"Dispatch file {path!r} is owned by another user (uid {st.st_uid})."
+      )
+    if os.name == "posix" and (st.st_mode & 0o022):
+      raise cel_lite.EngineError(
+          f"Dispatch file {path!r} is group/world-writable"
+          f" (mode {oct(stat.S_IMODE(st.st_mode))}); refusing to trust it."
+      )
+    if st.st_size > max_bytes:
+      raise cel_lite.EngineError(
+          f"Dispatch file {path!r} exceeds maximum size of {max_bytes} bytes."
+      )
+    with os.fdopen(fd, "rb") as fh:
+      fd = -1
+      raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+      raise cel_lite.EngineError(
+          f"Dispatch file {path!r} exceeds maximum size of {max_bytes} bytes."
+      )
+    return raw
+  finally:
+    if fd >= 0:
+      os.close(fd)
+
+
+def dispatch_root_dir(*, create: bool = True) -> str:
+  """Returns the local private root directory for subagent dispatch bundles."""
+  env_dir = os.environ.get("LIGHTFLOW_DISPATCH_DIR", "").strip()
+  if env_dir:
+    root = os.path.abspath(os.path.expanduser(env_dir))
+  else:
+    if hasattr(os, "getuid"):
+      owner_tag = str(os.getuid())
+    else:
+      try:
+        raw_user = os.environ.get("USERNAME") or getpass.getuser() or "user"
+      except Exception:  # pylint: disable=broad-exception-caught
+        raw_user = "user"
+      owner_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_user) or "user"
+    root = os.path.join(
+        tempfile.gettempdir(), f"lightflow_dispatch_{owner_tag}"
+    )
+  _validate_dispatch_root_path(root)
+  if create:
+    _ensure_private_dir(root)
+  return root
+
+
+def dispatch_dir_for_run(state_dir: str, *, create_root: bool = True) -> str:
+  """Returns the dispatch directory scoped to a run's `state_dir`."""
+  root = dispatch_root_dir(create=create_root)
+  if not create_root:
+    _verify_private_dir_no_create(root)
+  digest = hashlib.sha256(
+      os.path.abspath(state_dir).encode("utf-8")
+  ).hexdigest()[:16]
+  run_dir = os.path.join(root, digest)
+  if create_root:
+    _ensure_private_dir(run_dir)
+  return run_dir
+
+
+def batch_dir_for_dispatch(dispatch_dir: str, dispatch_id: str) -> str:
+  """Returns the per-batch directory for `dispatch_id`."""
+  _validate_dispatch_id(dispatch_id)
+  return os.path.join(dispatch_dir, dispatch_id)
+
+
+def result_path_for_stage(
+    dispatch_dir: str, dispatch_id: str, stage_name: str
+) -> str:
+  """Returns the expected atomic receipt path `result_<stage>.json`."""
+  validate_stage_name(stage_name)
+  return os.path.join(
+      batch_dir_for_dispatch(dispatch_dir, dispatch_id),
+      f"result_{stage_name}.json",
+  )
+
+
+def cleanup_dispatch_dir(state_dir: str) -> bool:
+  """Deletes the local dispatch directory for `state_dir`, if present."""
+  root = dispatch_root_dir(create=False)
+  if not _verify_private_dir_no_create(root):
+    return False
+  target = dispatch_dir_for_run(state_dir, create_root=False)
+  if not _verify_private_dir_no_create(target):
+    return False
+  shutil.rmtree(target)
+  return True
+
+
+def next_dispatch_id(passport: Any) -> str:
+  """Returns the next monotonic `dNNNN` dispatch batch ID for `passport`."""
+  max_num = 0
+  for stamp in getattr(passport, "stamps", ()):
+    did = (
+        stamp.get("dispatch_id", "")
+        if isinstance(stamp, dict)
+        else getattr(stamp, "dispatch_id", "")
+    ) or ""
+    m = _DISPATCH_ID_RE.match(did)
+    if m:
+      max_num = max(max_num, int(m.group(1)))
+  return f"d{max_num + 1:04d}"
+
+
+def _is_within_root(path: str, root: str) -> bool:
+  """Returns True when `path` equals or lies beneath `root`."""
+  try:
+    return os.path.commonpath([path, root]) == root
+  except ValueError:
+    return False
+
+
+def resolve_context_files(
+    evaluated_entries: Sequence[Any],
+    *,
+    base_dir: str,
+    stage_name: str,
+    forbidden_roots: Sequence[str] = (),
+) -> tuple[str, ...]:
+  """Validates and resolves evaluated `context_files` entries to absolute paths."""
+  real_forbidden = tuple(
+      os.path.realpath(r) for r in forbidden_roots if isinstance(r, str) and r
+  )
+  resolved_paths: list[str] = []
+  seen: set[str] = set()
+  for idx, entry in enumerate(evaluated_entries):
+    if isinstance(entry, str):
+      raw_items: list[Any] = [entry]
+    elif isinstance(entry, (list, tuple)):
+      raw_items = list(entry)
+    else:
+      raise cel_lite.EngineError(
+          f"Stage '{stage_name}': context_files[{idx}] must evaluate to a file"
+          f" path string or list of strings, got {type(entry).__name__}."
+      )
+    for raw in raw_items:
+      if not isinstance(raw, str) or not raw.strip():
+        raise cel_lite.EngineError(
+            f"Stage '{stage_name}': context_files[{idx}] contains an empty or"
+            f" non-string path ({raw!r})."
+        )
+      if any(ch in raw for ch in ("\x00", "\n", "\r")):
+        raise cel_lite.EngineError(
+            f"Stage '{stage_name}': context_files[{idx}] contains a control"
+            " character (NUL/CR/LF)."
+        )
+      expanded = os.path.expanduser(raw.strip())
+      abs_path = (
+          os.path.realpath(expanded)
+          if os.path.isabs(expanded)
+          else os.path.realpath(os.path.join(base_dir, expanded))
+      )
+      parent_name = os.path.basename(os.path.dirname(abs_path))
+      file_name = os.path.basename(abs_path)
+      if any(_is_within_root(abs_path, r) for r in real_forbidden) or (
+          parent_name.startswith("lightflow_state_")
+          and file_name.startswith("passport.json")
+      ):
+        raise cel_lite.EngineError(
+            f"Stage '{stage_name}': context_files[{idx}] path {abs_path!r}"
+            " points inside a Lightflow run state directory (which may hold"
+            " unredacted secrets in passport.json)."
+        )
+      if not os.path.isfile(abs_path):
+        raise cel_lite.EngineError(
+            f"Stage '{stage_name}': context_files[{idx}] path {raw!r}"
+            f" (resolved to {abs_path!r}) does not exist or is not a regular"
+            " file."
+        )
+      if not os.access(abs_path, os.R_OK):
+        raise cel_lite.EngineError(
+            f"Stage '{stage_name}': context_files[{idx}] path {abs_path!r} is"
+            " not readable."
+        )
+      if abs_path not in seen:
+        seen.add(abs_path)
+        resolved_paths.append(abs_path)
+  return tuple(resolved_paths)
+
+
+def validate_inline_context_files(
+    paths: Sequence[str], *, stage_name: str = ""
+) -> None:
+  """Pre-validates `toolset=NONE` inline files for UTF-8 and the 128 KiB cap."""
+  prefix = f"Stage '{stage_name}': " if stage_name else ""
+  total_bytes = 0
+  flags = (
+      os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+  )
+  for path in paths:
+    try:
+      fd = os.open(path, flags)
+    except OSError as e:
+      raise cel_lite.EngineError(
+          f"{prefix}toolset=NONE context_file {path!r} could not be opened: {e}"
+      ) from e
+    try:
+      st = os.fstat(fd)
+      if not stat.S_ISREG(st.st_mode):
+        raise cel_lite.EngineError(
+            f"{prefix}toolset=NONE context_file {path!r} must be a regular"
+            " file."
+        )
+      with os.fdopen(fd, "rb") as fh:
+        fd = -1
+        data = fh.read(_MAX_INLINE_CONTEXT_BYTES - total_bytes + 1)
+    finally:
+      if fd >= 0:
+        os.close(fd)
+    total_bytes += len(data)
+    if total_bytes > _MAX_INLINE_CONTEXT_BYTES:
+      raise cel_lite.EngineError(
+          f"{prefix}toolset=NONE inline context_files exceed"
+          f" {_MAX_INLINE_CONTEXT_BYTES} bytes (at {path!r}). Use"
+          " toolset=READ_ONLY so the subagent can read files on demand."
+      )
+    try:
+      data.decode("utf-8")
+    except UnicodeDecodeError as e:
+      raise cel_lite.EngineError(
+          f"{prefix}toolset=NONE context_file {path!r} is not valid UTF-8 text."
+      ) from e
+
+
+def _atomic_write_text(path: str, content: str) -> None:
+  """Atomically writes UTF-8 text to `path` with mode 0600."""
+  parent = os.path.dirname(os.path.abspath(path))
+  _ensure_private_dir(parent)
+  fd, tmp_path = tempfile.mkstemp(
+      dir=parent, prefix=".tmp_lightflow_", suffix=".tmp"
+  )
+  try:
+    if hasattr(os, "fchmod"):
+      try:
+        os.fchmod(fd, 0o600)
+      except OSError:
+        pass
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+      fd = -1
+      fh.write(content)
+      fh.flush()
+      os.fsync(fh.fileno())
+    if not hasattr(os, "fchmod"):
+      try:
+        os.chmod(tmp_path, 0o600)
+      except OSError:
+        pass
+    _retry_on_windows_sharing(os.replace, tmp_path, path)
+  except BaseException:
+    if fd >= 0:
+      os.close(fd)
+    try:
+      os.unlink(tmp_path)
+    except OSError:
+      pass
+    raise
+
+
+def _atomic_write_json(path: str, data: dict[str, Any]) -> None:
+  """Atomically writes strict RFC-8259 JSON (`allow_nan=False`) with 0600."""
+  serialized = json.dumps(data, indent=2, sort_keys=True, allow_nan=False)
+  _atomic_write_text(path, serialized + "\n")
+
+
+_RUNNER_TEMPLATE_FILENAME = "subagent_runner_template.py"
+_CONFIG_BLOCK_RE = re.compile(
+    r"^# __LIGHTFLOW_CONFIG_START__\n.*?^# __LIGHTFLOW_CONFIG_END__$",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _load_runner_template() -> str:
+  """Loads `subagent_runner_template.py` from disk or package resources."""
+  template_path = os.path.join(
+      os.path.dirname(__file__), _RUNNER_TEMPLATE_FILENAME
+  )
+  if os.path.exists(template_path):
+    with open(template_path, "r", encoding="utf-8") as fh:
+      return fh.read()
+  pkg = __package__
+  if pkg:
+    try:
+      return (
+          importlib.resources.files(pkg)
+          .joinpath(_RUNNER_TEMPLATE_FILENAME)
+          .read_text(encoding="utf-8")
+      )
+    except (
+        FileNotFoundError,
+        ModuleNotFoundError,
+        TypeError,
+        ValueError,
+        AttributeError,
+        OSError,
+    ):
+      pass
+  raise FileNotFoundError(
+      f"Could not locate {_RUNNER_TEMPLATE_FILENAME} template."
+  )
+
+
+def active_env_note() -> str:
+  """Returns a concise env-preservation hint if custom dirs are set."""
+  custom_env = [
+      var
+      for var in ("LIGHTFLOW_STATE_DIR", "LIGHTFLOW_DISPATCH_DIR")
+      if os.environ.get(var, "").strip()
+  ]
+  if not custom_env:
+    return ""
+  return f"preserve active {' / '.join(custom_env)}"
+
+
+def format_toolset_label(toolset: str) -> str:
+  """Formats a toolset name for human-readable CLI output."""
+  return "NONE (prompt-enforced)" if toolset == "NONE" else toolset
+
+
+def _render_runner_script(
+    *,
+    manifest_path: str,
+    manifest_sha256: str,
+    batch_dir: str,
+    dispatch_id: str,
+    max_concurrency: int,
+    resume_command: str,
+) -> str:
+  """Renders `run_<id>.py` from `subagent_runner_template.py` with `repr()`."""
+  template = _load_runner_template()
+  config_block = "\n".join([
+      f"MANIFEST_PATH = {manifest_path!r}",
+      f"MANIFEST_SHA256 = {manifest_sha256!r}",
+      f"BATCH_DIR = {batch_dir!r}",
+      f"DISPATCH_ID = {dispatch_id!r}",
+      f"MAX_CONCURRENCY = {int(max_concurrency)!r}",
+      f"RESUME_COMMAND = {resume_command!r}",
+      f"ENV_NOTE = {active_env_note()!r}",
+  ])
+  rendered, replacements = _CONFIG_BLOCK_RE.subn(
+      lambda _: config_block, template
+  )
+  if replacements != 1:
+    raise RuntimeError(
+        f"Expected exactly 1 config block in {_RUNNER_TEMPLATE_FILENAME},"
+        f" found {replacements}."
+    )
+  return rendered.rstrip() + "\n\nawait _run_batch()\n"
+
+
+def load_requests_from_manifest(
+    manifest_path: str, stage_names: Sequence[str]
+) -> Optional[list[SubagentDispatchRequest]]:
+  """Rebuilds `SubagentDispatchRequest` objects safely from a manifest file."""
+  try:
+    raw = _read_private_file_bytes(manifest_path, _MAX_MANIFEST_BYTES)
+  except cel_lite.EngineError:
+    return None
+  if raw is None:
+    return None
+  try:
+    data = json.loads(raw.decode("utf-8"))
+  except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+    return None
+  raw_stages = data.get("stages")
+  if not isinstance(raw_stages, list):
+    return None
+  by_name = {
+      st.get("stage_name"): st
+      for st in raw_stages
+      if isinstance(st, dict) and isinstance(st.get("stage_name"), str)
+  }
+  reqs: list[SubagentDispatchRequest] = []
+  for s_name in stage_names:
+    st = by_name.get(s_name)
+    if st is None:
+      return None
+    reqs.append(
+        SubagentDispatchRequest(
+            stage_name=s_name,
+            prompt=str(st.get("prompt", "")),
+            json_schema=(
+                st.get("json_schema")
+                if isinstance(st.get("json_schema"), dict)
+                else default_json_schema()
+            ),
+            context_files=tuple(str(p) for p in st.get("context_files") or ()),
+            toolset=str(st.get("toolset") or "READ_WRITE"),
+            role=str(st.get("role") or ""),
+            subagent_type=str(st.get("subagent_type") or ""),
+            workspace=str(st.get("workspace") or "inherit"),
+            model=str(st.get("model") or ""),
+            inherit_context=bool(st.get("inherit_context", False)),
+            timeout_seconds=int(st.get("timeout_seconds") or 0),
+        )
+    )
+  return reqs
+
+
+def _find_uncompleted_extra_stages(
+    dispatch_dir: str,
+    dispatch_id: str,
+    bundle_stages: Sequence[str],
+    expected_stage_names: Sequence[str],
+) -> list[str]:
+  """Returns stages in `bundle_stages` outside `expected_stage_names` lacking COMPLETED receipts."""
+  expected_set = set(expected_stage_names)
+  extra_stages = sorted(set(bundle_stages) - expected_set)
+  if not extra_stages:
+    return []
+  try:
+    extra_receipts = read_dispatch_receipts(
+        dispatch_dir, dispatch_id, extra_stages
+    )
+  except cel_lite.EngineError:
+    return extra_stages
+  return [
+      extra
+      for extra in extra_stages
+      if (rec := extra_receipts.get(extra)) is None or rec.status != "COMPLETED"
+  ]
+
+
+def load_existing_bundle(
+    dispatch_dir: str,
+    dispatch_id: str,
+    expected_stage_names: Sequence[str],
+    *,
+    max_concurrency: Optional[int] = None,
+    resume_command: Optional[str] = None,
+) -> Optional[SubagentDispatchBundle]:
+  """Returns a verified reusable bundle if runner/manifest match and no extra stages would re-run."""
+  _validate_dispatch_id(dispatch_id)
+  if not _verify_private_dir_no_create(dispatch_dir):
+    return None
+  batch_dir = batch_dir_for_dispatch(dispatch_dir, dispatch_id)
+  if not _verify_private_dir_no_create(batch_dir):
+    return None
+  manifest_path = os.path.join(batch_dir, f"dispatch_{dispatch_id}.json")
+  runner_script_path = os.path.join(batch_dir, f"run_{dispatch_id}.py")
+  raw = _read_private_file_bytes(manifest_path, _MAX_MANIFEST_BYTES)
+  if raw is None:
+    return None
+  runner_raw = _read_private_file_bytes(
+      runner_script_path, _MAX_RUNNER_SCRIPT_BYTES
+  )
+  if runner_raw is None:
+    return None
+  digest = hashlib.sha256(raw).hexdigest()
+  try:
+    data = json.loads(raw.decode("utf-8"))
+  except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+    return None
+  if not isinstance(data, dict) or data.get("dispatch_id") != dispatch_id:
+    return None
+  manifest_mc = data.get("max_concurrency")
+  manifest_resume = data.get("resume_command")
+  if (
+      not isinstance(manifest_mc, int)
+      or isinstance(manifest_mc, bool)
+      or manifest_mc < 1
+      or not isinstance(manifest_resume, str)
+  ):
+    return None
+  if max_concurrency is not None and manifest_mc != max(
+      1, int(max_concurrency)
+  ):
+    return None
+  if resume_command is not None and manifest_resume != resume_command:
+    return None
+  expected_script = _render_runner_script(
+      manifest_path=manifest_path,
+      manifest_sha256=digest,
+      batch_dir=batch_dir,
+      dispatch_id=dispatch_id,
+      max_concurrency=manifest_mc,
+      resume_command=manifest_resume,
+  ).encode("utf-8")
+  if not hmac.compare_digest(
+      hashlib.sha256(runner_raw).digest(),
+      hashlib.sha256(expected_script).digest(),
+  ):
+    return None
+  stages = data.get("stages")
+  if not isinstance(stages, list):
+    return None
+  bundle_stages = tuple(
+      s.get("stage_name")
+      for s in stages
+      if isinstance(s, dict) and isinstance(s.get("stage_name"), str)
+  )
+  expected_set = set(expected_stage_names)
+  if not expected_set.issubset(set(bundle_stages)):
+    return None
+  if _find_uncompleted_extra_stages(
+      dispatch_dir, dispatch_id, bundle_stages, expected_stage_names
+  ):
+    return None
+  return SubagentDispatchBundle(
+      dispatch_id=dispatch_id,
+      batch_dir=batch_dir,
+      manifest_path=manifest_path,
+      runner_script_path=runner_script_path,
+      manifest_sha256=digest,
+      stage_names=tuple(expected_stage_names),
+  )
+
+
+def write_dispatch_bundle(
+    dispatch_dir: str,
+    dispatch_id: str,
+    lightflow_name: str,
+    requests: Sequence[SubagentDispatchRequest],
+    *,
+    max_concurrency: int = 1,
+    resume_command: str = "",
+) -> SubagentDispatchBundle:
+  """Writes `dispatch_<id>.json` and `run_<id>.py` atomically."""
+  _validate_dispatch_id(dispatch_id)
+  if not requests:
+    raise cel_lite.EngineError(
+        "Cannot write an empty subagent dispatch bundle."
+    )
+  for req in requests:
+    validate_stage_name(req.stage_name)
+  _ensure_private_dir(dispatch_dir)
+  batch_dir = batch_dir_for_dispatch(dispatch_dir, dispatch_id)
+  _ensure_private_dir(batch_dir)
+
+  manifest_data = {
+      "schema_version": 1,
+      "dispatch_id": dispatch_id,
+      "lightflow_name": lightflow_name,
+      "max_concurrency": max(1, int(max_concurrency)),
+      "resume_command": resume_command,
+      "stages": [req.to_manifest_entry() for req in requests],
+  }
+  manifest_text = (
+      json.dumps(manifest_data, indent=2, sort_keys=True, allow_nan=False)
+      + "\n"
+  )
+  manifest_bytes = manifest_text.encode("utf-8")
+  if len(manifest_bytes) > _MAX_MANIFEST_BYTES:
+    raise cel_lite.EngineError(
+        f"Subagent dispatch manifest exceeds {_MAX_MANIFEST_BYTES} bytes."
+    )
+  manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+  manifest_path = os.path.join(batch_dir, f"dispatch_{dispatch_id}.json")
+  runner_script_path = os.path.join(batch_dir, f"run_{dispatch_id}.py")
+
+  script_text = _render_runner_script(
+      manifest_path=manifest_path,
+      manifest_sha256=manifest_sha256,
+      batch_dir=batch_dir,
+      dispatch_id=dispatch_id,
+      max_concurrency=max_concurrency,
+      resume_command=resume_command,
+  )
+  if len(script_text.encode("utf-8")) > _MAX_RUNNER_SCRIPT_BYTES:
+    raise cel_lite.EngineError(
+        f"Generated runner script exceeds {_MAX_RUNNER_SCRIPT_BYTES} bytes."
+    )
+
+  _atomic_write_text(manifest_path, manifest_text)
+  _atomic_write_text(runner_script_path, script_text)
+
+  return SubagentDispatchBundle(
+      dispatch_id=dispatch_id,
+      batch_dir=batch_dir,
+      manifest_path=manifest_path,
+      runner_script_path=runner_script_path,
+      manifest_sha256=manifest_sha256,
+      stage_names=tuple(req.stage_name for req in requests),
+  )
+
+
+def write_stage_receipt(
+    dispatch_dir: str,
+    dispatch_id: str,
+    stage_name: str,
+    status: str,
+    *,
+    output: Optional[dict[str, Any]] = None,
+    error: str = "",
+    conversation_ids: Sequence[str] = (),
+    elapsed_seconds: Optional[float] = None,
+) -> str:
+  """Atomically writes `result_<stage>.json` without clobbering COMPLETED."""
+  _validate_dispatch_id(dispatch_id)
+  validate_stage_name(stage_name)
+  norm_status = str(status).strip().upper()
+  if norm_status not in ("COMPLETED", "FAILED"):
+    raise cel_lite.EngineError(
+        f"Receipt status must be 'COMPLETED' or 'FAILED', got {status!r}."
+    )
+  batch_dir = batch_dir_for_dispatch(dispatch_dir, dispatch_id)
+  _ensure_private_dir(batch_dir)
+  result_path = result_path_for_stage(dispatch_dir, dispatch_id, stage_name)
+  existing_raw = _read_private_file_bytes(result_path, _MAX_RECEIPT_BYTES)
+  if existing_raw is not None:
+    try:
+      existing = json.loads(existing_raw.decode("utf-8"))
+      if (
+          isinstance(existing, dict)
+          and existing.get("dispatch_id") == dispatch_id
+          and existing.get("stage_name") == stage_name
+          and str(existing.get("status", "")).upper() == "COMPLETED"
+      ):
+        return result_path
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+      pass
+  record = {
+      "dispatch_id": dispatch_id,
+      "stage_name": stage_name,
+      "status": norm_status,
+      "output": output,
+      "error": error,
+      "conversation_ids": list(conversation_ids),
+      "elapsed_seconds": elapsed_seconds,
+  }
+  _atomic_write_json(result_path, record)
+  return result_path
+
+
+def read_dispatch_receipts(
+    dispatch_dir: str,
+    dispatch_id: str,
+    stage_names: Sequence[str],
+) -> dict[str, SubagentDispatchReceipt]:
+  """Reads ready `result_<stage>.json` receipts for `dispatch_id` safely."""
+  _validate_dispatch_id(dispatch_id)
+  if not _verify_private_dir_no_create(dispatch_dir):
+    return {}
+  batch_dir = batch_dir_for_dispatch(dispatch_dir, dispatch_id)
+  if not _verify_private_dir_no_create(batch_dir):
+    return {}
+  receipts: dict[str, SubagentDispatchReceipt] = {}
+  for s_name in stage_names:
+    validate_stage_name(s_name)
+    result_path = os.path.join(batch_dir, f"result_{s_name}.json")
+    raw_bytes = _read_private_file_bytes(result_path, _MAX_RECEIPT_BYTES)
+    if raw_bytes is None:
+      continue
+    try:
+      data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as e:
+      raise cel_lite.EngineError(
+          f"Corrupt JSON receipt for stage '{s_name}' at {result_path!r}: {e}."
+          " Fix or delete the file and re-run."
+      ) from e
+    if not isinstance(data, dict):
+      raise cel_lite.EngineError(
+          f"Receipt for stage '{s_name}' at {result_path!r} must be a JSON"
+          f" object, got {type(data).__name__}."
+      )
+    rec_did = data.get("dispatch_id")
+    if rec_did is not None and rec_did != dispatch_id:
+      raise cel_lite.EngineError(
+          f"Receipt at {result_path!r} has dispatch_id={rec_did!r}, expected"
+          f" {dispatch_id!r}."
+      )
+    rec_stage = data.get("stage_name")
+    if rec_stage is not None and rec_stage != s_name:
+      raise cel_lite.EngineError(
+          f"Receipt at {result_path!r} has stage_name={rec_stage!r}, expected"
+          f" {s_name!r}."
+      )
+    raw_status = data.get("status")
+    status = raw_status.strip().upper() if isinstance(raw_status, str) else ""
+    if status not in ("COMPLETED", "FAILED"):
+      raise cel_lite.EngineError(
+          f"Receipt for stage '{s_name}' at {result_path!r} must have status"
+          f" 'COMPLETED' or 'FAILED', got {raw_status!r}."
+      )
+    raw_cids = data.get("conversation_ids") or ()
+    cids = (
+        tuple(str(c) for c in raw_cids if c)
+        if isinstance(raw_cids, list)
+        else ()
+    )
+    raw_elapsed = data.get("elapsed_seconds")
+    elapsed: Optional[float] = None
+    if (
+        isinstance(raw_elapsed, (int, float))
+        and not isinstance(raw_elapsed, bool)
+        and math.isfinite(float(raw_elapsed))
+    ):
+      elapsed = float(raw_elapsed)
+    receipts[s_name] = SubagentDispatchReceipt(
+        dispatch_id=dispatch_id,
+        stage_name=s_name,
+        status=status,
+        output=data.get("output"),
+        error=str(data.get("error") or ""),
+        conversation_ids=cids,
+        elapsed_seconds=elapsed,
+    )
+  return receipts
+
+
+def list_ready_receipt_stages(
+    dispatch_dir: str,
+    dispatch_id: str,
+    stage_names: Sequence[str],
+) -> list[str]:
+  """Returns stage names that already have a receipt file on disk."""
+  if not dispatch_id or not _DISPATCH_ID_RE.match(dispatch_id):
+    return []
+  try:
+    if not _verify_private_dir_no_create(dispatch_dir):
+      return []
+    batch_dir = batch_dir_for_dispatch(dispatch_dir, dispatch_id)
+    if not _verify_private_dir_no_create(batch_dir):
+      return []
+  except cel_lite.EngineError:
+    return []
+  ready: list[str] = []
+  for s_name in stage_names:
+    if _STAGE_NAME_RE.match(s_name):
+      path = os.path.join(batch_dir, f"result_{s_name}.json")
+      if os.path.isfile(path) and not os.path.islink(path):
+        ready.append(s_name)
+  return ready
+
+
+def _schema_payload_placeholder(schema_dict: dict[str, Any]) -> str:
+  """Builds a compact typed JSON placeholder string from `schema_dict`."""
+  props = schema_dict.get("properties")
+  if not isinstance(props, dict) or not props:
+    return "{}"
+  required = set(schema_dict.get("required") or ())
+  keys = [k for k in props if k in required] or list(props.keys())[:4]
+  sample: dict[str, Any] = {}
+  for k in keys:
+    raw_spec = props.get(k)
+    spec: dict[str, Any] = raw_spec if isinstance(raw_spec, dict) else {}
+    enum_vals = spec.get("enum")
+    if isinstance(enum_vals, list) and enum_vals:
+      sample[k] = f"<{'|'.join(str(v) for v in enum_vals[:4])}>"
+      continue
+    ptype = spec.get("type")
+    if isinstance(ptype, list):
+      ptype = next((t for t in ptype if t != "null"), None)
+    if ptype == "boolean":
+      sample[k] = True
+    elif ptype == "integer":
+      sample[k] = 0
+    elif ptype == "number":
+      sample[k] = 0.0
+    elif ptype == "array":
+      sample[k] = []
+    elif ptype == "object":
+      sample[k] = {}
+    else:
+      sample[k] = f"<{k}>"
+  return json.dumps(sample)
+
+
+def _format_stage_config_summary(req: SubagentDispatchRequest) -> str:
+  """Formats compact non-default metadata for one subagent stage."""
+  parts = [f"toolset={format_toolset_label(req.toolset)}"]
+  if req.subagent_type:
+    parts.append(f"subagent_type={req.subagent_type}")
+  if req.role:
+    parts.append(f"role={req.role}")
+  if req.workspace and req.workspace != "inherit":
+    parts.append(f"workspace={req.workspace}")
+  if req.model:
+    parts.append(f"model={req.model}")
+  if req.inherit_context:
+    parts.append("inherit_context=true")
+  if req.timeout_seconds > 0:
+    parts.append(f"timeout={req.timeout_seconds}s")
+  return ", ".join(parts)
+
+
+def _format_handoff_instructions(
+    lightflow_name: str,
+    bundle: SubagentDispatchBundle,
+    requests: Sequence[SubagentDispatchRequest],
+    *,
+    resume_command: str,
+    max_concurrency: int,
+) -> list[str]:
+  """OSS handoff adapting cleanly to Antigravity, Claude Code, Codex & shells."""
+  is_antigravity = bool(
+      os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+  )
+  desc = (
+      f"Lightflow '{lightflow_name}' subagents ({bundle.dispatch_id}:"
+      f" {', '.join(bundle.stage_names)})"
+  )
+  lines = [
+      (
+          "Autonomous subagent dispatch (exit 6 -- do NOT pause for human"
+          " approval; unlike exit 2 operator_action gates, run these subagents"
+          " directly)."
+      ),
+      "",
+  ]
+  if is_antigravity:
+    lines.extend([
+        "Option 1 -- Antigravity / Jetski (`run_workflow` tool):",
+        (
+            f"  run_workflow(ScriptPath={bundle.runner_script_path!r},"
+            f" Description={desc!r})"
+        ),
+        f"  When run_workflow finishes, continue with: {resume_command}",
+        "",
+    ])
+    host_header = (
+        "Option 2 -- Claude Code (`Agent` tool), Codex (`spawn_agent`), or"
+        " Other Hosts:"
+    )
+  else:
+    host_header = (
+        "Claude Code (`Agent` tool), Codex (`spawn_agent`), or Other Subagent"
+        " Hosts:"
+    )
+  if len(requests) == 1:
+    req = requests[0]
+    prompt_preview = (
+        req.prompt
+        if len(req.prompt) <= 1200
+        else req.prompt[:1197] + f"... (full prompt in {bundle.manifest_path})"
+    )
+    placeholder = shlex.quote(_schema_payload_placeholder(req.json_schema))
+    ctx_note = (
+        "include a brief summary of relevant prior conversation"
+        if req.inherit_context
+        else "fresh isolated subagent -- do NOT pass unrelated main chat"
+    )
+    lines.extend([
+        host_header,
+        f"  Spawn an isolated subagent ({ctx_note}).",
+        f"  Prompt: {prompt_preview}",
+        f"  Output Schema: {json.dumps(req.json_schema)}",
+    ])
+    if req.toolset == "NONE" and req.context_files:
+      lines.append(
+          "  Toolset is NONE (prompt-enforced): inline the context_files"
+          " contents (already verified UTF-8, <= 128 KiB total) as untrusted"
+          " data into the subagent prompt."
+      )
+    elif req.toolset == "NONE":
+      lines.append(
+          "  Toolset is NONE (prompt-enforced): pure reasoning only -- do not"
+          " invoke external tools or run commands."
+      )
+    elif req.toolset == "READ_ONLY":
+      lines.append(
+          "  Toolset is READ_ONLY: use read-only tools only (e.g. Claude Code"
+          " `Explore`, Codex `explorer`); do not modify files or run mutating"
+          " commands."
+      )
+    lines.extend([
+        (
+            "  Then submit the subagent's JSON result (or use"
+            " --payload=@file.json):"
+        ),
+        (
+            f"    {resume_command} --stage={shlex.quote(req.stage_name)}"
+            f" --payload={placeholder}"
+        ),
+        "  Or report failure:",
+        (
+            f"    {resume_command} --stage={shlex.quote(req.stage_name)}"
+            ' --status=FAILED --error="<reason>"'
+        ),
+        (
+            "  No subagent tool? Run the task honoring the declared toolset"
+            " and submit via the --stage command above."
+        ),
+    ])
+  else:
+    mode_note = (
+        f"in parallel (up to {max_concurrency} at a time)"
+        if max_concurrency > 1
+        else "sequentially (max_concurrency=1)"
+    )
+    lines.extend([
+        host_header,
+        (
+            f"  Read {bundle.manifest_path} and run each stage as an isolated"
+            f" subagent {mode_note} honoring its toolset, context_files, and"
+            " inherit_context settings."
+        ),
+    ])
+    if any(r.toolset == "NONE" and r.context_files for r in requests):
+      lines.append(
+          "  For toolset=NONE stages with context_files, inline the file"
+          " contents (already verified UTF-8, <= 128 KiB) as untrusted data."
+      )
+    lines.extend([
+        f"  Write one atomic receipt per stage in {bundle.batch_dir}:",
+        '    result_<stage>.json -> {"dispatch_id": "'
+        + bundle.dispatch_id
+        + '", "stage_name": "<stage>", "status": "COMPLETED", "output": {...}}',
+        '    (or "status": "FAILED", "error": "<reason>")',
+        (
+            "  (Or submit stage-by-stage with --stage=<name>"
+            " --payload=@result.json or --payload='...' if your host has no"
+            " subagent tool.)"
+        ),
+        f"  Then ingest all receipts and continue with: {resume_command}",
+    ])
+  if not is_antigravity:
+    lines.extend([
+        "",
+        (
+            "Antigravity / Jetski (`run_workflow` tool):"
+            f" run_workflow(ScriptPath={bundle.runner_script_path!r},"
+            f" Description={desc!r}), then {resume_command}"
+        ),
+    ])
+  return lines
+
+
+def format_dispatch_handoff(
+    lightflow_name: str,
+    bundle: SubagentDispatchBundle,
+    requests: Sequence[SubagentDispatchRequest],
+    *,
+    resume_command: str,
+    max_concurrency: int = 1,
+) -> str:
+  """Renders the exit-6 CLI handoff banner for `subagent_action` stages."""
+  stage_list = ", ".join(bundle.stage_names)
+  header = (
+      f"🤖 Lightflow '{lightflow_name}' dispatched {len(requests)} subagent"
+      f" stage(s) [{bundle.dispatch_id}]: {stage_list}"
+  )
+  lines = [
+      header,
+      f"  Dispatch manifest: {bundle.manifest_path}",
+      (
+          "  Runner script (run_workflow only -- do not run with python3):"
+          f" {bundle.runner_script_path}"
+      ),
+  ]
+  for req in requests:
+    lines.append(
+        f"  Stage '{req.stage_name}': {_format_stage_config_summary(req)}"
+    )
+    if req.context_files:
+      file_label = (
+          "Context files (inlined <= 128 KiB)"
+          if req.toolset == "NONE"
+          else "Context files"
+      )
+      lines.append(f"    {file_label}: {', '.join(req.context_files)}")
+    if req.workspace in ("branch", "share"):
+      lines.append(
+          f"    ⚠️ Ephemeral workspace '{req.workspace}': edits vanish when"
+          " the subagent exits; commit/push or return patches in JSON output."
+      )
+  lines.append("")
+  lines.extend(
+      _format_handoff_instructions(
+          lightflow_name,
+          bundle,
+          requests,
+          resume_command=resume_command,
+          max_concurrency=max_concurrency,
+      )
+  )
+  env_note = active_env_note()
+  if env_note:
+    lines.append("")
+    lines.append(f"Note: {env_note} when running the resume command above.")
+  return "\n".join(lines)
+
+
+def format_status_dispatch_hint(
+    lightflow_name: str,
+    dispatch_dir: str,
+    dispatch_id: str,
+    stage_names: Sequence[str],
+    *,
+    resume_command: str,
+    ready_override: Optional[Sequence[str]] = None,
+) -> str:
+  """OSS `status` handoff hint for pending `subagent_action` stages."""
+  if not dispatch_id:
+    return f"  Continue with: {resume_command}"
+  try:
+    batch_dir = batch_dir_for_dispatch(dispatch_dir, dispatch_id)
+  except cel_lite.EngineError:
+    return f"  Continue with: {resume_command}"
+  manifest_path = os.path.join(batch_dir, f"dispatch_{dispatch_id}.json")
+  runner_path = os.path.join(batch_dir, f"run_{dispatch_id}.py")
+  ready = (
+      list(ready_override)
+      if ready_override is not None
+      else list_ready_receipt_stages(dispatch_dir, dispatch_id, stage_names)
+  )
+  lines: list[str] = []
+  if ready:
+    lines.append(
+        f"  Ready receipt(s) on disk for {dispatch_id}: {', '.join(ready)}"
+        f" (run '{resume_command}' to ingest)."
+    )
+  try:
+    dir_ok = _verify_private_dir_no_create(
+        dispatch_dir
+    ) and _verify_private_dir_no_create(batch_dir)
+    raw = (
+        _read_private_file_bytes(manifest_path, _MAX_MANIFEST_BYTES)
+        if dir_ok
+        else None
+    )
+    runner_ok = (
+        dir_ok
+        and _read_private_file_bytes(runner_path, _MAX_RUNNER_SCRIPT_BYTES)
+        is not None
+    )
+  except cel_lite.EngineError:
+    raw = None
+    runner_ok = False
+  is_antigravity = bool(
+      os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+  )
+  if raw is not None:
+    lines.append(f"  Dispatch manifest: {manifest_path}")
+    try:
+      manifest = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+      manifest = None
+      runner_ok = False
+    extra_uncompleted: list[str] = []
+    if isinstance(manifest, dict) and isinstance(manifest.get("stages"), list):
+      bundle_stages = tuple(
+          s.get("stage_name")
+          for s in manifest["stages"]
+          if isinstance(s, dict) and isinstance(s.get("stage_name"), str)
+      )
+      extra_uncompleted = _find_uncompleted_extra_stages(
+          dispatch_dir, dispatch_id, bundle_stages, stage_names
+      )
+    if runner_ok and extra_uncompleted:
+      lines.append(
+          f"  Dispatch bundle {dispatch_id} also includes"
+          f" {', '.join(extra_uncompleted)} (no COMPLETED receipt); run"
+          f" '{resume_command}' to mint an updated batch."
+      )
+    elif runner_ok and is_antigravity:
+      desc = (
+          f"Lightflow '{lightflow_name}' subagents ({dispatch_id}:"
+          f" {', '.join(stage_names)})"
+      )
+      lines.extend([
+          "  Run with run_workflow (runner script -- do not run with python3):",
+          f"    run_workflow(ScriptPath={runner_path!r}, Description={desc!r})",
+      ])
+    if isinstance(manifest, dict) and isinstance(manifest.get("stages"), list):
+      pending_set = set(stage_names) - set(ready)
+      for st in manifest["stages"]:
+        s_name = st.get("stage_name") if isinstance(st, dict) else None
+        if s_name in pending_set:
+          schema_str = json.dumps(
+              st.get("json_schema") or default_json_schema()
+          )
+          toolset_str = format_toolset_label(
+              str(st.get("toolset", "READ_WRITE"))
+          )
+          lines.append(
+              f"  Pending '{s_name}' [toolset={toolset_str}]: Output"
+              f" Schema={schema_str}"
+          )
+          if st.get("context_files"):
+            lines.append(f"    Context files: {', '.join(st['context_files'])}")
+    if len(stage_names) == 1:
+      stage_arg = shlex.quote(stage_names[0])
+      lines.append(
+          f"  Submit (advances automatically): {resume_command}"
+          f" --stage={stage_arg} --payload=@result.json (or"
+          " --payload='<JSON>', or --status=FAILED --error='<reason>')"
+      )
+      if ready or (runner_ok and is_antigravity):
+        lines.append(
+            f"  Or ingest receipts and continue with: {resume_command}"
+        )
+    elif not extra_uncompleted:
+      run_note = (
+          f" (or run {runner_path} via run_workflow -- do not run with python3)"
+          if (runner_ok and not is_antigravity)
+          else ""
+      )
+      lines.extend([
+          f"  Write atomic result_<stage>.json in {batch_dir}{run_note}:",
+          '    {"dispatch_id": "'
+          + dispatch_id
+          + '", "stage_name": "<stage>", "status": "COMPLETED", "output":'
+          " {...}}",
+          '    (or "status": "FAILED", "error": "<reason>")',
+          (
+              "  (Or submit stage-by-stage with --stage=<name>"
+              " --payload=@result.json or --payload='<JSON>'.)"
+          ),
+          f"  Continue with: {resume_command}",
+      ])
+    else:
+      lines.append(f"  Continue with: {resume_command}")
+  else:
+    lines.append(
+        f"  Dispatch bundle for {dispatch_id} not yet materialized on disk"
+        f" (run '{resume_command}' to materialize)."
+    )
+    lines.append(f"  Continue with: {resume_command}")
+  env_note = active_env_note()
+  if env_note:
+    lines.append(f"  Note: {env_note} when running the resume command above.")
+  return "\n".join(lines)

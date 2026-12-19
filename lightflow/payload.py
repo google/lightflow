@@ -67,7 +67,10 @@ REDACTED = "<redacted>"
 
 
 def extract_secret_values(
-    payload_dict: dict[str, Any], secret_keys: Collection[str]
+    payload_dict: dict[str, Any],
+    secret_keys: Collection[str],
+    *,
+    exempt_outputs_stage_names: bool = True,
 ) -> list[str]:
   """Returns non-empty string values held under `secret_keys`, longest first."""
   secrets = set(secret_keys)
@@ -80,7 +83,9 @@ def extract_secret_values(
     if isinstance(text, str) and text:
       found.add(text)
 
-  def collect(value: Any, under_secret: bool = False) -> None:
+  def collect(
+      value: Any, under_secret: bool = False, is_root: bool = False
+  ) -> None:
     if isinstance(value, (dict, list, tuple, set, frozenset)):
       state_key = (id(value), under_secret)
       if state_key in seen:
@@ -88,7 +93,11 @@ def extract_secret_values(
       seen.add(state_key)
     if isinstance(value, dict):
       for k, v in value.items():
-        collect(v, under_secret or (k in secrets))
+        if is_root and k == STAGE_OUTPUTS_KEY and isinstance(v, dict):
+          for stage_val in v.values():
+            collect(stage_val, under_secret)
+        else:
+          collect(v, under_secret or (k in secrets))
     elif isinstance(value, (list, tuple, set, frozenset)):
       for item in value:
         collect(item, under_secret)
@@ -108,7 +117,7 @@ def extract_secret_values(
           except Exception:  # pylint: disable=broad-exception-caught
             pass
 
-  collect(payload_dict)
+  collect(payload_dict, is_root=exempt_outputs_stage_names)
   return sorted(found, key=len, reverse=True)
 
 
@@ -139,8 +148,41 @@ def redact_text(
   return _scrub_secrets(text, vals)
 
 
+def redact_text_multi(
+    text: str,
+    payload_dicts: Sequence[dict[str, Any]],
+    secret_keys: Collection[str],
+    *,
+    stage_outputs: Sequence[dict[str, Any]] = (),
+) -> str:
+  """Replaces secret values across root payloads and raw stage outputs."""
+  if not text or not secret_keys:
+    return text
+  merged: set[str] = set()
+  for payload_dict in payload_dicts:
+    if isinstance(payload_dict, dict):
+      merged.update(
+          extract_secret_values(
+              payload_dict, secret_keys, exempt_outputs_stage_names=True
+          )
+      )
+  for stage_out in stage_outputs:
+    if isinstance(stage_out, dict):
+      merged.update(
+          extract_secret_values(
+              stage_out, secret_keys, exempt_outputs_stage_names=False
+          )
+      )
+  if not merged:
+    return text
+  return _scrub_secrets(text, sorted(merged, key=len, reverse=True))
+
+
 def redact_payload(
-    payload_dict: dict[str, Any], secret_keys: Collection[str]
+    payload_dict: dict[str, Any],
+    secret_keys: Collection[str],
+    *,
+    exempt_outputs_stage_names: bool = True,
 ) -> dict[str, Any]:
   """Returns a copy with every value under a secret key replaced.
 
@@ -151,6 +193,9 @@ def redact_payload(
   Args:
     payload_dict: The payload as a plain dict.
     secret_keys: Key names whose values must not be shown.
+    exempt_outputs_stage_names: When True (root Passport payload), keys directly
+      under top-level `outputs` are treated as stage names rather than secrets.
+      Pass False when redacting raw stage output dicts.
 
   Returns:
     `payload_dict` itself when there are no secret keys, else a redacted copy.
@@ -158,13 +203,25 @@ def redact_payload(
   secrets = set(secret_keys)
   if not secrets:
     return payload_dict
-  secret_vals = extract_secret_values(payload_dict, secrets)
+  secret_vals = extract_secret_values(
+      payload_dict,
+      secrets,
+      exempt_outputs_stage_names=exempt_outputs_stage_names,
+  )
 
-  def walk(value: Any) -> Any:
+  def walk(value: Any, is_root: bool = False) -> Any:
     if isinstance(value, dict):
-      return {
-          k: REDACTED if k in secrets else walk(v) for k, v in value.items()
-      }
+      out = {}
+      for k, v in value.items():
+        if is_root and k == STAGE_OUTPUTS_KEY and isinstance(v, dict):
+          out[k] = {
+              stage_name: walk(stage_val) for stage_name, stage_val in v.items()
+          }
+        elif k in secrets:
+          out[k] = REDACTED
+        else:
+          out[k] = walk(v)
+      return out
     if isinstance(value, list):
       return [walk(v) for v in value]
     if isinstance(value, tuple):
@@ -173,7 +230,7 @@ def redact_payload(
       return _scrub_secrets(value, secret_vals)
     return value
 
-  return walk(payload_dict)
+  return walk(payload_dict, is_root=exempt_outputs_stage_names)
 
 
 def add_stamp(
@@ -631,6 +688,15 @@ def is_poll_resume_stamp(stamp: Union[schema.Stamp, dict[str, Any]]) -> bool:
   """
   return _pending_stamp_has_reason(
       stamp, schema.Stamp.POLL_RESUME, "POLL_RESUME"
+  )
+
+
+def is_subagent_dispatch_stamp(
+    stamp: Union[schema.Stamp, dict[str, Any]],
+) -> bool:
+  """Returns True when `stamp` carries `PENDING` + `Reason.SUBAGENT_DISPATCH`."""
+  return _pending_stamp_has_reason(
+      stamp, schema.Stamp.SUBAGENT_DISPATCH, "SUBAGENT_DISPATCH"
   )
 
 

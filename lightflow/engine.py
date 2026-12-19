@@ -21,6 +21,8 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import enum
+import inspect
+import json
 import math
 import os
 import queue
@@ -29,7 +31,7 @@ import sys
 import threading
 import time
 import traceback
-from typing import Any, Callable, Collection, Optional, Sequence
+from typing import Any, Callable, Collection, NamedTuple, Optional, Sequence
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -39,6 +41,7 @@ try:
   from . import notifications
   from . import payload as payload_lib
   from . import schema
+  from . import subagent_dispatch
 except ImportError:
   from lightflow import cel_lite  # pyrefly: ignore[missing-import]
   from lightflow import compiler as compiler_lib  # pyrefly: ignore[missing-import]
@@ -46,6 +49,7 @@ except ImportError:
   from lightflow import notifications  # pyrefly: ignore[missing-import]
   from lightflow import payload as payload_lib  # pyrefly: ignore[missing-import]
   from lightflow import schema  # pyrefly: ignore[missing-import]
+  from lightflow import subagent_dispatch  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
 # pylint: disable=protected-access
@@ -54,6 +58,45 @@ StageTimeoutError = cel_lite.StageTimeoutError
 
 
 _POLL_HEARTBEAT_INTERVAL_SECONDS = 600.0
+_SUBAGENT_OUTPUT_PREVIEW_MAX_CHARS = 600
+
+
+def _format_subagent_output_preview(
+    output: dict[str, Any],
+    secret_keys: Sequence[str],
+    *,
+    payload_sources: Sequence[dict[str, Any]] = (),
+    max_chars: int = _SUBAGENT_OUTPUT_PREVIEW_MAX_CHARS,
+) -> str:
+  """Formats a compact, secret-redacted JSON preview (short scalars first)."""
+  redacted = redact_payload(
+      output, secret_keys, exempt_outputs_stage_names=False
+  )
+  if isinstance(redacted, dict):
+
+    def _sort_key(k: Any) -> tuple[int, str]:
+      v = redacted[k]
+      if isinstance(v, (list, dict)):
+        return (2, str(k))
+      if isinstance(v, str) and len(v) > 80:
+        return (1, str(k))
+      return (0, str(k))
+
+    ordered = {k: redacted[k] for k in sorted(redacted.keys(), key=_sort_key)}
+  else:
+    ordered = redacted
+  try:
+    text = json.dumps(ordered, ensure_ascii=False)
+  except (TypeError, ValueError):
+    text = str(ordered)
+  text = redact_text_multi(
+      text, payload_sources, secret_keys, stage_outputs=(output,)
+  )
+  if len(text) > max_chars:
+    return (
+        text[: max_chars - 3] + "... (run 'status --verbose' for full output)"
+    )
+  return text
 
 
 def _format_poll_elapsed(seconds: float) -> str:
@@ -100,11 +143,14 @@ def poll_tick_budget(
 
 MissingFieldError = cel_lite.MissingFieldError
 OperatorActionSuspended = cel_lite.OperatorActionSuspended
+SubagentDispatchSuspended = cel_lite.SubagentDispatchSuspended
 ManualGateSuspended = cel_lite.ManualGateSuspended
 
 parse_expression = cel_lite.parse_expression
 extract_payload_output_stage_refs = cel_lite.extract_payload_output_stage_refs
 extract_top_level_payload_refs = cel_lite.extract_top_level_payload_refs
+extract_payload_key_refs = cel_lite.extract_payload_key_refs
+has_opaque_payload_access = cel_lite.has_opaque_payload_access
 find_output_locations = cel_lite.find_output_locations
 SafeCelEvaluator = cel_lite.SafeCelEvaluator
 evaluate_cel = cel_lite.evaluate_cel
@@ -126,6 +172,7 @@ UPSTREAM_FAILED_MESSAGE = payload_lib.UPSTREAM_FAILED_MESSAGE
 POLL_YIELD_MARKER = payload_lib.POLL_YIELD_MARKER
 REDACTED = payload_lib.REDACTED
 redact_text = payload_lib.redact_text
+redact_text_multi = payload_lib.redact_text_multi
 redact_payload = payload_lib.redact_payload
 add_stamp = payload_lib.add_stamp
 _PENDING = payload_lib._PENDING
@@ -139,6 +186,7 @@ merge_stage_payload = payload_lib.merge_stage_payload
 is_poll_yield_stamp = payload_lib.is_poll_yield_stamp
 is_rearmed_stamp = payload_lib.is_rearmed_stamp
 is_poll_resume_stamp = payload_lib.is_poll_resume_stamp
+is_subagent_dispatch_stamp = payload_lib.is_subagent_dispatch_stamp
 top_level_key_provenance = payload_lib.top_level_key_provenance
 normalize_struct_numbers = payload_lib.normalize_struct_numbers
 payload_to_dict = payload_lib.payload_to_dict
@@ -155,6 +203,8 @@ load_lightflow = compiler_lib.load_lightflow
 resolve_lightflow_path = compiler_lib.resolve_lightflow_path
 MAX_CONCURRENCY_LIMIT = compiler_lib.MAX_CONCURRENCY_LIMIT
 effective_max_concurrency = compiler_lib.effective_max_concurrency
+effective_subagent_toolset = compiler_lib.effective_subagent_toolset
+effective_subagent_workspace = compiler_lib.effective_subagent_workspace
 is_outputs_only_lightflow = compiler_lib.is_outputs_only_lightflow
 validate_json_schema = compiler_lib.validate_json_schema
 check_json_schema = compiler_lib.check_json_schema
@@ -166,6 +216,10 @@ _RunCancelledError = executor_lib._RunCancelledError
 _raise_if_cancelled = executor_lib._raise_if_cancelled
 _join_or_cancel = executor_lib._join_or_cancel
 _sleep_or_cancel = executor_lib._sleep_or_cancel
+
+SubagentDispatchRequest = subagent_dispatch.SubagentDispatchRequest
+SubagentDispatchReceipt = subagent_dispatch.SubagentDispatchReceipt
+SubagentDispatchBundle = subagent_dispatch.SubagentDispatchBundle
 
 
 def _is_polling_stage(stage: Optional[schema.Stage]) -> bool:
@@ -179,6 +233,13 @@ def _is_gate_stage(stage: Optional[schema.Stage]) -> bool:
   """True when `stage` defines an operator-action gate."""
   return bool(
       stage and stage.HasField("operator_action") and stage.operator_action
+  )
+
+
+def _is_subagent_stage(stage: Optional[schema.Stage]) -> bool:
+  """True when `stage` defines a subagent action."""
+  return bool(
+      stage and stage.HasField("subagent_action") and stage.subagent_action
   )
 
 
@@ -210,6 +271,14 @@ class _PrepKind(enum.Enum):
   READY = "ready"
   TERMINAL = "terminal"
   DEFERRED = "deferred"
+
+
+class _PreparedStage(NamedTuple):
+  """Prepared stage context handed from coordinator to worker execution."""
+
+  pending_stamp: schema.Stamp
+  input_snapshot: dict[str, Any]
+  subagent_request: Optional[subagent_dispatch.SubagentDispatchRequest] = None
 
 
 @dataclasses.dataclass
@@ -254,6 +323,9 @@ class LightflowEngine(
       *,
       workflow: Optional[schema.Lightflow] = None,
       workflow_path: Optional[str] = None,
+      subagent_executor: Optional[
+          Callable[[subagent_dispatch.SubagentDispatchRequest], dict[str, Any]]
+      ] = None,
   ):
     if allowed_import_prefixes is not None:
       self.allowed_import_prefixes: Optional[tuple[str, ...]] = tuple(
@@ -268,7 +340,12 @@ class LightflowEngine(
       else:
         self.allowed_import_prefixes = None
     self._init_common(
-        lightflow, lightflow_path, log_id, workflow, workflow_path
+        lightflow,
+        lightflow_path,
+        log_id,
+        workflow,
+        workflow_path,
+        subagent_executor=subagent_executor,
     )
 
   def _init_common(
@@ -278,6 +355,10 @@ class LightflowEngine(
       log_id: Optional[str],
       workflow: Optional[schema.Lightflow],
       workflow_path: Optional[str],
+      *,
+      subagent_executor: Optional[
+          Callable[[subagent_dispatch.SubagentDispatchRequest], dict[str, Any]]
+      ] = None,
   ) -> None:
     """Binds the manifest and builds the per-run indexes (both editions)."""
     resolved_lightflow = lightflow if lightflow is not None else workflow
@@ -288,6 +369,10 @@ class LightflowEngine(
         lightflow_path if lightflow_path is not None else workflow_path
     )
     self.log_id = log_id
+    self._subagent_executor = subagent_executor
+    self._pending_subagent_requests: dict[
+        str, subagent_dispatch.SubagentDispatchRequest
+    ] = {}
     self._action_imports: dict[str, str] = {
         action.id: action.python_import for action in self.lightflow.actions
     }
@@ -302,6 +387,7 @@ class LightflowEngine(
     self._top_level_keys_read: set[str] = set()
     self._ancestors_by_stage: Optional[dict[str, set[str]]] = None
     self._compiled_order: Optional[list[str]] = None
+    self.state_dir: Optional[str] = None
 
   def stage_payload_view(
       self,
@@ -1270,6 +1356,395 @@ class LightflowEngine(
         + GATE_FOOTER
     )
 
+  def build_subagent_dispatch_request(
+      self,
+      stage_name: str,
+      payload_dict: dict[str, Any],
+  ) -> subagent_dispatch.SubagentDispatchRequest:
+    """Builds a scoped, secret-redacted dispatch request for `subagent_action`."""
+    stage = self._stages_by_name.get(stage_name)
+    if not stage or not _is_subagent_stage(stage):
+      raise EngineError(f"Stage '{stage_name}' is not a subagent_action stage.")
+    action = stage.subagent_action
+    assert action is not None
+    secret_keys = self.workflow.secret_keys
+    redacted_full = redact_payload(payload_dict, secret_keys)
+    safe_view = self.stage_payload_view(
+        redacted_full, stage_name, include_self=False
+    )
+    schema_dict = (
+        json.loads(action.json_schema)
+        if action.json_schema and action.json_schema.strip()
+        else subagent_dispatch.default_json_schema()
+    )
+    timeout_s = 0
+    if stage.HasField("timeout_seconds") and stage.timeout_seconds is not None:
+      timeout_s = int(stage.timeout_seconds)
+    raw_prompt = evaluate_cel(
+        action.prompt,
+        safe_view,
+        strict=self._strict_expressions,
+    )
+    if not isinstance(raw_prompt, str):
+      raise ValueError(
+          "Subagent action prompt must evaluate to a non-empty string, got"
+          f" {type(raw_prompt).__name__}."
+      )
+    if not raw_prompt.strip():
+      raise ValueError(
+          "Subagent action prompt evaluated to an empty or whitespace-only"
+          " string."
+      )
+    prompt_text = redact_text(raw_prompt, payload_dict, secret_keys)
+    toolset = effective_subagent_toolset(action)
+    evaluated_files = [
+        evaluate_cel(expr, safe_view, strict=self._strict_expressions)
+        for expr in action.context_files
+    ]
+    if evaluated_files:
+      base_dir = (
+          os.path.dirname(os.path.abspath(self.lightflow_path))
+          if self.lightflow_path
+          else os.getcwd()
+      )
+      forbidden = (self.state_dir,) if self.state_dir else ()
+      context_files = subagent_dispatch.resolve_context_files(
+          evaluated_files,
+          base_dir=base_dir,
+          stage_name=stage_name,
+          forbidden_roots=forbidden,
+      )
+      if toolset == "NONE":
+        subagent_dispatch.validate_inline_context_files(
+            context_files, stage_name=stage_name
+        )
+    else:
+      context_files = ()
+    return subagent_dispatch.SubagentDispatchRequest(
+        stage_name=stage_name,
+        prompt=prompt_text,
+        json_schema=schema_dict,
+        context_files=context_files,
+        toolset=toolset,
+        role=action.role or "",
+        subagent_type=action.subagent_type or "",
+        workspace=effective_subagent_workspace(action),
+        model=action.model or "",
+        inherit_context=bool(action.inherit_context),
+        timeout_seconds=timeout_s,
+    )
+
+  def consume_pending_subagent_request(
+      self, stage_name: str
+  ) -> Optional[subagent_dispatch.SubagentDispatchRequest]:
+    """Returns and removes the prepared dispatch snapshot for `stage_name`."""
+    return self._pending_subagent_requests.pop(stage_name, None)
+
+  def commit_subagent_result(
+      self,
+      stage_name: str,
+      passport: schema.Passport,
+      *,
+      status: str,
+      output: Any = None,
+      error: str = "",
+      conversation_ids: Sequence[str] = (),
+      elapsed_seconds: Optional[float] = None,
+      actor: str = "",
+      pending_notifications: Optional[list[tuple[str, str]]] = None,
+  ) -> bool:
+    """Validates and commits an external `subagent_action` outcome onto `passport`."""
+    stage = self.get_stage(stage_name)
+    if not stage or not _is_subagent_stage(stage):
+      raise EngineError(f"Stage '{stage_name}' is not a subagent_action stage.")
+    action = stage.subagent_action
+    assert action is not None
+    payload_dict = payload_to_dict(passport.payload)
+    secret_keys = self.workflow.secret_keys
+
+    def _redact_msg(text: str) -> str:
+      return redact_text_multi(
+          text,
+          (payload_dict,),
+          secret_keys,
+          stage_outputs=(output,) if isinstance(output, dict) else (),
+      )
+
+    def _fail_subagent(raw_msg: str) -> bool:
+      failed_stamp = add_stamp(
+          passport, stage_name, _FAILED, _redact_msg(raw_msg)
+      )
+      self.run_rollback_if_defined(
+          stage_name,
+          stage,
+          passport,
+          payload_dict,
+          failed_stamp,
+          pending_notifications=pending_notifications,
+      )
+      self._announce_failure(
+          stage_name,
+          _redact_msg(failed_stamp.message),
+          pending_notifications,
+      )
+      return False
+
+    if status != "COMPLETED":
+      cid_note = (
+          f" (conversations: {', '.join(conversation_ids)})"
+          if conversation_ids
+          else ""
+      )
+      return _fail_subagent(
+          f"Subagent action failed: {error or 'external runner failed'}"
+          f"{cid_note}"
+      )
+    if not isinstance(output, dict):
+      return _fail_subagent(
+          "Subagent action output must be a JSON object (dict), got"
+          f" {type(output).__name__}."
+      )
+    if STAGE_OUTPUTS_KEY in output:
+      return _fail_subagent(
+          "Subagent action output cannot use reserved key"
+          f" '{STAGE_OUTPUTS_KEY}'."
+      )
+    schema_dict = (
+        json.loads(action.json_schema)
+        if action.json_schema and action.json_schema.strip()
+        else subagent_dispatch.default_json_schema()
+    )
+    try:
+      validate_json_schema(output, schema_dict)
+    except ValueError as e:
+      return _fail_subagent(
+          f"Subagent action output failed JSON schema validation: {e}"
+      )
+    try:
+      payload_lib.validate_payload_serializable(output)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      return _fail_subagent(
+          f"Subagent action output is not serializable in Passport: {e}"
+      )
+
+    pre_payload = (
+        payload_to_dict(passport.payload) if self.workflow.secret_keys else None
+    )
+    self.scrub_passport_stamps(passport, payload_dict)
+    self.apply_stage_result(
+        payload_dict, stage_name, output, replace=True, warn_collisions=True
+    )
+    set_payload(passport.payload, payload_dict)
+    details: list[str] = []
+    if elapsed_seconds is not None:
+      details.append(f"elapsed {elapsed_seconds:.1f}s")
+    if conversation_ids:
+      details.append(f"conversations: {', '.join(conversation_ids)}")
+    if actor:
+      details.append(f"submitted by {actor}")
+    msg = (
+        f"Completed subagent_action ({'; '.join(details)})."
+        if details
+        else "Completed subagent_action."
+    )
+    add_stamp(passport, stage_name, _COMPLETED, msg)
+    notifications.safe_print(f"  ✅ [{stage_name}] {msg}", flush=True)
+    sources = (
+        (pre_payload, payload_dict)
+        if pre_payload is not None
+        else (payload_dict,)
+    )
+    preview = _format_subagent_output_preview(
+        output, self.workflow.secret_keys, payload_sources=sources
+    )
+    notifications.safe_print(f"    Output: {preview}", flush=True)
+    self._emit_notification(
+        f"Stage Completed: {stage_name}",
+        f"✅ {stage_name}: completed",
+        pending_notifications,
+    )
+    return True
+
+  def _invoke_subagent_executor_with_timeout(
+      self,
+      stage_name: str,
+      request: subagent_dispatch.SubagentDispatchRequest,
+      *,
+      cancel_event: Optional[threading.Event] = None,
+  ) -> Any:
+    """Runs `self._subagent_executor` with timeout, cancel, and SystemExit."""
+    _raise_if_cancelled(cancel_event)
+    assert self._subagent_executor is not None
+    timeout = request.timeout_seconds
+    has_timeout = bool(timeout and timeout > 0)
+    if not has_timeout:
+      try:
+        res = self._subagent_executor(request)
+      except SystemExit as exc:
+        raise EngineError(
+            f"Subagent executor called sys.exit({exc.code!r})."
+        ) from exc
+      except Exception:
+        if cancel_event is not None and cancel_event.is_set():
+          raise _RunCancelledError() from None
+        raise
+      _raise_if_cancelled(cancel_event)
+      return res
+
+    result_queue: queue.Queue[tuple[bool, Any]] = queue.Queue()
+
+    def _run_worker() -> None:
+      try:
+        assert self._subagent_executor is not None
+        res = self._subagent_executor(request)
+        result_queue.put((True, res))
+      except SystemExit as exc:
+        result_queue.put((
+            False,
+            EngineError(f"Subagent executor called sys.exit({exc.code!r})."),
+        ))
+      except BaseException as exc:  # pylint: disable=broad-exception-caught
+        result_queue.put((False, exc))
+
+    worker = threading.Thread(
+        target=_run_worker,
+        daemon=True,
+        name=f"lightflow-subagent-{stage_name}",
+    )
+    worker.start()
+    deadline = time.monotonic() + timeout
+    _join_or_cancel(worker, deadline, cancel_event)
+    if worker.is_alive():
+      err = StageTimeoutError(
+          f"Stage '{stage_name}' exceeded timeout_seconds={timeout}. ⚠️ Its"
+          " worker thread keeps running until the process exits; a rollback is"
+          " only attempted once it has finished."
+      )
+      err.worker = worker
+      raise err
+    try:
+      success, res = result_queue.get_nowait()
+    except queue.Empty as e:
+      raise EngineError(
+          f"Stage '{stage_name}' subagent executor finished without returning a"
+          " result."
+      ) from e
+    if not success:
+      raise res
+    _raise_if_cancelled(cancel_event)
+    return res
+
+  def _run_subagent_worker(
+      self,
+      stage_name: str,
+      stage: schema.Stage,
+      request: subagent_dispatch.SubagentDispatchRequest,
+      input_snapshot: dict[str, Any],
+      *,
+      cancel_event: Optional[threading.Event] = None,
+  ) -> _StageOutcome:
+    """Executes a `subagent_action` stage in-process via `_subagent_executor`."""
+    _raise_if_cancelled(cancel_event)
+    live_workers: list[threading.Thread] = []
+    try:
+      result = self._invoke_subagent_executor_with_timeout(
+          stage_name, request, cancel_event=cancel_event
+      )
+    except _RunCancelledError:
+      raise
+    except StageTimeoutError as e:
+      if e.worker is not None:
+        live_workers.append(e.worker)
+      return self._fail_outcome(
+          stage_name,
+          stage,
+          input_snapshot,
+          str(e),
+          live_workers=live_workers,
+          cancel_event=cancel_event,
+      )
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      if cancel_event is not None and cancel_event.is_set():
+        raise _RunCancelledError() from None
+      return self._fail_outcome(
+          stage_name,
+          stage,
+          input_snapshot,
+          f"Subagent action failed: {e}\n{traceback.format_exc()}",
+          cancel_event=cancel_event,
+      )
+    if inspect.isawaitable(result):
+      if inspect.iscoroutine(result):
+        result.close()
+      return self._fail_outcome(
+          stage_name,
+          stage,
+          input_snapshot,
+          "Subagent executor must be synchronous and return a dict, got an"
+          f" awaitable ({type(result).__name__}).",
+          cancel_event=cancel_event,
+      )
+    if not isinstance(result, dict):
+      return self._fail_outcome(
+          stage_name,
+          stage,
+          input_snapshot,
+          "Subagent action output must be a JSON object (dict), got"
+          f" {type(result).__name__}.",
+          cancel_event=cancel_event,
+      )
+    if STAGE_OUTPUTS_KEY in result:
+      return self._fail_outcome(
+          stage_name,
+          stage,
+          input_snapshot,
+          "Subagent action output cannot use reserved key"
+          f" '{STAGE_OUTPUTS_KEY}'.",
+          cancel_event=cancel_event,
+      )
+    try:
+      validate_json_schema(result, request.json_schema)
+    except ValueError as e:
+      detail = redact_text_multi(
+          str(e),
+          (input_snapshot,),
+          self.workflow.secret_keys,
+          stage_outputs=(result,),
+      )
+      return self._fail_outcome(
+          stage_name,
+          stage,
+          input_snapshot,
+          f"Subagent action output failed JSON schema validation: {detail}",
+          cancel_event=cancel_event,
+      )
+    try:
+      payload_lib.validate_payload_serializable(result)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      detail = redact_text_multi(
+          str(e),
+          (input_snapshot,),
+          self.workflow.secret_keys,
+          stage_outputs=(result,),
+      )
+      return self._fail_outcome(
+          stage_name,
+          stage,
+          input_snapshot,
+          f"Subagent action output is not serializable in Passport: {detail}",
+          cancel_event=cancel_event,
+      )
+    preview = _format_subagent_output_preview(
+        result, self.workflow.secret_keys, payload_sources=(input_snapshot,)
+    )
+    return _StageOutcome(
+        stage_name=stage_name,
+        status=_COMPLETED,
+        message="Completed subagent_action.",
+        stage_output=result,
+        info_message=f"subagent_action completed | Output: {preview}",
+    )
+
   def _prepare_stage(
       self,
       stage_name: str,
@@ -1277,7 +1752,8 @@ class LightflowEngine(
       save_callback: Optional[Callable[[schema.Passport], None]] = None,
       *,
       pending_notifications: Optional[list[tuple[str, str]]] = None,
-  ) -> tuple[_PrepKind, Optional[tuple[schema.Stamp, dict[str, Any]]]]:
+      dispatch_id: str = "",
+  ) -> tuple[_PrepKind, Optional[_PreparedStage]]:
     """Prepares a stage on the coordinator before optional worker execution.
 
     Evaluates trigger rules, `run_if`, stamps `PENDING`, and runs inline
@@ -1293,6 +1769,8 @@ class LightflowEngine(
       pending_notifications: Optional list receiving `(title, message)` tuples
         instead of invoking `send_notification` inline (so `_ParallelRun` can
         dispatch notifications after releasing `_state_lock`).
+      dispatch_id: Active dispatch batch ID shared by ready `subagent_action`
+        stages prepared in the same run.
 
     Returns:
       Tuple `(prep_kind, prepared)` where `prepared` is `(pending_stamp,
@@ -1303,6 +1781,7 @@ class LightflowEngine(
       raise EngineError(f"Stage '{stage_name}' not found in configuration.")
     is_polling = _is_polling_stage(stage)
     is_gate = _is_gate_stage(stage)
+    is_subagent = _is_subagent_stage(stage)
     is_rearmed_entry = False
     if self.is_outputs_only_mode():
       for st in reversed(passport.stamps):
@@ -1401,6 +1880,56 @@ class LightflowEngine(
         )
         return _PrepKind.TERMINAL, None
 
+    # External subagent_action dispatch prepares before stamping so
+    # passport.json transitions atomically to PENDING(SUBAGENT_DISPATCH) in a
+    # single save (no intermediate un-reasoned PENDING window and 1 fsync).
+    if is_subagent and self._subagent_executor is None:
+      try:
+        subagent_req = self.build_subagent_dispatch_request(
+            stage_name, payload_dict
+        )
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        err_msg = self._redact(
+            f"Subagent action preparation failed: {e}\n"
+            f"{traceback.format_exc()}",
+            payload_dict,
+        )
+        failed_stamp = add_stamp(passport, stage_name, _FAILED, err_msg)
+        self._announce_failure(
+            stage_name,
+            self._redact(failed_stamp.message, payload_dict),
+            pending_notifications,
+        )
+        return _PrepKind.TERMINAL, None
+      effective_did = dispatch_id or subagent_dispatch.next_dispatch_id(
+          passport
+      )
+      self._pending_subagent_requests[stage_name] = subagent_req
+      pending_stamp = add_stamp(
+          passport,
+          stage_name,
+          _PENDING,
+          "Dispatched for isolated subagent execution"
+          f" (dispatch_id={effective_did}).",
+          reason=schema.Stamp.SUBAGENT_DISPATCH,
+      )
+      pending_stamp.dispatch_id = effective_did
+      if save_callback:
+        save_callback(passport)
+      notifications.safe_print(
+          f"  🤖 [{stage_name}] dispatched (dispatch_id={effective_did})",
+          flush=True,
+      )
+      self._emit_notification(
+          f"Subagent Action Dispatched: {stage_name}",
+          f"🤖 {stage_name}: dispatched",
+          pending_notifications,
+      )
+      raise SubagentDispatchSuspended(
+          f"Stage '{stage_name}' dispatched for isolated subagent execution"
+          f" (dispatch_id={effective_did})."
+      )
+
     # 2. Append PENDING stamp to register started state
     pending_stamp = add_stamp(passport, stage_name, _PENDING)
     if save_callback:
@@ -1424,13 +1953,39 @@ class LightflowEngine(
       )
       return _PrepKind.TERMINAL, None
 
+    if is_subagent:
+      try:
+        subagent_req = self.build_subagent_dispatch_request(
+            stage_name, payload_dict
+        )
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        err_msg = self._redact(
+            f"Subagent action preparation failed: {e}\n"
+            f"{traceback.format_exc()}",
+            payload_dict,
+        )
+        failed_stamp = add_stamp(passport, stage_name, _FAILED, err_msg)
+        self._announce_failure(
+            stage_name,
+            self._redact(failed_stamp.message, payload_dict),
+            pending_notifications,
+        )
+        return _PrepKind.TERMINAL, None
+      return _PrepKind.READY, _PreparedStage(
+          pending_stamp=pending_stamp,
+          input_snapshot=run_if_view,
+          subagent_request=subagent_req,
+      )
+
     if is_polling or _is_python_stage(stage):
       stage_input = (
           self.stage_payload_view(payload_dict, stage_name, include_self=True)
           if is_polling
           else run_if_view
       )
-      return _PrepKind.READY, (pending_stamp, stage_input)
+      return _PrepKind.READY, _PreparedStage(
+          pending_stamp=pending_stamp, input_snapshot=stage_input
+      )
 
     err_msg = f"Stage '{stage_name}' has no defined action rule."
     failed_stamp = add_stamp(passport, stage_name, _FAILED, err_msg)
@@ -1446,15 +2001,27 @@ class LightflowEngine(
       stage_name: str,
       input_snapshot: dict[str, Any],
       *,
+      subagent_request: Optional[
+          subagent_dispatch.SubagentDispatchRequest
+      ] = None,
       on_poll_tick: Optional[Callable[[str, dict[str, Any], str], None]] = None,
       on_poll_instructions: Optional[Callable[[str, str], None]] = None,
       max_poll_wait_seconds: Optional[int] = None,
       cancel_event: Optional[threading.Event] = None,
   ) -> _StageOutcome:
-    """Runs a prepared Python or polling stage."""
+    """Runs a prepared Python, polling, or in-process subagent stage."""
     stage = self._stages_by_name.get(stage_name)
     if not stage:
       raise EngineError(f"Stage '{stage_name}' not found in configuration.")
+    if _is_subagent_stage(stage):
+      assert subagent_request is not None
+      return self._run_subagent_worker(
+          stage_name,
+          stage,
+          subagent_request,
+          input_snapshot,
+          cancel_event=cancel_event,
+      )
     if _is_polling_stage(stage):
       assert on_poll_tick is not None
       return self._run_polling_worker(
@@ -1544,17 +2111,25 @@ class LightflowEngine(
       max_poll_wait_seconds: Optional[int],
   ) -> schema.Passport:
     """Runs stages inline on the calling thread (`max_concurrency == 1`)."""
+    dispatch_id = subagent_dispatch.next_dispatch_id(passport)
     waiting_shadow: set[str] = set()
     latest_stamps = {s.stage_name: s for s in passport.stamps}
     for name, stamp in latest_stamps.items():
-      if stamp.status == _PAUSED or is_poll_yield_stamp(stamp):
+      if (
+          stamp.status == _PAUSED
+          or is_poll_yield_stamp(stamp)
+          or is_subagent_dispatch_stamp(stamp)
+      ):
         waiting_shadow.update(self.get_downstream_dependents(name))
     try:
       for stage_name in compiled:
         latest = latest_stamps.get(stage_name)
         if stage_name in waiting_shadow or (
             latest is not None
-            and latest.status in (_COMPLETED, _SKIPPED, _FAILED, _PAUSED)
+            and (
+                latest.status in (_COMPLETED, _SKIPPED, _FAILED, _PAUSED)
+                or is_subagent_dispatch_stamp(latest)
+            )
         ):
           continue
         stamps_before = len(passport.stamps)
@@ -1566,6 +2141,7 @@ class LightflowEngine(
               save_callback=save_callback,
               max_poll_wait_seconds=max_poll_wait_seconds,
               pending_notifications=pending_notifications,
+              dispatch_id=dispatch_id,
           )
           if save_callback and len(passport.stamps) > stamps_before:
             save_callback(passport)
@@ -1578,6 +2154,12 @@ class LightflowEngine(
         except OperatorActionSuspended:
           if save_callback and len(passport.stamps) > stamps_before:
             save_callback(passport)
+          self._flush_notifications(pending_notifications)
+          for stamp in passport.stamps[stamps_before:]:
+            latest_stamps[stamp.stage_name] = stamp
+          waiting_shadow.update(self.get_downstream_dependents(stage_name))
+        except SubagentDispatchSuspended:
+          # _prepare_stage already saved the atomic SUBAGENT_DISPATCH stamp.
           self._flush_notifications(pending_notifications)
           for stamp in passport.stamps[stamps_before:]:
             latest_stamps[stamp.stage_name] = stamp
@@ -1667,6 +2249,7 @@ class LightflowEngine(
       *,
       max_poll_wait_seconds: Optional[int] = None,
       pending_notifications: Optional[list[tuple[str, str]]] = None,
+      dispatch_id: str = "",
   ) -> schema.Passport:
     """Runs one stage sequentially without saving the terminal outcome."""
     _, prepared = self._prepare_stage(
@@ -1674,22 +2257,23 @@ class LightflowEngine(
         passport,
         save_callback=save_callback,
         pending_notifications=pending_notifications,
+        dispatch_id=dispatch_id,
     )
     if prepared is None:
       return passport
     if pending_notifications:
       self._flush_notifications(pending_notifications)
       pending_notifications.clear()
-    pending_stamp, input_snapshot = prepared
     if _is_polling_stage(self.get_stage(stage_name)):
       on_poll_tick, on_poll_instructions = self._make_poll_callbacks(
-          passport, pending_stamp, save_callback
+          passport, prepared.pending_stamp, save_callback
       )
     else:
       on_poll_tick, on_poll_instructions = None, None
     outcome = self._run_prepared_stage(
         stage_name,
-        input_snapshot,
+        prepared.input_snapshot,
+        subagent_request=prepared.subagent_request,
         on_poll_tick=on_poll_tick,
         on_poll_instructions=on_poll_instructions,
         max_poll_wait_seconds=max_poll_wait_seconds,
@@ -1772,6 +2356,7 @@ class _ParallelRun:
     self._state_lock = threading.Lock()
     self._cancel_event = threading.Event()
     self._ts = eng._build_topological_sorter()
+    self._dispatch_id = subagent_dispatch.next_dispatch_id(passport)
     self._in_flight: dict[str, threading.Thread] = {}
     self._done_queue: queue.Queue[
         tuple[str, Optional[_StageOutcome], Optional[BaseException]]
@@ -1781,6 +2366,7 @@ class _ParallelRun:
       self,
       stage_name: str,
       input_snapshot: dict[str, Any],
+      subagent_request: Optional[subagent_dispatch.SubagentDispatchRequest],
       on_tick: Optional[Callable[[str, dict[str, Any], str], None]],
       on_instr: Optional[Callable[[str, str], None]],
   ) -> None:
@@ -1791,6 +2377,7 @@ class _ParallelRun:
         outcome = self._engine._run_prepared_stage(
             stage_name,
             input_snapshot,
+            subagent_request=subagent_request,
             on_poll_tick=on_tick,
             on_poll_instructions=on_instr,
             max_poll_wait_seconds=self._max_poll_wait_seconds,
@@ -1822,7 +2409,11 @@ class _ParallelRun:
     for stage_name in ready_queue:
       latest = latest_stamps.get(stage_name)
       if latest is not None:
-        if latest.status == _PAUSED or is_poll_yield_stamp(latest):
+        if (
+            latest.status == _PAUSED
+            or is_poll_yield_stamp(latest)
+            or is_subagent_dispatch_stamp(latest)
+        ):
           continue
         if latest.status in (_COMPLETED, _SKIPPED, _FAILED):
           self._ts.done(stage_name)
@@ -1834,8 +2425,11 @@ class _ParallelRun:
 
     for idx, stage_name in enumerate(runnable):
       stage_proto = self._engine.get_stage(stage_name)
-      is_gate = _is_gate_stage(stage_proto)
-      if not is_gate and len(self._in_flight) >= self._max_concurrency:
+      is_inline = _is_gate_stage(stage_proto) or (
+          _is_subagent_stage(stage_proto)
+          and self._engine._subagent_executor is None
+      )
+      if not is_inline and len(self._in_flight) >= self._max_concurrency:
         remaining_ready.append(stage_name)
         continue
 
@@ -1852,12 +2446,16 @@ class _ParallelRun:
               self._passport,
               save_callback=self._save_callback,
               pending_notifications=pending_notifications,
+              dispatch_id=self._dispatch_id,
           )
           if prep_kind is _PrepKind.TERMINAL and self._save_callback:
             self._save_callback(self._passport)
         except OperatorActionSuspended:
           if self._save_callback:
             self._save_callback(self._passport)
+          suspended = True
+        except SubagentDispatchSuspended:
+          # _prepare_stage already saved the atomic SUBAGENT_DISPATCH stamp.
           suspended = True
         except (StageTimeoutError, EngineError) as err:
           self._engine._ensure_failed_stamp(self._passport, stage_name, err)
@@ -1873,18 +2471,23 @@ class _ParallelRun:
       if prepared is None:
         continue
 
-      pending_stamp, input_snapshot = prepared
       if is_polling:
         on_tick, on_instr = self._engine._make_poll_callbacks(
             self._passport,
-            pending_stamp,
+            prepared.pending_stamp,
             self._save_callback,
             lock=self._state_lock,
             cancel_event=self._cancel_event,
         )
       else:
         on_tick, on_instr = None, None
-      self._start_worker(stage_name, input_snapshot, on_tick, on_instr)
+      self._start_worker(
+          stage_name,
+          prepared.input_snapshot,
+          prepared.subagent_request,
+          on_tick,
+          on_instr,
+      )
     return remaining_ready, progressed
 
   def _wait_for_done(
@@ -2005,6 +2608,6 @@ class _ParallelRun:
 
 
 GATE_FOOTER = (
-    "\n\nOperator action: follow the Instructions above, then resume with a"
-    " payload matching the Payload Schema."
+    "\n\nOperator action: follow the Instructions above, then run the Resume"
+    " command."
 )

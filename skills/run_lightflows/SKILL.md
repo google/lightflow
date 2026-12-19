@@ -1,6 +1,6 @@
 ---
 name: run_lightflows
-description: Executes, inspects, and resumes existing Lightflow DAG workflows via CLI (`lightflow`, or the equivalent `python3 -m lightflow`). Use when asked to run, dry-run, check status, visualize, resolve an `operator_action` human-in-the-loop checkpoint (`EXIT_CODE=2`), or recover a failed Lightflow run without authoring a new workflow. Run `start` directly without pre-reading the manifest or `actions.py`.
+description: Executes, inspects, and resumes existing Lightflow DAG workflows via CLI (`lightflow`, or the equivalent `python3 -m lightflow`). Use when asked to run, dry-run, check status, visualize, resolve an `operator_action` human-in-the-loop checkpoint (`EXIT_CODE=2`), handle a `subagent_action` dispatch (`EXIT_CODE=6`), or recover a failed Lightflow run without authoring a new workflow. Run `start` directly without pre-reading the manifest or `actions.py`.
 ---
 
 # Running & Resuming Lightflow Workflows (`run_lightflows`)
@@ -15,9 +15,11 @@ description: Executes, inspects, and resumes existing Lightflow DAG workflows vi
     exact `Resume with:` command. `--lightflow=<path>` accepts a manifest file
     or its directory.
 2.  **Skip redundant `status` calls & chain cleanup**: when `start` or `resume`
-    exits `0` (`Lightflow completed successfully!`), do **not** run `status`. If
-    asked to clean up afterwards, chain `start ... && cleanup ...` (`&&` stops
-    naturally at an `EXIT_CODE=2` gate).
+    exits `0` (`Lightflow completed successfully!`), do **not** run `status`
+    (each `subagent_action` prints a redacted `Output:` preview on `stdout`;
+    call `status --verbose` only if a preview is truncated and you need the full
+    JSON). If asked to clean up afterwards, chain `start ... && cleanup ...`
+    (`&&` stops naturally at an `EXIT_CODE=2` gate).
 
 ## 1. Commands
 
@@ -32,8 +34,12 @@ lightflow dry_run --lightflow=<dir_or_manifest> [--payload='{...}'] [--max_concu
 
 # Resolve a paused gate once its Instructions are satisfied (APPROVE sets approved=true itself;
 # pass --max_concurrency=<1..N> on parallel manifests to throttle down, 1 to serialize; cannot exceed manifest ceiling)
-lightflow resume --log_id=<id> --stage=<gate_stage> --resolution=APPROVE --payload='{...}' [--max_concurrency=<1..64>]
+lightflow resume --log_id=<id> --stage=<gate_stage> --resolution=APPROVE [--payload='{...}' | --payload=@file.json] [--max_concurrency=<1..64>]
 lightflow resume --log_id=<id> --stage=<gate_stage> --resolution=REJECT --comment="..."   # runs rollback_action; dependents are blocked
+
+# Submit a dispatched (or failed) subagent_action stage manually (advances automatically), report failure, or run bare `resume` after receipts are written
+lightflow resume --log_id=<id> --stage=<subagent_stage> --payload=@result.json   # preferred when JSON contains quotes; --payload='{...}' also works
+lightflow resume --log_id=<id> --stage=<subagent_stage> --status=FAILED --error='reason'
 
 # After fixing a failed stage or re-probing a waiting poll (--max_poll_wait_seconds=0 runs 1 tick and yields exit 5 if unmet)
 lightflow resume --log_id=<id> [--payload='{...}'] [--max_concurrency=<1..64>] [--max_poll_wait_seconds=<N>]
@@ -41,12 +47,24 @@ lightflow resume --log_id=<id> [--payload='{...}'] [--max_concurrency=<1..64>] [
 lightflow status --log_id=<id>     # one line per stage + any paused gate's Instructions, Schema, resume command; --verbose adds payload + stamp log
 lightflow list                     # every saved run: log ID, lightflow, state, last activity, manifest
 lightflow visualize --log_id=<id> --output=/tmp/viz.html
-lightflow cleanup --log_id=<id>    # deletes the run's state only; workflow artifacts on disk are untouched
+lightflow cleanup --log_id=<id>    # deletes saved state and local subagent dispatch bundles; workflow artifacts on disk are untouched
 ```
 
 ## 2. Exit Codes & Governance
 
 -   **`0` COMPLETED**: done; report the stage outputs printed to `stdout`.
+-   **`6` DISPATCHED (`subagent_action`)**: **not** a human gate — proceed
+    autonomously and follow the printed handoff instead of answering inline.
+    Never run `run_<id>.py` with `python3` (use `run_workflow` on Antigravity /
+    Jetski; on Claude Code / Codex / other hosts read `dispatch_<id>.json`,
+    spawn isolated subagent(s) honoring `toolset`, `context_files`, `workspace`,
+    and `inherit_context`, and write atomic `result_<stage>.json` receipts or
+    submit via `--stage=<name> --payload=@result.json` / `--payload='{...}'`),
+    then run bare `lightflow resume --log_id=<id>` (bare `resume` is only needed
+    after receipts or `run_workflow`; `--stage=... --payload=...` advances
+    automatically). See
+    [docs/reference.md](https://github.com/google/lightflow/blob/main/docs/reference.md)
+    for details.
 -   **`2` SUSPENDED at an `operator_action`**: follow the printed
     `Instructions`, then `resume` with a payload matching the `Payload Schema`.
     `--resolution=APPROVE` validates `--payload` against the gate's
@@ -59,9 +77,9 @@ lightflow cleanup --log_id=<id>    # deletes the run's state only; workflow arti
     re-opened: `resume --stage=<gate> --resolution=APPROVE --payload='{...}'`
     decides again in one call; a bare `resume --stage=<gate>` only re-opens it.
 -   **`status` exits like the run**: `0` completed · `1` failed, rejected, or
-    interrupted · `2` paused · `3` no saved state · `4` running in another
-    process (wait; don't `resume`) · `5` waiting: a `polling_policy` stage
-    yielded before its condition was met, nothing is broken — surface any
-    printed `Instructions:` and `resume` once it holds (use
+    interrupted · `6` dispatched (`subagent_action`) · `2` paused · `3` no saved
+    state · `4` running in another process (wait; don't `resume`) · `5` waiting:
+    a `polling_policy` stage yielded before its condition was met, nothing is
+    broken — surface any printed `Instructions:` and `resume` once it holds (use
     `--max_poll_wait_seconds=0` to probe once without blocking). Use `--verbose`
     only when you need the payload, stamp log, or Mermaid diagram.

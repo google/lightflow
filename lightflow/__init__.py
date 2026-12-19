@@ -21,20 +21,31 @@ try:
   from . import engine
   from . import lib
   from . import schema
+  from . import subagent_dispatch
   from . import visualizer
 except ImportError:
   from lightflow import engine  # pyrefly: ignore[missing-import]
   from lightflow import lib  # pyrefly: ignore[missing-import]
   from lightflow import schema  # pyrefly: ignore[missing-import]
+  from lightflow import subagent_dispatch  # pyrefly: ignore[missing-import]
   from lightflow import visualizer  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 
 EngineError = engine.EngineError
 MissingFieldError = engine.MissingFieldError
 StageTimeoutError = engine.StageTimeoutError
 OperatorActionSuspended = engine.OperatorActionSuspended
+SubagentDispatchSuspended = engine.SubagentDispatchSuspended
+SubagentDispatchRequest = engine.SubagentDispatchRequest
+SubagentDispatchReceipt = engine.SubagentDispatchReceipt
+SubagentDispatchBundle = engine.SubagentDispatchBundle
+batch_dir_for_dispatch = subagent_dispatch.batch_dir_for_dispatch
+dispatch_dir_for_run = subagent_dispatch.dispatch_dir_for_run
+read_dispatch_receipts = subagent_dispatch.read_dispatch_receipts
+result_path_for_stage = subagent_dispatch.result_path_for_stage
+write_stage_receipt = subagent_dispatch.write_stage_receipt
 SafeCelEvaluator = engine.SafeCelEvaluator
 LightflowEngine = engine.LightflowEngine
 evaluate_cel = engine.evaluate_cel
@@ -47,16 +58,21 @@ LightflowRunFailedError = lib.LightflowRunFailedError
 LightflowStateNotFoundError = lib.LightflowStateNotFoundError
 LightflowRunningError = lib.LightflowRunningError
 LightflowWaitingError = lib.LightflowWaitingError
+LightflowSubagentDispatchedError = lib.LightflowSubagentDispatchedError
 EXIT_FAILED = lib.EXIT_FAILED
 EXIT_SUSPENDED = lib.EXIT_SUSPENDED
 EXIT_NO_STATE = lib.EXIT_NO_STATE
 EXIT_RUNNING = lib.EXIT_RUNNING
 EXIT_WAITING = lib.EXIT_WAITING
+EXIT_DISPATCHED = lib.EXIT_DISPATCHED
 
 Lightflow = schema.Lightflow
 Stage = schema.Stage
 PythonAction = schema.PythonAction
 OperatorAction = schema.OperatorAction
+SubagentAction = schema.SubagentAction
+SubagentToolset = schema.SubagentToolset
+SubagentWorkspace = schema.SubagentWorkspace
 RetryPolicy = schema.RetryPolicy
 PollingPolicy = schema.PollingPolicy
 ActionDefinition = schema.ActionDefinition
@@ -74,6 +90,7 @@ generate_visualizer_html = visualizer.generate_visualizer_html
 __all__ = [
     "__version__",
     "ActionDefinition",
+    "EXIT_DISPATCHED",
     "EXIT_FAILED",
     "EXIT_NO_STATE",
     "EXIT_RUNNING",
@@ -88,6 +105,7 @@ __all__ = [
     "LightflowRunnerCLI",
     "LightflowRunningError",
     "LightflowStateNotFoundError",
+    "LightflowSubagentDispatchedError",
     "LightflowWaitingError",
     "MissingFieldError",
     "OperatorAction",
@@ -104,9 +122,22 @@ __all__ = [
     "Stamp",
     "StampReason",
     "StampStatus",
+    "SubagentAction",
+    "SubagentDispatchBundle",
+    "SubagentDispatchReceipt",
+    "SubagentDispatchRequest",
+    "SubagentDispatchSuspended",
+    "SubagentToolset",
+    "SubagentWorkspace",
     "TriggerRule",
+    "batch_dir_for_dispatch",
+    "dispatch_dir_for_run",
     "evaluate_cel",
     "generate_visualizer_html",
     "load_lightflow",
     "parse_lightflow_text",
+    "read_dispatch_receipts",
+    "result_path_for_stage",
+    "subagent_dispatch",
+    "write_stage_receipt",
 ]

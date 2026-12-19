@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import difflib
+import functools
 import operator
 import re
 import threading
@@ -63,6 +64,10 @@ class OperatorActionSuspended(Exception):
   """Raised when the workflow suspends at an operator action."""
 
 
+class SubagentDispatchSuspended(Exception):
+  """Raised when the workflow dispatches subagent_action stage(s) (exit 6)."""
+
+
 ManualGateSuspended = OperatorActionSuspended
 # pylint: enable=g-bad-exception-name
 
@@ -97,6 +102,10 @@ _ALLOWED_AST_NODES = (
 )
 
 
+_MAX_AST_DEPTH = 128
+_MAX_AST_NODES = 2048
+
+
 def _rewrite_cel_ternary(expr: str) -> str:
   """Rewrites CEL ternary syntax into Python conditional expressions.
 
@@ -114,7 +123,11 @@ def _rewrite_cel_ternary(expr: str) -> str:
     literals.append(m.group(0))
     return f"\x00{len(literals) - 1}\x00"
 
-  def _rewrite(s: str) -> str:
+  def _rewrite(s: str, rec_depth: int = 0) -> str:
+    if rec_depth > _MAX_AST_DEPTH:
+      raise SyntaxError(
+          f"CEL expression exceeds maximum nesting depth ({_MAX_AST_DEPTH})."
+      )
     if "?" not in s:
       return s
     depth = t_depth = 0
@@ -135,9 +148,10 @@ def _rewrite_cel_ternary(expr: str) -> str:
       if_t = s[q_idx + 1 : c_idx].strip()
       if_f = s[c_idx + 1 :].strip()
       if cond and if_t and if_f:
+        next_depth = rec_depth + 1
         return (
-            f"(({_rewrite(if_t)}) if ({_rewrite(cond)}) else"
-            f" ({_rewrite(if_f)}))"
+            f"(({_rewrite(if_t, next_depth)}) if ({_rewrite(cond, next_depth)})"
+            f" else ({_rewrite(if_f, next_depth)}))"
         )
     out, start, depth = [], 0, 0
     for i, ch in enumerate(s):
@@ -148,6 +162,7 @@ def _rewrite_cel_ternary(expr: str) -> str:
       if ch in ")]}" and depth == 0:
         inner = s[start:i]
         if "?" in inner:
+          next_depth = rec_depth + 1
           parts, p_start, p_depth = [], 0, 0
           for j, c in enumerate(inner):
             p_depth += (c in "([{") - (c in ")]}")
@@ -172,14 +187,14 @@ def _rewrite_cel_ternary(expr: str) -> str:
                       sep_idx = j
                       break
               if sep_idx != -1:
-                k_part = _rewrite(entry[:sep_idx])
-                v_part = _rewrite(entry[sep_idx + 1 :])
+                k_part = _rewrite(entry[:sep_idx], next_depth)
+                v_part = _rewrite(entry[sep_idx + 1 :], next_depth)
                 rewritten_parts.append(f"{k_part}:{v_part}")
               else:
-                rewritten_parts.append(_rewrite(entry))
+                rewritten_parts.append(_rewrite(entry, next_depth))
             inner = ", ".join(rewritten_parts)
           else:
-            inner = ", ".join(_rewrite(p) for p in parts)
+            inner = ", ".join(_rewrite(p, next_depth) for p in parts)
         out.append(inner + ch)
         start = i + 1
     out.append(s[start:])
@@ -190,13 +205,25 @@ def _rewrite_cel_ternary(expr: str) -> str:
 
 
 def _validate_ast(node: ast.AST) -> None:
-  """Validates that `node` uses only AST constructs supported by CEL-lite."""
+  """Validates AST constructs, nesting depth, and node count for CEL-lite."""
   allowed = (
       *_ALLOWED_AST_NODES,
       *SafeCelEvaluator.OPERATOR_MAP,
       *SafeCelEvaluator.UNARY_OP_MAP,
   )
-  for sub in ast.walk(node):
+  stack: list[tuple[ast.AST, int]] = [(node, 1)]
+  node_count = 0
+  while stack:
+    sub, depth = stack.pop()
+    node_count += 1
+    if depth > _MAX_AST_DEPTH:
+      raise SyntaxError(
+          f"CEL expression exceeds maximum nesting depth ({_MAX_AST_DEPTH})."
+      )
+    if node_count > _MAX_AST_NODES:
+      raise SyntaxError(
+          f"CEL expression exceeds maximum AST node count ({_MAX_AST_NODES})."
+      )
     if isinstance(sub, ast.Call):
       if sub.keywords:
         raise SyntaxError(
@@ -217,24 +244,14 @@ def _validate_ast(node: ast.AST) -> None:
       )
     if not isinstance(sub, allowed):
       raise SyntaxError(f"Unsupported AST node type: {type(sub).__name__}")
+    next_depth = depth + 1
+    for child in ast.iter_child_nodes(sub):
+      stack.append((child, next_depth))
 
 
-def parse_expression(expr: str) -> Optional[ast.Expression]:
-  """Normalises CEL-style operators and parses an expression.
-
-  Split out of evaluation so that `compile()` can reject a malformed
-  expression without a payload to evaluate it against, using exactly the
-  grammar the evaluator will later accept.
-
-  Args:
-    expr: The expression source.
-
-  Returns:
-    The parsed tree, or None if the expression is blank.
-
-  Raises:
-    SyntaxError: If the source is not a parseable expression.
-  """
+@functools.lru_cache(maxsize=512)
+def _parse_expression_cached(expr: str) -> Optional[ast.Expression]:
+  """Cached implementation of `parse_expression`."""
   if not expr.strip():
     return None
 
@@ -250,13 +267,42 @@ def parse_expression(expr: str) -> Optional[ast.Expression]:
       raise SyntaxError("Unsupported operator '~' in CEL expression.")
     return match.group(1)
 
-  rewritten = _rewrite_cel_ternary(expr)
-  py_expr = _CEL_OPERATOR_PATTERN.sub(replace_ops, rewritten).strip()
-  tree = ast.parse(
-      f"(\n{py_expr}\n)" if "\n" in py_expr else py_expr, mode="eval"
-  )
+  try:
+    rewritten = _rewrite_cel_ternary(expr)
+    py_expr = _CEL_OPERATOR_PATTERN.sub(replace_ops, rewritten).strip()
+    tree = ast.parse(
+        f"(\n{py_expr}\n)" if "\n" in py_expr else py_expr, mode="eval"
+    )
+  except RecursionError as exc:
+    raise SyntaxError(
+        f"CEL expression exceeds maximum nesting depth ({_MAX_AST_DEPTH})."
+    ) from exc
   _validate_ast(tree.body)
   return tree
+
+
+def parse_expression(expr: str) -> Optional[ast.Expression]:
+  """Normalises CEL-style operators and parses an expression.
+
+  Split out of evaluation so that `compile()` can reject a malformed
+  expression without a payload to evaluate it against, using exactly the
+  grammar the evaluator will later accept. Parsed trees are cached; callers
+  must treat the returned AST as read-only.
+
+  Args:
+    expr: The expression source.
+
+  Returns:
+    The parsed tree, or None if the expression is blank.
+
+  Raises:
+    SyntaxError: If the source is not a parseable expression or exceeds AST
+      depth/node caps.
+    TypeError: If `expr` is not a string.
+  """
+  if not isinstance(expr, str):
+    raise TypeError(f"Expected string, got {type(expr).__name__}")
+  return _parse_expression_cached(expr)
 
 
 def _is_payload_node(node: ast.AST) -> bool:
@@ -421,6 +467,142 @@ def extract_top_level_payload_refs(
       skip_has_calls=not include_optional,
       exclude_keys=(STAGE_OUTPUTS_KEY,),
   )
+
+
+def _is_rooted_on_payload(node: ast.AST) -> bool:
+  """Returns True when `node` is `payload` or an expression derived from it."""
+  if _is_payload_node(node):
+    return True
+  if isinstance(node, (ast.Attribute, ast.Subscript)):
+    return _is_rooted_on_payload(node.value)
+  if (
+      isinstance(node, ast.Call)
+      and isinstance(node.func, ast.Attribute)
+      and node.func.attr == "get"
+  ):
+    return _is_rooted_on_payload(node.func.value)
+  if isinstance(node, ast.IfExp):
+    return _is_rooted_on_payload(node.body) or _is_rooted_on_payload(
+        node.orelse
+    )
+  if isinstance(node, (ast.List, ast.Tuple)):
+    return any(_is_rooted_on_payload(elt) for elt in node.elts)
+  if isinstance(node, ast.Dict):
+    return any(
+        val is not None and _is_rooted_on_payload(val) for val in node.values
+    )
+  if isinstance(node, ast.BoolOp):
+    return any(_is_rooted_on_payload(val) for val in node.values)
+  if isinstance(node, ast.BinOp):
+    return _is_rooted_on_payload(node.left) or _is_rooted_on_payload(node.right)
+  return False
+
+
+def _is_payload_container_node(node: ast.AST) -> bool:
+  """True for `payload`, `payload.outputs`, or `payload.outputs.<stage>`."""
+  # Deeper field paths (`payload.outputs.<stage>.<field>`) are intentionally
+  # excluded so scalar conversions like `string(payload.outputs.prep.count)`
+  # work when `secret_keys` is set; runtime recursive `redact_payload` handles
+  # nested dicts inside stage outputs.
+  if _is_payload_node(node) or _is_payload_outputs_node(node):
+    return True
+  if isinstance(node, (ast.Attribute, ast.Subscript)):
+    return _is_payload_outputs_node(node.value)
+  if (
+      isinstance(node, ast.Call)
+      and isinstance(node.func, ast.Attribute)
+      and node.func.attr == "get"
+      and _is_payload_outputs_node(node.func.value)
+  ):
+    return True
+  return False
+
+
+def extract_payload_key_refs(tree: Optional[ast.Expression]) -> list[str]:
+  """Extracts payload key names accessed at any depth (excluding stage names)."""
+  root_refs = _extract_dict_key_refs(
+      tree,
+      _is_payload_node,
+      include_optional=True,
+      exclude_keys=(STAGE_OUTPUTS_KEY,),
+  )
+  nested_refs = _extract_dict_key_refs(
+      tree,
+      lambda node: (
+          _is_rooted_on_payload(node)
+          and not _is_payload_node(node)
+          and not _is_payload_outputs_node(node)
+      ),
+      include_optional=True,
+  )
+  refs = list(root_refs)
+  for key in nested_refs:
+    if key not in refs:
+      refs.append(key)
+  return refs
+
+
+def has_opaque_payload_access(tree: Optional[ast.Expression]) -> bool:
+  """True when `tree` uses dynamic payload key access or container str()."""
+  if tree is None:
+    return False
+  if _is_payload_container_node(tree.body):
+    return True
+  for node in ast.walk(tree):
+    if isinstance(node, ast.Subscript) and _is_rooted_on_payload(node.value):
+      sl = node.slice
+      if isinstance(sl, ast.Constant) and isinstance(sl.value, (str, int)):
+        continue
+      if (
+          isinstance(sl, ast.UnaryOp)
+          and isinstance(sl.op, ast.USub)
+          and isinstance(sl.operand, ast.Constant)
+          and isinstance(sl.operand.value, int)
+          and not isinstance(sl.operand.value, bool)
+      ):
+        continue
+      return True
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.args
+        and not (
+            isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        )
+        and (
+            (
+                node.func.attr in ("get", "has")
+                and _is_rooted_on_payload(node.func.value)
+            )
+            or (
+                node.func.attr == "contains"
+                and _is_payload_container_node(node.func.value)
+            )
+        )
+    ):
+      return True
+    if isinstance(node, ast.Compare):
+      prev: ast.AST = node.left
+      for op, comp in zip(node.ops, node.comparators):
+        if isinstance(op, (ast.In, ast.NotIn)) and _is_payload_container_node(
+            comp
+        ):
+          lhs = prev
+          while isinstance(lhs, ast.UnaryOp) and isinstance(lhs.op, ast.Invert):
+            lhs = lhs.operand
+          if not (isinstance(lhs, ast.Constant) and isinstance(lhs.value, str)):
+            return True
+        prev = comp
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in ("string", "str")
+        and len(node.args) == 1
+        and _is_payload_container_node(node.args[0])
+    ):
+      return True
+  return False
 
 
 _MAX_SEQUENCE_REPEAT = 10_000

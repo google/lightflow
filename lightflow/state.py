@@ -111,6 +111,26 @@ class LightflowWaitingError(Exception):
     self.already_reported = already_reported
 
 
+class LightflowSubagentDispatchedError(Exception):
+  """Raised when subagent_action stage(s) are dispatched externally (exit 6).
+
+  Attributes:
+    already_reported: True when the raiser already printed the handoff banner.
+    bundle: Optional `SubagentDispatchBundle` written to disk for this batch.
+  """
+
+  def __init__(
+      self,
+      message: str,
+      *,
+      already_reported: bool = False,
+      bundle: Any = None,
+  ):
+    super().__init__(message)
+    self.already_reported = already_reported
+    self.bundle = bundle
+
+
 # Process exit code for a failed run, compile error, or other error.
 EXIT_FAILED = 1
 
@@ -128,8 +148,13 @@ EXIT_RUNNING = 4
 # an external condition. Not a failure; `resume` once the condition is met.
 EXIT_WAITING = 5
 
+# Process exit code when one or more `subagent_action` stages were dispatched
+# to an external subagent runner.
+EXIT_DISPATCHED = 6
+
 _STAMP_ICONS = {
     "PENDING": "🔄",
+    "DISPATCHED": "🤖",
     "COMPLETED": "✅",
     "SKIPPED": "⏭️",
     "FAILED": "❌",
@@ -801,6 +826,8 @@ def effective_status_name(stamp: Any) -> str:
     name = schema.StampStatus.Name(stamp.status)
     reason = stamp.reason
     message = stamp.message or ""
+  if name == "PENDING" and engine.is_subagent_dispatch_stamp(stamp):
+    return "DISPATCHED"
   if name != "FAILED":
     return name
   by_reason = {
@@ -851,6 +878,8 @@ def run_state(
     return "FAILED"
   if any(effective[s] == "REJECTED" for s in names):
     return "REJECTED"
+  if any(effective[s] == "DISPATCHED" for s in names):
+    return "DISPATCHED"
   if any(effective[s] == "PAUSED" for s in names):
     return "PAUSED"
   if any(effective[s] == "WAITING" for s in names):
@@ -964,31 +993,25 @@ def _raise_for_run_state(
     *,
     resume_hint: str = "",
     waiting: Optional[list[str]] = None,
+    dispatched: Optional[list[str]] = None,
     payload_hint: str = "",
+    already_reported_dispatched: bool = False,
 ) -> None:
-  """Raises the exception the runner maps to `state`'s exit code.
-
-  Args:
-    state: Effective run state computed by `status`.
-    paused: Stages paused at an operator gate.
-    failed: Stages whose own work failed.
-    rejected: Gates an operator rejected.
-    unfinished: Stages not yet COMPLETED or SKIPPED.
-    resume_hint: Concrete `resume` command for the message.
-    waiting: Polling stages that yielded.
-    payload_hint: Schema-derived `--payload` placeholder for a rejected gate.
-
-  Raises:
-    LightflowRunningError: Another process holds the lock (exit 4).
-    LightflowAlreadyPausedError: Paused at a gate (exit 2).
-    LightflowRunFailedError: Failed, rejected, or unfinished (exit 1).
-    LightflowWaitingError: Parked on a polling stage (exit 5).
-  """
+  """Raises the exception the runner maps to `state`'s exit code."""
   waiting = waiting or []
+  dispatched = dispatched or []
   if state == "RUNNING":
     raise LightflowRunningError(
         "Lightflow is running in another process. Wait for it to finish and"
         " check 'status' again; do not run 'resume' or 'start' meanwhile."
+    )
+  if state == "DISPATCHED":
+    cmd = resume_hint or "lightflow resume --log_id=<id>"
+    raise LightflowSubagentDispatchedError(
+        "Lightflow has dispatched subagent stage(s)"
+        f" {', '.join(dispatched)}. Run the dispatched subagent stage(s), then"
+        f" continue with: {cmd}",
+        already_reported=already_reported_dispatched,
     )
   if state == "PAUSED":
     raise LightflowAlreadyPausedError(
@@ -1046,6 +1069,17 @@ def _parse_payload_arg(
         raw_json = sys.stdin.read().lstrip("\ufeff")
       else:
         file_path = os.path.expanduser(file_ref)
+        if not os.path.isabs(file_path):
+          for env_var in (
+              "BUILD_WORKING_DIRECTORY",
+              "BUILD_WORKSPACE_DIRECTORY",
+          ):
+            base = os.environ.get(env_var, "").strip()
+            if base:
+              candidate = os.path.join(base, file_path)
+              if os.path.exists(candidate):
+                file_path = candidate
+                break
         try:
           with open(file_path, "r", encoding="utf-8-sig") as f:
             raw_json = f.read()
@@ -1194,6 +1228,7 @@ def collect_runs(
 
 _STATE_ICONS = {
     "RUNNING": "🔄",
+    "DISPATCHED": "🤖",
     "PAUSED": "⏸️",
     "FAILED": "❌",
     "REJECTED": "🛑",
@@ -1513,6 +1548,8 @@ def _summarise_run(
     state = "FAILED"
   elif "REJECTED" in states:
     state = "REJECTED"
+  elif "DISPATCHED" in states:
+    state = "DISPATCHED"
   elif "PAUSED" in states:
     state = "PAUSED"
   elif "WAITING" in states:

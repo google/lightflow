@@ -18,7 +18,7 @@ stages:
       operator gates, and stage output keys before writing code.
     operator_action:
       instructions: >-
-        'Step 1 (Align on Design & Contracts): Discuss with the user: (1) which stages are read/compute vs. external write/mutate stages (one side effect per stage so Passport checkpointing prevents duplicate mutations), (2) which stages pause at an operator_action gate, and (3) what output dictionary keys each stage produces under payload.outputs.<stage>. Once aligned, resolve this gate.'
+        'Step 1 (Align on Design & Contracts): Discuss with the user: (1) which stages are deterministic python_action read/compute vs. external write/mutate stages (one side effect per stage so Passport checkpointing prevents duplicate mutations), (2) which stages delegate isolated LLM judgment to a subagent_action (with controlled context_files, toolset, and json_schema), (3) which stages pause at an operator_action gate for the main agent / human operator, and (4) what output dictionary keys each stage produces under payload.outputs.<stage>. Once aligned, resolve this gate.'
       json_schema:
         type: object
         required:
@@ -94,7 +94,7 @@ stages:
     run_if: "payload.outputs.align_on_design.has_python_actions == false || has(payload.outputs.verify_actions.verified_actions)"
     operator_action:
       instructions: >-
-        'Step 3 (Draft & Explain Manifest): Create lightflow.yaml (with strict_expressions: true) in ' + payload.outputs.align_on_design.target_dir + ' for ' + payload.outputs.align_on_design.workflow_name + '. Ensure every payload.outputs.<stage>.<key> expression references an upstream stage in run_after. Explain the DAG to the user and resolve this gate to run automated dry_run validation and generate visualizer.html.'
+        'Step 3 (Draft & Explain Manifest): Create lightflow.yaml (with strict_expressions: true) in ' + payload.outputs.align_on_design.target_dir + ' for ' + payload.outputs.align_on_design.workflow_name + '. Ensure every payload.outputs.<stage>.<key> expression (including run_if, instructions, subagent_action.prompt, and subagent_action.context_files) references an upstream stage in run_after. Explain the DAG to the user and resolve this gate to run automated dry_run validation and generate visualizer.html.'
       json_schema:
         type: object
         required:

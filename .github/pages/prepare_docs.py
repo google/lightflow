@@ -64,6 +64,11 @@ EXAMPLES = [
         "Parallel Release Checks Example",
         "Fan-out / fan-in DAG demonstrating bounded local parallelism (max_concurrency: 3), outputs-only isolation, rollback, and selective resume in Lightflow.",
     ),
+    (
+        "subagent_review_pipeline",
+        "Subagent Review Pipeline Example",
+        "6-stage hybrid DAG combining Python staging, parallel READ_ONLY subagents, toolset NONE synthesis, an operator gate, and idempotent report publishing.",
+    ),
 ]
 
 
@@ -93,6 +98,7 @@ def _rewrite_readme(text: str) -> str:
       ("](./skills/create_lightflows/SKILL.md)", "](skills/create_lightflows.md)"),
       ("](./skills/create_lightflows/SKILL.md#", "](skills/create_lightflows.md#"),
       ("](./plugin.json)", f"]({REPO_URL}/blob/main/plugin.json)"),
+      ("](./.claude-plugin/plugin.json)", f"]({REPO_URL}/blob/main/.claude-plugin/plugin.json)"),
       ("](./AGENTS.md)", f"]({REPO_URL}/blob/main/AGENTS.md)"),
       ("](./CLAUDE.md)", f"]({REPO_URL}/blob/main/CLAUDE.md)"),
       ("](./LICENSE)", f"]({REPO_URL}/blob/main/LICENSE)"),
@@ -152,7 +158,7 @@ def main() -> None:
   (STAGE / "reference.md").write_text(
       _with_frontmatter(
           "Technical Reference",
-          "Complete Lightflow manifest schema (lightflow.yaml), CEL-lite expressions, polling_policy, TrackedPayload delta outputs, secret redaction, and CLI exit codes 0-5.",
+          "Complete Lightflow manifest schema (lightflow.yaml), CEL-lite expressions, polling_policy, subagent_action, TrackedPayload delta outputs, secret redaction, and CLI exit codes 0-6.",
           _rewrite_reference((ROOT / "docs" / "reference.md").read_text(encoding="utf-8")),
       ),
       encoding="utf-8",

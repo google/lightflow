@@ -439,6 +439,13 @@ def run_cli() -> None:
   ) as e:
     print(f"\n{e}")
     sys.exit(lib.EXIT_SUSPENDED)
+  except (
+      engine.SubagentDispatchSuspended,
+      lib.LightflowSubagentDispatchedError,
+  ) as e:
+    if not getattr(e, "already_reported", False):
+      print(f"\n{e}")
+    sys.exit(lib.EXIT_DISPATCHED)
   except lib.LightflowAlreadyCompletedError as e:
     print(f"\n{e}")
     sys.exit(0)

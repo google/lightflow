@@ -22,8 +22,38 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install package and dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -e .
+      - name: Install built wheel (non-editable) and dependencies
+        run: python -m pip install --upgrade pip && python -m pip install .
+      - name: Smoke-test installed wheel outside source tree
+        shell: python
+        run: |
+          import os, pathlib, shutil, subprocess, sys, tempfile
+          repo = pathlib.Path.cwd().resolve()
+          with tempfile.TemporaryDirectory() as tmp:
+            ex = pathlib.Path(tmp) / "examples" / "subagent_review_pipeline"
+            shutil.copytree(repo / "examples" / "subagent_review_pipeline", ex)
+            env = os.environ.copy()
+            env["LIGHTFLOW_STATE_DIR"] = str(pathlib.Path(tmp) / "state")
+            env["LIGHTFLOW_DISPATCH_DIR"] = str(pathlib.Path(tmp) / "dispatch")
+            env["PYTHONPATH"] = str(tmp)
+            env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+            where = subprocess.run(
+                [sys.executable, "-c", "import lightflow, pathlib; print(pathlib.Path(lightflow.__file__).resolve())"],
+                cwd=tmp, env=env, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            print("Installed wheel lightflow.__file__:", where)
+            assert not pathlib.Path(where).is_relative_to(repo), f"Expected site-packages, got {where}"
+            lf_bin = shutil.which("lightflow")
+            assert lf_bin, "lightflow console script not found on PATH"
+            lf = str(ex / "lightflow.yaml")
+            subprocess.run([lf_bin, "dry_run", f"--lightflow={lf}"], cwd=tmp, env=env, check=True)
+            res = subprocess.run([lf_bin, "start", f"--lightflow={lf}", "--log_id=wheel_smoke"], cwd=tmp, env=env)
+            assert res.returncode == 6, f"Expected exit 6, got {res.returncode}"
+            res_st = subprocess.run([lf_bin, "status", "--log_id=wheel_smoke"], cwd=tmp, env=env)
+            assert res_st.returncode == 6, f"Expected exit 6, got {res_st.returncode}"
+            viz = pathlib.Path(tmp) / "viz.html"
+            subprocess.run([lf_bin, "visualize", "--log_id=wheel_smoke", f"--output={viz}"], cwd=tmp, env=env, check=True)
+            assert viz.is_file() and viz.stat().st_size > 2000
       - name: Run unit test suite
         run: python -B -m unittest discover -s tests -v
 
@@ -32,7 +62,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Run unit tests without PyYAML or jsonschema installed

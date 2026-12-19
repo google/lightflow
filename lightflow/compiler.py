@@ -28,15 +28,55 @@ from typing import Any, Optional
 try:
   from . import cel_lite
   from . import schema
+  from . import subagent_dispatch
 except ImportError:
   from lightflow import cel_lite  # pyrefly: ignore[missing-import]
   from lightflow import schema  # pyrefly: ignore[missing-import]
+  from lightflow import subagent_dispatch  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
 EngineError = cel_lite.EngineError
 parse_expression = cel_lite.parse_expression
 extract_payload_output_stage_refs = cel_lite.extract_payload_output_stage_refs
 extract_top_level_payload_refs = cel_lite.extract_top_level_payload_refs
+extract_payload_key_refs = cel_lite.extract_payload_key_refs
+has_opaque_payload_access = cel_lite.has_opaque_payload_access
+
+
+def effective_subagent_toolset(action: schema.SubagentAction) -> str:
+  """Returns the normalized toolset name (`READ_WRITE`, `READ_ONLY`, `NONE`)."""
+  raw = getattr(action, "toolset", 0)
+  if raw in (0, schema.SubagentAction.TOOLSET_UNSPECIFIED):
+    return "READ_WRITE"
+  if raw == schema.SubagentAction.READ_WRITE:
+    return "READ_WRITE"
+  if raw == schema.SubagentAction.READ_ONLY:
+    return "READ_ONLY"
+  if raw == schema.SubagentAction.NONE:
+    return "NONE"
+  raise EngineError(
+      f"Unknown subagent_action.toolset {raw!r}; expected READ_WRITE,"
+      " READ_ONLY, or NONE."
+  )
+
+
+def effective_subagent_workspace(action: schema.SubagentAction) -> str:
+  """Returns the normalized workspace mode (`inherit`, `branch`, `share`)."""
+  raw = getattr(action, "workspace", 0)
+  if raw in (
+      0,
+      schema.SubagentAction.WORKSPACE_MODE_UNSPECIFIED,
+      schema.SubagentAction.INHERIT,
+  ):
+    return "inherit"
+  if raw == schema.SubagentAction.BRANCH:
+    return "branch"
+  if raw == schema.SubagentAction.SHARE:
+    return "share"
+  raise EngineError(
+      f"Unknown subagent_action.workspace {raw!r}; expected INHERIT, BRANCH,"
+      " or SHARE."
+  )
 
 
 def load_lightflow(path: str) -> schema.Lightflow:
@@ -157,6 +197,27 @@ def _schema_required_keys(json_schema: Any) -> Optional[list[str]]:
   return [str(k) for k in required]
 
 
+def _schema_optional_keys(
+    json_schema: Any, required_keys: list[str]
+) -> list[str]:
+  """Returns non-required schema property keys (excluding `approved`)."""
+  if not json_schema:
+    return []
+  schema_obj: Any = json_schema
+  if isinstance(json_schema, str):
+    try:
+      schema_obj = json.loads(json_schema)
+    except (TypeError, ValueError):
+      return []
+  if not isinstance(schema_obj, dict):
+    return []
+  props = schema_obj.get("properties")
+  if not isinstance(props, dict):
+    return []
+  req_set = set(required_keys) | {"approved"}
+  return [str(k) for k in props if str(k) not in req_set]
+
+
 def resume_note(json_schema: Any) -> str:
   """One-line explanation printed under `Resume with:` for a paused gate.
 
@@ -175,15 +236,19 @@ def resume_note(json_schema: Any) -> str:
   """
   required = _schema_required_keys(json_schema)
   if required is None:
-    remaining = "the keys the schema requires"
+    needs = "--payload only needs: the keys the schema requires."
   else:
     others = [k for k in required if k != "approved"]
-    remaining = ", ".join(others) if others else "nothing"
-  needs = (
-      f"--payload only needs: {remaining}."
-      if remaining != "nothing"
-      else "no --payload is needed."
-  )
+    if others:
+      needs = f"--payload only needs: {', '.join(others)}."
+    else:
+      optional = _schema_optional_keys(json_schema, required)
+      if optional:
+        needs = (
+            f"no --payload is needed (optional fields: {', '.join(optional)})."
+        )
+      else:
+        needs = "no --payload is needed."
   return (
       f"(--resolution=APPROVE records approved=true for you; {needs}"
       ' To decline: --resolution=REJECT --comment="<reason>".)'
@@ -396,13 +461,20 @@ class CompilerMixin:
     if (
         not stage.HasField("python_action")
         and not stage.HasField("operator_action")
+        and not stage.HasField("subagent_action")
         and not stage.HasField("polling_policy")
     ):
       raise EngineError(
           f"Stage '{stage.name}' has no defined action (specify"
-          " python_action, operator_action, or polling_policy)."
+          " python_action, operator_action, subagent_action, or"
+          " polling_policy)."
       )
     if stage.HasField("polling_policy") and stage.polling_policy:
+      if stage.HasField("subagent_action") and stage.subagent_action:
+        raise EngineError(
+            f"Stage '{stage.name}': subagent_action cannot be combined with"
+            " polling_policy."
+        )
       if stage.HasField("retry_policy") and stage.retry_policy:
         raise EngineError(
             f"Stage '{stage.name}' combines polling_policy with"
@@ -587,12 +659,130 @@ class CompilerMixin:
             f"Stage '{stage.name}': operator_action has an invalid"
             f" json_schema: {e}"
         ) from e
+    if stage.HasField("subagent_action") and stage.subagent_action:
+      self._validate_subagent_action(stage, parsed_expressions)
     if stage.HasField("timeout_seconds") and stage.timeout_seconds is not None:
       if stage.timeout_seconds < 0 or stage.timeout_seconds > 86400:
         raise EngineError(
             f"Stage '{stage.name}': timeout_seconds must be between 0 and"
             f" 86400, got {stage.timeout_seconds}."
         )
+
+  def _validate_subagent_secret_expr(
+      self,
+      stage_name: str,
+      field_label: str,
+      tree: Optional[ast.Expression],
+  ) -> None:
+    """Rejects direct or opaque `secret_keys` access in subagent expressions."""
+    if not self.workflow.secret_keys:
+      return
+    secret_set = set(self.workflow.secret_keys)
+    leaked = [
+        key for key in extract_payload_key_refs(tree) if key in secret_set
+    ]
+    if leaked:
+      raise EngineError(
+          f"Stage '{stage_name}' ({field_label}) references secret_keys"
+          f" {sorted(leaked)!r}; secret values are redacted before subagent"
+          " dispatch and cannot be embedded in subagent prompts or"
+          " context_files."
+      )
+    if has_opaque_payload_access(tree):
+      raise EngineError(
+          f"Stage '{stage_name}' ({field_label}) uses dynamic payload key"
+          " access or stringifies a whole payload container while"
+          " `secret_keys` is configured; reference explicit non-secret keys"
+          " instead."
+      )
+
+  def _validate_subagent_action(
+      self,
+      stage: schema.Stage,
+      parsed_expressions: dict[str, list[tuple[str, Optional[ast.Expression]]]],
+  ) -> None:
+    """Validates a `subagent_action` stage's prompt, files, toolset & schema."""
+    subagent_dispatch.validate_stage_name(stage.name)
+    if stage.HasField("python_action") and stage.python_action:
+      raise EngineError(
+          f"Stage '{stage.name}': cannot set both python_action and"
+          " subagent_action."
+      )
+    if stage.HasField("operator_action") and stage.operator_action:
+      raise EngineError(
+          f"Stage '{stage.name}': cannot set both operator_action and"
+          " subagent_action."
+      )
+    if stage.HasField("polling_policy") and stage.polling_policy:
+      raise EngineError(
+          f"Stage '{stage.name}': subagent_action cannot be combined with"
+          " polling_policy."
+      )
+    if stage.HasField("retry_policy") and stage.retry_policy:
+      raise EngineError(
+          f"Stage '{stage.name}' combines subagent_action with retry_policy."
+          " Retry policies are not supported on subagent_action stages; use"
+          " 'resume' to retry failed subagent stages."
+      )
+    action = stage.subagent_action
+    assert action is not None
+    if not action.prompt or not action.prompt.strip():
+      raise EngineError(
+          f"Stage '{stage.name}': subagent_action.prompt must be a non-empty"
+          " expression."
+      )
+    if action.json_schema and action.json_schema.strip():
+      try:
+        schema_dict = json.loads(action.json_schema)
+        if not isinstance(schema_dict, dict):
+          raise ValueError("json_schema must be a JSON object.")
+        check_json_schema(schema_dict)
+      except Exception as e:
+        raise EngineError(
+            f"Stage '{stage.name}': subagent_action has an invalid"
+            f" json_schema: {e}"
+        ) from e
+      schema_type = schema_dict.get("type")
+      if schema_type != "object":
+        raise EngineError(
+            f"Stage '{stage.name}': subagent_action.json_schema must describe"
+            f" a JSON object (type: 'object'), got type={schema_type!r}."
+        )
+    effective_subagent_toolset(action)
+    effective_subagent_workspace(action)
+    try:
+      prompt_tree = parse_expression(action.prompt)
+    except (SyntaxError, ValueError) as e:
+      raise EngineError(
+          f"Stage '{stage.name}': subagent_action.prompt is not a parseable"
+          f" expression: {e}. It is evaluated, not emitted verbatim, so a"
+          " constant has to be quoted inside the string -- \"'some text'\""
+          ' rather than "some text".'
+      ) from e
+    parsed_expressions.setdefault(stage.name, []).append(
+        ("subagent_action.prompt", prompt_tree)
+    )
+    self._validate_subagent_secret_expr(
+        stage.name, "subagent_action.prompt", prompt_tree
+    )
+    for idx, file_expr in enumerate(action.context_files):
+      if not file_expr or not file_expr.strip():
+        raise EngineError(
+            f"Stage '{stage.name}': subagent_action.context_files[{idx}]"
+            " cannot be empty or whitespace-only."
+        )
+      try:
+        file_tree = parse_expression(file_expr)
+      except (SyntaxError, ValueError) as e:
+        raise EngineError(
+            f"Stage '{stage.name}': subagent_action.context_files[{idx}] is"
+            f" not a parseable expression: {e}. Wrap literal paths in quotes"
+            " (e.g. \"'docs/spec.md'\") or reference"
+            " payload.outputs.<stage>.<key>."
+        ) from e
+      label = f"subagent_action.context_files[{idx}]"
+      parsed_expressions.setdefault(stage.name, []).append((label, file_tree))
+      self._validate_subagent_secret_expr(stage.name, label, file_tree)
 
   def _build_topological_sorter(self) -> graphlib.TopologicalSorter[str]:
     """Builds a fresh `TopologicalSorter` over the workflow DAG."""
