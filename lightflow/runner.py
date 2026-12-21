@@ -457,10 +457,14 @@ def run_cli() -> None:
   except lib.LightflowWaitingError as e:
     if not e.already_reported:
       print(f"\n{e}")
+      if getattr(e, "env_note", ""):
+        print(e.env_note)
     sys.exit(lib.EXIT_WAITING)
   except lib.LightflowRunFailedError as e:
     if not e.already_reported:
       print(f"\n{e}")
+      if getattr(e, "env_note", ""):
+        print(e.env_note)
     sys.exit(lib.EXIT_FAILED)
   except lib.LightflowStateNotFoundError as e:
     print(f"\n{e}")

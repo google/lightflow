@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
+import enum
 import hashlib
 import importlib
 import importlib.util
@@ -28,7 +30,7 @@ import sys
 import threading
 import time
 import traceback
-from typing import Any, Callable, Collection, Optional
+from typing import Any, Callable, Collection, NamedTuple, Optional, Sequence
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -36,16 +38,19 @@ try:
   from . import notifications
   from . import payload as payload_lib
   from . import schema
+  from . import subagent_dispatch
 except ImportError:
   from lightflow import cel_lite  # pyrefly: ignore[missing-import]
   from lightflow import notifications  # pyrefly: ignore[missing-import]
   from lightflow import payload as payload_lib  # pyrefly: ignore[missing-import]
   from lightflow import schema  # pyrefly: ignore[missing-import]
+  from lightflow import subagent_dispatch  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
 EngineError = cel_lite.EngineError
 StageTimeoutError = cel_lite.StageTimeoutError
 redact_text = payload_lib.redact_text
+redact_text_multi = payload_lib.redact_text_multi
 static_kwargs_dict = payload_lib.static_kwargs_dict
 
 _LOADED_MODULE_HASHES: dict[str, bytes] = {}
@@ -260,6 +265,76 @@ def _sleep_or_cancel(
     time.sleep(seconds)
 
 
+def _is_polling_stage(stage: Optional[schema.Stage]) -> bool:
+  """True when `stage` defines a polling policy."""
+  return bool(
+      stage and stage.HasField("polling_policy") and stage.polling_policy
+  )
+
+
+def _is_gate_stage(stage: Optional[schema.Stage]) -> bool:
+  """True when `stage` defines an operator-action gate."""
+  return bool(
+      stage and stage.HasField("operator_action") and stage.operator_action
+  )
+
+
+def _is_subagent_stage(stage: Optional[schema.Stage]) -> bool:
+  """True when `stage` defines a subagent action."""
+  return bool(
+      stage and stage.HasField("subagent_action") and stage.subagent_action
+  )
+
+
+def _is_python_stage(stage: Optional[schema.Stage]) -> bool:
+  """True when `stage` defines a Python action."""
+  return bool(stage and stage.HasField("python_action") and stage.python_action)
+
+
+class _PrepKind(enum.Enum):
+  """Outcome of coordinator stage preparation before optional worker run."""
+
+  READY = "ready"
+  TERMINAL = "terminal"
+  DEFERRED = "deferred"
+
+
+class _PreparedStage(NamedTuple):
+  """Prepared stage context handed from coordinator to worker execution."""
+
+  pending_stamp: schema.Stamp
+  input_snapshot: dict[str, Any]
+  subagent_request: Optional[subagent_dispatch.SubagentDispatchRequest] = None
+  initial_repair_attempt: int = 0
+  secret_redaction_values: tuple[str, ...] = ()
+  initial_protected_baseline: Optional[dict[str, str]] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class _DeferredSubagentDispatch:
+  """Buffered external `subagent_action` dispatch awaiting atomic commit."""
+
+  stage_name: str
+  repair_prefix: str
+  print_detail: str
+  is_repair: bool = False
+
+
+@dataclasses.dataclass
+class _StageOutcome:
+  """Result returned by a pure worker executing a Python or polling stage."""
+
+  stage_name: str
+  status: schema.StampStatus
+  message: str = ""
+  instructions: str = ""
+  stage_output: Optional[dict[str, Any]] = None
+  info_message: str = ""
+  error: Optional[Exception] = None
+  is_poll_yield: bool = False
+  notifications: tuple[tuple[str, str], ...] = ()
+
+
 class ActionExecutorMixin:
   """Mixin providing action resolution, worker execution, and rollbacks."""
 
@@ -326,7 +401,7 @@ class ActionExecutorMixin:
   # --- Platform hooks for action imports. ---------------------------------
   # Resolves modules relative to the manifest and honours
   # `allowed_import_prefixes`. Everything else about resolving an action is
-  # shared across these five hooks.
+  # shared across these six hooks.
 
   def _check_import_prefix(self, module_path: str) -> None:
     """Enforces `allowed_import_prefixes` when configured."""
@@ -347,6 +422,10 @@ class ActionExecutorMixin:
           " reasons. Allowed prefixes:"
           f" {list(self.allowed_import_prefixes)}."
       )
+
+  def _allow_manifest_program_roots(self) -> bool:
+    """OSS resolves manifest-local action modules unless import prefixes are set."""
+    return self.allowed_import_prefixes is None
 
   def _import_action_module(self, module_path: str) -> Any:
     """Imports `module_path`, preferring a sibling of the manifest when unpinned.
@@ -829,6 +908,8 @@ class ActionExecutorMixin:
       *,
       cancel_event: Optional[threading.Event] = None,
       pending_notifications: Optional[list[tuple[str, str]]] = None,
+      extra_redaction_payloads: Sequence[dict[str, Any]] = (),
+      extra_secret_values: Collection[str] = (),
   ) -> tuple[Optional[dict[str, Any]], str]:
     """Runs `rollback_action` without mutating a Passport.
 
@@ -841,6 +922,10 @@ class ActionExecutorMixin:
       pending_notifications: Optional list receiving `(title, message)` tuples
         instead of invoking `_notify` inline so callers can dispatch after
         committing rollback state.
+      extra_redaction_payloads: Additional pre-mutation payload snapshots whose
+        secret values should also be redacted from rollback logs.
+      extra_secret_values: Pre-extracted secret strings to redact from rollback
+        logs in addition to values found in payload snapshots.
 
     Returns:
       Tuple `(rollback_payload, message_to_append)` for the coordinator to
@@ -891,10 +976,18 @@ class ActionExecutorMixin:
       )
       _raise_if_cancelled(cancel_event)
       suffix = f": {rollback_msg}" if rollback_msg else "."
-      redaction_view = {"_in": payload_dict, "_out": rollback_payload}
+      rb_sources = (payload_dict, *extra_redaction_payloads)
+      shown_suffix = redact_text_multi(
+          suffix,
+          rb_sources,
+          self.lightflow.secret_keys,
+          stage_outputs=(
+              (rollback_payload,) if isinstance(rollback_payload, dict) else ()
+          ),
+          extra_secret_values=extra_secret_values,
+      )
       notifications.safe_print(
-          "  Rollback executed"
-          f" successfully{self._redact(suffix, redaction_view)}"
+          f"  Rollback executed successfully{shown_suffix}"
       )
       self._emit_notification(
           f"Rollback Completed: {stage_name}",
@@ -906,9 +999,14 @@ class ActionExecutorMixin:
       if cancel_event is not None and cancel_event.is_set():
         raise _RunCancelledError() from None
       err_trace = traceback.format_exc()
-      notifications.safe_print(
-          f"  Rollback failed: {self._redact(str(rollback_err), payload_dict)}"
+      rb_sources = (payload_dict, *extra_redaction_payloads)
+      shown_err = redact_text_multi(
+          str(rollback_err),
+          rb_sources,
+          self.lightflow.secret_keys,
+          extra_secret_values=extra_secret_values,
       )
+      notifications.safe_print(f"  Rollback failed: {shown_err}")
       self._emit_notification(
           f"Rollback Failed: {stage_name}",
           f"⚠️ {stage_name}: rollback failed",

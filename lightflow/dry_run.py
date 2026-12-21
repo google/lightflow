@@ -16,10 +16,12 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import dataclasses
 import html
 import json
+import os
 import re
 from typing import Any, Literal, Optional
 
@@ -47,6 +49,8 @@ def generate_status_mermaid(
   stage_messages = {}
   if passport is not None:
     for stamp in passport.stamps:
+      if engine.is_program_changed_stamp(stamp):
+        continue
       stage_statuses[stamp.stage_name] = state.effective_status_name(stamp)
       stage_messages[stamp.stage_name] = stamp.message
 
@@ -129,7 +133,7 @@ def generate_status_mermaid(
       lines.append(
           f"  style {node_id} fill:#ede9fe,stroke:#7c3aed,stroke-width:2px"
       )
-    elif status in ("PAUSED", "WAITING"):
+    elif status in ("PAUSED", "WAITING", "REPAIR"):
       lines.append(
           f"  style {node_id} fill:#fff3cd,stroke:#ffc107,stroke-width:2px"
       )
@@ -140,11 +144,23 @@ def generate_status_mermaid(
 
   for stage in workflow.stages:
     node_id = node_ids[stage.name]
+    rule_label = ""
+    if stage.trigger_rule == schema.TriggerRule.ALL_DONE:
+      rule_label = "ALL_DONE"
+    elif stage.trigger_rule == schema.TriggerRule.NONE_FAILED:
+      rule_label = "NONE_FAILED"
     for parent in stage.run_after:
       parent_id = node_ids.get(parent, re.sub(r"[^a-zA-Z0-9_]", "_", parent))
       if stage.run_if:
         sanitized_cond = stage.run_if.replace('"', "'")
-        lines.append(f'  {parent_id} -. "if: {sanitized_cond}" .-> {node_id}')
+        label = (
+            f"{rule_label} | if: {sanitized_cond}"
+            if rule_label
+            else f"if: {sanitized_cond}"
+        )
+        lines.append(f'  {parent_id} -. "{label}" .-> {node_id}')
+      elif rule_label:
+        lines.append(f'  {parent_id} -. "{rule_label}" .-> {node_id}')
       else:
         lines.append(f"  {parent_id} --> {node_id}")
 
@@ -220,8 +236,328 @@ def _synthesize_mock_gate_payload(
   return mock_data
 
 
-def _print_stage_policies(stage_proto: Any) -> None:
-  """Prints retry/rollback/polling/trigger settings in the dry-run trace."""
+def _format_declared_effects_lines(
+    runner: engine.LightflowEngine,
+    ordered_stages: list[str],
+    *,
+    include_kind: bool = True,
+) -> list[str]:
+  """Builds compact summary lines for stages declaring `effects`."""
+  lines: list[str] = []
+  for stage_name in ordered_stages:
+    st = runner.get_stage(stage_name)
+    if not st or not st.effects:
+      continue
+    if include_kind:
+      if st.HasField("subagent_action") and st.subagent_action:
+        kind = " (subagent_action)"
+      elif st.HasField("operator_action") and st.operator_action:
+        kind = " (operator_action)"
+      elif st.HasField("polling_policy") and st.polling_policy:
+        kind = " (polling_policy)"
+      else:
+        kind = " (python_action)"
+    else:
+      kind = ""
+    lines.append(f"  - {stage_name}{kind}: {', '.join(st.effects)}")
+  return lines
+
+
+def _extract_root_output_stage(
+    node: ast.AST,
+) -> Optional[tuple[str, Optional[str]]]:
+  """Returns `(stage_name, first_key)` for `payload.outputs.<stage>.<...>`."""
+  cur = node
+  prev_key: Optional[str] = None
+  depth = 0
+  while True:
+    if isinstance(cur, ast.Attribute):
+      key: Optional[str] = cur.attr
+      parent = cur.value
+    elif isinstance(cur, ast.Subscript):
+      if isinstance(cur.slice, ast.Constant) and isinstance(
+          cur.slice.value, str
+      ):
+        key = cur.slice.value
+      else:
+        key = None
+      parent = cur.value
+    else:
+      return None
+    if key is not None and engine.cel_lite._is_payload_outputs_node(parent):
+      return (key, prev_key) if depth >= 1 else None
+    prev_key = key
+    cur = parent
+    depth += 1
+
+
+def _extract_top_level_payload_key(node: ast.AST) -> Optional[str]:
+  """Returns `<key>` for `payload.<key>...` (excluding `payload.outputs`)."""
+  cur = node
+  while True:
+    if isinstance(cur, ast.Attribute):
+      key: Optional[str] = cur.attr
+      parent = cur.value
+    elif isinstance(cur, ast.Subscript):
+      if isinstance(cur.slice, ast.Constant) and isinstance(
+          cur.slice.value, str
+      ):
+        key = cur.slice.value
+      else:
+        key = None
+      parent = cur.value
+    else:
+      return None
+    if isinstance(parent, ast.Name) and parent.id == "payload":
+      if key is not None and key != engine.STAGE_OUTPUTS_KEY:
+        return key
+      return None
+    cur = parent
+
+
+_DYNAMIC_SCHEMA_KEYWORDS = frozenset({
+    "patternProperties",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "if",
+    "$ref",
+})
+
+
+def _closed_schema_self_keys(stage_proto: Any) -> Optional[frozenset[str]]:
+  """Returns allowed top-level keys when a stage declares a closed schema."""
+  raw_schema = ""
+  is_gate = False
+  if stage_proto.HasField("subagent_action") and stage_proto.subagent_action:
+    raw_schema = stage_proto.subagent_action.json_schema or ""
+  elif stage_proto.HasField("operator_action") and stage_proto.operator_action:
+    raw_schema = stage_proto.operator_action.json_schema or ""
+    is_gate = True
+  if not raw_schema.strip():
+    return None
+  try:
+    schema_dict = json.loads(raw_schema)
+  except (ValueError, TypeError):
+    return None
+  if not isinstance(schema_dict, dict):
+    return None
+  if any(k in schema_dict for k in _DYNAMIC_SCHEMA_KEYWORDS):
+    return None
+  additional_props = schema_dict.get("additionalProperties")
+  if (
+      isinstance(additional_props, bool)
+      and not additional_props
+      and isinstance(schema_dict.get("properties"), dict)
+  ):
+    keys = set(schema_dict["properties"].keys())
+    if is_gate:
+      keys.update({"approved", "resolution", "operator", "comment"})
+    return frozenset(keys)
+  return None
+
+
+def _try_eval_guard(
+    node: ast.expr,
+    evaluator: engine.SafeCelEvaluator,
+    skip_stages: frozenset[str],
+    post_view: dict[str, Any],
+    *,
+    check_all_top_level: bool,
+    mock_top_level_keys: frozenset[str] = frozenset(),
+) -> Optional[bool]:
+  """Evaluates a boolean guard when independent of mocked/unsimulated stages."""
+  expr_ast = ast.Expression(body=node)
+  refs = engine.extract_payload_output_stage_refs(expr_ast)
+  top_refs = engine.extract_top_level_payload_refs(
+      expr_ast, include_optional=True
+  )
+  has_unbounded_top = any(
+      k in mock_top_level_keys
+      or (not check_all_top_level and k not in post_view)
+      for k in top_refs
+  )
+  if not any(r in skip_stages for r in refs) and not has_unbounded_top:
+    try:
+      return bool(evaluator._eval(node))
+    except Exception:  # pylint: disable=broad-exception-caught
+      return None
+  if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+    inner = _try_eval_guard(
+        node.operand,
+        evaluator,
+        skip_stages,
+        post_view,
+        check_all_top_level=check_all_top_level,
+        mock_top_level_keys=mock_top_level_keys,
+    )
+    return (not inner) if inner is not None else None
+  if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+    all_true = True
+    for val in node.values:
+      res = _try_eval_guard(
+          val,
+          evaluator,
+          skip_stages,
+          post_view,
+          check_all_top_level=check_all_top_level,
+          mock_top_level_keys=mock_top_level_keys,
+      )
+      if res is not None and not res:
+        return False
+      if res is None:
+        all_true = False
+    return True if all_true else None
+  if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+    all_false = True
+    for val in node.values:
+      res = _try_eval_guard(
+          val,
+          evaluator,
+          skip_stages,
+          post_view,
+          check_all_top_level=check_all_top_level,
+          mock_top_level_keys=mock_top_level_keys,
+      )
+      if res:
+        return True
+      if res is None:
+        all_false = False
+    return False if all_false else None
+  return None
+
+
+def _has_missing_upstream_output_attr(
+    expr_str: str,
+    post_view: dict[str, Any],
+    *,
+    skip_stages: frozenset[str] = frozenset(),
+    closed_schema_keys_by_stage: Optional[dict[str, frozenset[str]]] = None,
+    check_all_top_level: bool = False,
+    subagent_stages: frozenset[str] = frozenset(),
+    mock_top_level_keys: frozenset[str] = frozenset(),
+) -> bool:
+  """Returns True if a live branch fails on a concrete or closed-schema key."""
+  try:
+    tree = engine.parse_expression(expr_str)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return False
+  if tree is None:
+    return False
+  strict_eval = engine.SafeCelEvaluator(
+      {"payload": post_view, "true": True, "false": False, "null": None},
+      strict=True,
+  )
+  closed_map = closed_schema_keys_by_stage or {}
+
+  def _walk_chain_slices(chain_node: ast.AST) -> bool:
+    cur: ast.AST = chain_node
+    while isinstance(cur, (ast.Attribute, ast.Subscript)):
+      if isinstance(cur, ast.Subscript) and _walk(cur.slice):
+        return True
+      cur = cur.value
+    return False
+
+  def _eval_or_recurse(node: ast.AST) -> bool:
+    node_refs = (
+        engine.extract_payload_output_stage_refs(ast.Expression(body=node))
+        if isinstance(node, ast.expr)
+        else []
+    )
+    if any(r in skip_stages for r in node_refs):
+      if isinstance(node, ast.Subscript):
+        return _walk(node.value) or _walk(node.slice)
+      if isinstance(node, ast.Attribute):
+        return _walk(node.value)
+      return False
+    try:
+      strict_eval._eval(node)
+    except engine.MissingFieldError:
+      return True
+    except Exception:  # pylint: disable=broad-exception-caught
+      return False
+    return False
+
+  def _walk(node: ast.AST) -> bool:
+    if isinstance(node, ast.Call):
+      if isinstance(node.func, ast.Name) and node.func.id == "has":
+        return False
+      # For method calls like `payload.outputs.prep.text.strip()`, inspect
+      # the receiver (`node.func.value`) and arguments without mistaking the
+      # method name itself for a dict key.
+      if isinstance(node.func, ast.Attribute):
+        return (
+            _walk(node.func.value)
+            or any(_walk(a) for a in node.args)
+            or any(_walk(kw.value) for kw in node.keywords)
+        )
+    if isinstance(node, ast.IfExp):
+      if _walk(node.test):
+        return True
+      guard = _try_eval_guard(
+          node.test,
+          strict_eval,
+          skip_stages,
+          post_view,
+          check_all_top_level=check_all_top_level,
+          mock_top_level_keys=mock_top_level_keys,
+      )
+      if guard is not None:
+        return _walk(node.body if guard else node.orelse)
+      return _walk(node.body) or _walk(node.orelse)
+    if isinstance(node, ast.BoolOp):
+      is_and = isinstance(node.op, ast.And)
+      for val in node.values:
+        if _walk(val):
+          return True
+        guard = _try_eval_guard(
+            val,
+            strict_eval,
+            skip_stages,
+            post_view,
+            check_all_top_level=check_all_top_level,
+            mock_top_level_keys=mock_top_level_keys,
+        )
+        if guard is not None and (
+            (is_and and not guard) or (not is_and and guard)
+        ):
+          break
+      return False
+    root = _extract_root_output_stage(node)
+    if root is not None:
+      ref_stage, top_key = root
+      if ref_stage in skip_stages:
+        closed_keys = closed_map.get(ref_stage)
+        if (
+            closed_keys is not None
+            and top_key is not None
+            and top_key not in closed_keys
+        ):
+          return True
+        return _walk_chain_slices(node)
+      return _eval_or_recurse(node)
+    top_payload_key = _extract_top_level_payload_key(node)
+    if top_payload_key is not None:
+      if top_payload_key in mock_top_level_keys:
+        return _walk_chain_slices(node)
+      can_check = (
+          check_all_top_level
+          or top_payload_key in post_view
+          or any(
+              st in subagent_stages
+              for st in engine.find_output_locations(post_view, top_payload_key)
+          )
+      )
+      if can_check:
+        return _eval_or_recurse(node)
+      return _walk_chain_slices(node)
+    return any(_walk(child) for child in ast.iter_child_nodes(node))
+
+  return _walk(tree.body)
+
+
+def _print_stage_policies(stage_proto: Any, workflow_proto: Any = None) -> None:
+  """Prints retry/rollback/polling/trigger/check settings in the dry-run trace."""
   rp = getattr(stage_proto, "retry_policy", None)
   if stage_proto.HasField("retry_policy") and rp:
     attempts, backoff, mult = engine.effective_retry_policy(rp)
@@ -245,6 +581,17 @@ def _print_stage_policies(stage_proto: Any) -> None:
   rule_name = state._trigger_rule_name(stage_proto)
   if rule_name != "ALL_SUCCESS":
     print(f"  Trigger: {rule_name}")
+  if getattr(stage_proto, "post_condition", ""):
+    print(f"  Post-condition: {stage_proto.post_condition}")
+  if workflow_proto is not None:
+    prot_paths = engine.effective_stage_protected_paths(
+        workflow_proto, stage_proto
+    )
+    if prot_paths:
+      print(f"  Protected paths: {', '.join(prot_paths)}")
+  effects = list(getattr(stage_proto, "effects", ()) or ())
+  if effects:
+    print(f"  Effects: {', '.join(effects)}")
 
 
 def _is_deferrable_dry_run_eval_error(
@@ -305,6 +652,10 @@ class _DryRunExprResult:
   kind: Literal["ok", "deferred", "failed"]
   value: Any = None
   detail: str = ""
+  is_missing_or_null: bool = False
+  output_refs: tuple[str, ...] = ()
+  top_refs: tuple[str, ...] = ()
+  all_top_refs: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass
@@ -331,6 +682,40 @@ class _DryRunContext:
       default_factory=schema.Passport
   )
   unsimulated_stages: set[str] = dataclasses.field(default_factory=set)
+  poll_condition_unmet: set[str] = dataclasses.field(default_factory=set)
+  seeded_mock_stages: set[str] = dataclasses.field(default_factory=set)
+  mocked_stages: set[str] = dataclasses.field(default_factory=set)
+  closed_schema_keys_by_stage: dict[str, frozenset[str]] = dataclasses.field(
+      default_factory=dict
+  )
+  mock_top_level_keys: set[str] = dataclasses.field(default_factory=set)
+  seen_secret_vals: set[str] = dataclasses.field(default_factory=set)
+  secret_snapshots: list[dict[str, Any]] = dataclasses.field(
+      default_factory=list
+  )
+  static_secret_values: list[str] = dataclasses.field(default_factory=list)
+
+  def record_secrets(self, data: Any) -> None:
+    """Snapshots `data` if it introduces previously unseen secret values."""
+    secret_keys = self.workflow_proto.secret_keys
+    if not secret_keys or not isinstance(data, dict):
+      return
+    vals = set(engine.payload_lib.extract_secret_values(data, secret_keys))
+    if vals - self.seen_secret_vals:
+      self.seen_secret_vals.update(vals)
+      self.secret_snapshots.append(copy.deepcopy(data))
+
+  def redact(self, text: str) -> str:
+    """Redacts `text` against both current and overwritten dry-run secrets."""
+    secret_keys = self.workflow_proto.secret_keys
+    if (not secret_keys and not self.static_secret_values) or not text:
+      return text
+    return engine.redact_text_multi(
+        text,
+        (self.current_payload, *self.secret_snapshots),
+        secret_keys,
+        extra_secret_values=self.static_secret_values,
+    )
 
   def inspect_expr(
       self,
@@ -344,11 +729,15 @@ class _DryRunContext:
     """Evaluates, defers, or flags a dry-run CEL expression."""
     output_refs: list[str] = []
     top_refs: list[str] = []
+    all_top_refs: list[str] = []
     if isinstance(expr, str):
       try:
         expr_ast = engine.parse_expression(expr)
         output_refs = engine.extract_payload_output_stage_refs(expr_ast)
         top_refs = engine.extract_top_level_payload_refs(expr_ast)
+        all_top_refs = engine.extract_top_level_payload_refs(
+            expr_ast, include_optional=True
+        )
       # Malformed expressions fall through so evaluate_cel reports the real
       # parse/eval failure cleanly in the dry-run trace below.
       except Exception:  # pylint: disable=broad-exception-caught
@@ -420,7 +809,13 @@ class _DryRunContext:
           snap,
           strict=bool(self.workflow_proto.strict_expressions),
       )
-      return _DryRunExprResult(kind="ok", value=val)
+      return _DryRunExprResult(
+          kind="ok",
+          value=val,
+          output_refs=tuple(output_refs),
+          top_refs=tuple(top_refs),
+          all_top_refs=tuple(all_top_refs),
+      )
     # User-authored CEL can raise varied runtime errors (TypeError, KeyError,
     # ZeroDivisionError, MissingFieldError); defer or report cleanly instead of
     # aborting dry-run.
@@ -430,12 +825,24 @@ class _DryRunContext:
           (include_self_unsim and stage_name in self.unsimulated_stages)
           or any(u in ancestors for u in self.unsimulated_stages)
       )
-      shown_err = engine.redact_text(
-          str(e), self.current_payload, self.workflow_proto.secret_keys
-      )
+      shown_err = self.redact(str(e))
       if _is_deferrable_dry_run_eval_error(e, output_refs, has_unsimulated):
         return _DryRunExprResult(kind="deferred", detail=shown_err)
-      return _DryRunExprResult(kind="failed", detail=shown_err)
+      cause = e.__cause__
+      is_missing_or_null = (
+          isinstance(e, (engine.MissingFieldError, IndexError))
+          or isinstance(cause, (engine.MissingFieldError, IndexError))
+          or (isinstance(cause, TypeError) and "NoneType" in str(e))
+          or (isinstance(cause, ValueError) and "<mock_" in str(e))
+      )
+      return _DryRunExprResult(
+          kind="failed",
+          detail=shown_err,
+          is_missing_or_null=is_missing_or_null,
+          output_refs=tuple(output_refs),
+          top_refs=tuple(top_refs),
+          all_top_refs=tuple(all_top_refs),
+      )
 
   def record_would_fail(
       self,
@@ -468,6 +875,9 @@ class _DryRunContext:
         existing_outputs.get(stage_name), dict
     ):
       mock_output.update(existing_outputs[stage_name])
+      self.seeded_mock_stages.add(stage_name)
+    else:
+      self.mocked_stages.add(stage_name)
     if self.outputs_only or outputs_only:
       engine.record_stage_outputs(
           self.current_payload, stage_name, mock_output, replace=True
@@ -478,6 +888,10 @@ class _DryRunContext:
       for k, v in mock_output.items():
         if k != engine.STAGE_OUTPUTS_KEY and k not in self.initial_base:
           self.current_payload[k] = copy.deepcopy(v)
+          if stage_name in self.mocked_stages:
+            self.mock_top_level_keys.add(k)
+          else:
+            self.mock_top_level_keys.discard(k)
       engine.record_stage_outputs(self.current_payload, stage_name, mock_output)
 
   def trace_python_or_poll_stage(
@@ -516,7 +930,14 @@ class _DryRunContext:
       return True
     static_args = engine.static_kwargs_dict(target_action)
     if static_args:
-      print(f"    Static Args: {static_args}")
+      shown_static = engine.redact_payload(
+          static_args,
+          self.workflow_proto.secret_keys,
+          exempt_outputs_stage_names=False,
+          extra_payloads=(self.current_payload, *self.secret_snapshots),
+          extra_secret_values=self.static_secret_values,
+      )
+      print(f"    Static Args: {shown_static}")
     action_err = self.runner.validate_action_for_dry_run(
         target_action.action_id
     )
@@ -540,9 +961,12 @@ class _DryRunContext:
           sim_payload,
           replace=not is_polling_stage,
       )
-      shown_msg = engine.redact_text(
-          sim_msg, self.current_payload, self.workflow_proto.secret_keys
-      )
+      if not self.outputs_only and isinstance(sim_payload, dict):
+        for k in sim_payload:
+          if k != engine.STAGE_OUTPUTS_KEY:
+            self.mock_top_level_keys.discard(k)
+      self.record_secrets(self.current_payload)
+      shown_msg = self.redact(sim_msg)
       print(f"    Dry-Run Output: {shown_msg}")
       self.simulated_count += 1
       for key, previous_owner in collisions:
@@ -581,6 +1005,8 @@ class _DryRunContext:
             " evaluating polling_policy.condition."
         )
         poll_failed = True
+      elif cond_res.kind == "deferred" or not bool(cond_res.value):
+        self.poll_condition_unmet.add(stage_name)
     if poll_policy.waiting_instructions:
       wait_res = self.inspect_expr(
           stage_name,
@@ -602,11 +1028,7 @@ class _DryRunContext:
         )
         self.deferred_stages.add(stage_name)
       else:
-        shown_wait = engine.redact_text(
-            str(wait_res.value),
-            self.current_payload,
-            self.workflow_proto.secret_keys,
-        )
+        shown_wait = self.redact(str(wait_res.value))
         print(f"    Waiting Instructions: {shown_wait}")
     if poll_failed:
       self.record_would_fail(stage_name)
@@ -644,11 +1066,7 @@ class _DryRunContext:
       instr_failed = True
     else:
       print("  Action: [SUSPEND] waits at operator_action")
-      shown_instr = engine.redact_text(
-          str(instr_res.value),
-          self.current_payload,
-          self.workflow_proto.secret_keys,
-      )
+      shown_instr = self.redact(str(instr_res.value))
       print(f"    Instructions: {shown_instr}")
     if instr_failed:
       self.record_would_fail(stage_name, mark_unsimulated=True)
@@ -703,13 +1121,7 @@ class _DryRunContext:
               " would FAIL at runtime."
           )
           return False
-        file_lines.append(
-            engine.redact_text(
-                file_res.value,
-                self.current_payload,
-                self.workflow_proto.secret_keys,
-            )
-        )
+        file_lines.append(self.redact(file_res.value))
       elif isinstance(file_res.value, (list, tuple)):
         for item in file_res.value:
           if not isinstance(item, str) or not item.strip():
@@ -718,11 +1130,7 @@ class _DryRunContext:
                 f" path ({item!r}); would FAIL at runtime."
             )
             return False
-          file_lines.append(
-              engine.redact_text(
-                  item, self.current_payload, self.workflow_proto.secret_keys
-              )
-          )
+          file_lines.append(self.redact(item))
       else:
         print(
             f"    ❌ context_files[{idx}] must evaluate to a file path"
@@ -747,7 +1155,9 @@ class _DryRunContext:
   ) -> bool:
     """Traces a `subagent_action` stage. Returns False on fail."""
     safe_input = engine.redact_payload(
-        stage_input, self.workflow_proto.secret_keys
+        stage_input,
+        self.workflow_proto.secret_keys,
+        extra_secret_values=self.static_secret_values,
     )
     subagent_failed = False
     prompt_res = self.inspect_expr(
@@ -780,11 +1190,7 @@ class _DryRunContext:
       subagent_failed = True
     else:
       print("  Action: [SUBAGENT] dispatches isolated subagent")
-      shown_prompt = engine.redact_text(
-          prompt_res.value,
-          self.current_payload,
-          self.workflow_proto.secret_keys,
-      )
+      shown_prompt = self.redact(prompt_res.value)
       print(f"    Prompt: {shown_prompt}")
     toolset = engine.effective_subagent_toolset(subagent_action)
     workspace = engine.effective_subagent_workspace(subagent_action)
@@ -811,6 +1217,9 @@ class _DryRunContext:
       meta_parts.append(f"role={subagent_action.role}")
     if subagent_action.inherit_context:
       meta_parts.append("inherit_context=true")
+    max_repairs = engine.effective_subagent_max_repairs(subagent_action)
+    if max_repairs > 0:
+      meta_parts.append(f"max_repairs={max_repairs}")
     print(f"    Subagent Config: {', '.join(meta_parts)}")
     if workspace in ("branch", "share"):
       print(
@@ -834,6 +1243,254 @@ class _DryRunContext:
     self.subagent_count += 1
     self.record_mock_stage_output(stage_name, mock_subagent, outputs_only=True)
     return True
+
+  def trace_stage_post_condition(
+      self,
+      stage_name: str,
+      stage_proto: schema.Stage,
+      *,
+      uses_synthesized_mock: bool = False,
+  ) -> bool:
+    """Traces `stage.post_condition` on the post-stage payload view."""
+    if not stage_proto.post_condition:
+      return True
+    if stage_name in self.poll_condition_unmet:
+      print(
+          f"  Post-condition '{stage_proto.post_condition}' -> [DEFERRED TO"
+          " RUNTIME (awaits polling condition)]"
+      )
+      self.deferred_stages.add(stage_name)
+      return True
+    is_subagent = stage_proto.HasField("subagent_action") and bool(
+        stage_proto.subagent_action
+    )
+    if (
+        is_subagent
+        and engine.effective_subagent_max_repairs(stage_proto.subagent_action)
+        > 0
+        and self.workflow_proto.secret_keys
+    ):
+      base_payload = copy.deepcopy(self.current_payload)
+      raw_outputs = base_payload.get(engine.STAGE_OUTPUTS_KEY)
+      self_out = (
+          raw_outputs.pop(stage_name, None)
+          if isinstance(raw_outputs, dict)
+          else None
+      )
+      redacted_base = engine.redact_payload(
+          base_payload,
+          self.workflow_proto.secret_keys,
+          extra_secret_values=self.static_secret_values,
+      )
+      if self_out is not None:
+        outputs_map = redacted_base.setdefault(engine.STAGE_OUTPUTS_KEY, {})
+        if isinstance(outputs_map, dict):
+          outputs_map[stage_name] = self_out
+      post_view = self.runner.stage_payload_view(
+          redacted_base, stage_name, include_self=True
+      )
+    else:
+      post_view = self.runner.stage_payload_view(
+          self.current_payload, stage_name, include_self=True
+      )
+    res = self.inspect_expr(
+        stage_name,
+        stage_proto.post_condition,
+        post_view,
+        include_self_unsim=True,
+        record_seed=False,
+    )
+    ancestors = self.runner.get_ancestors(stage_name)
+    subagent_stages = frozenset(self.runner.subagent_stage_names())
+    top_keys_touched = res.all_top_refs or res.top_refs
+    has_open_mock_ancestor = not self.outputs_only and any(
+        u in self.mocked_stages
+        and u not in subagent_stages
+        and u not in self.closed_schema_keys_by_stage
+        for u in ancestors
+    )
+    references_upstream_mock = (
+        any(r in self.mocked_stages for r in res.output_refs)
+        or (
+            not self.outputs_only
+            and any(k in self.mock_top_level_keys for k in top_keys_touched)
+        )
+        or (has_open_mock_ancestor and bool(top_keys_touched))
+    )
+    references_mock = references_upstream_mock or (
+        uses_synthesized_mock
+        and (
+            stage_name in res.output_refs
+            or (
+                not self.outputs_only
+                and not is_subagent
+                and bool(top_keys_touched)
+            )
+        )
+    )
+    references_unsimulated_top = (
+        not self.outputs_only
+        and bool(top_keys_touched)
+        and (
+            (not is_subagent and stage_name in self.unsimulated_stages)
+            or any(u in ancestors for u in self.unsimulated_stages)
+        )
+    )
+    skip_stages = frozenset(self.mocked_stages | self.unsimulated_stages)
+    check_all_top_level = self.outputs_only or (
+        not has_open_mock_ancestor
+        and (is_subagent or not uses_synthesized_mock)
+    )
+    mock_top_keys = frozenset(self.mock_top_level_keys)
+    if res.kind == "failed":
+      if (
+          references_mock
+          and res.is_missing_or_null
+          and not _has_missing_upstream_output_attr(
+              stage_proto.post_condition,
+              post_view,
+              skip_stages=skip_stages,
+              closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
+              check_all_top_level=check_all_top_level,
+              subagent_stages=subagent_stages,
+              mock_top_level_keys=mock_top_keys,
+          )
+      ):
+        print(
+            f"  Post-condition '{stage_proto.post_condition}' -> [DEFERRED TO"
+            f" RUNTIME (synthesized mock: {res.detail})]"
+        )
+        self.deferred_stages.add(stage_name)
+        return True
+      print(f"  Post-condition eval failed: {res.detail}")
+      print(
+          "    ❌ At runtime this stage would FAIL when evaluating"
+          " post_condition."
+      )
+      self.record_would_fail(stage_name)
+      return False
+    if res.kind == "deferred":
+      print(
+          f"  Post-condition '{stage_proto.post_condition}' -> [DEFERRED TO"
+          f" RUNTIME ({res.detail})]"
+      )
+      self.deferred_stages.add(stage_name)
+      return True
+    if not isinstance(res.value, bool):
+      if (
+          (references_mock or references_unsimulated_top)
+          and res.value is None
+          and not self.workflow_proto.strict_expressions
+          and not _has_missing_upstream_output_attr(
+              stage_proto.post_condition,
+              post_view,
+              skip_stages=skip_stages,
+              closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
+              check_all_top_level=check_all_top_level,
+              subagent_stages=subagent_stages,
+              mock_top_level_keys=mock_top_keys,
+          )
+      ):
+        why = (
+            "synthesized mock returned null"
+            if references_mock
+            else "unsimulated stage(s) may set top-level payload"
+        )
+        print(
+            f"  Post-condition '{stage_proto.post_condition}' -> [DEFERRED TO"
+            f" RUNTIME ({why})]"
+        )
+        self.deferred_stages.add(stage_name)
+        return True
+      shown_val = self.redact(repr(res.value))
+      print(
+          f"  Post-condition '{stage_proto.post_condition}' -> non-boolean"
+          f" {type(res.value).__name__} ({shown_val}) (would FAIL at runtime)"
+      )
+      self.record_would_fail(stage_name)
+      return False
+    if res.value:
+      if (
+          self.workflow_proto.strict_expressions
+          and references_mock
+          and _has_missing_upstream_output_attr(
+              stage_proto.post_condition,
+              post_view,
+              skip_stages=skip_stages,
+              closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
+              check_all_top_level=check_all_top_level,
+              subagent_stages=subagent_stages,
+              mock_top_level_keys=mock_top_keys,
+          )
+      ):
+        print(
+            f"  Post-condition '{stage_proto.post_condition}' -> references"
+            " missing upstream/closed-schema attribute on a short-circuited"
+            " branch (would FAIL at runtime)"
+        )
+        self.record_would_fail(stage_name)
+        return False
+      print(f"  Post-condition '{stage_proto.post_condition}' -> True")
+      return True
+    if references_unsimulated_top and (
+        stage_name in self.unsimulated_stages or not references_mock
+    ):
+      if (
+          self.workflow_proto.strict_expressions
+          and _has_missing_upstream_output_attr(
+              stage_proto.post_condition,
+              post_view,
+              skip_stages=skip_stages,
+              closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
+              check_all_top_level=check_all_top_level,
+              subagent_stages=subagent_stages,
+              mock_top_level_keys=mock_top_keys,
+          )
+      ):
+        print(
+            f"  Post-condition '{stage_proto.post_condition}' -> references"
+            " missing upstream/closed-schema attribute on a short-circuited"
+            " branch (would FAIL at runtime)"
+        )
+        self.record_would_fail(stage_name)
+        return False
+      print(
+          f"  Post-condition '{stage_proto.post_condition}' -> [DEFERRED TO"
+          " RUNTIME (unsimulated stage(s) may set top-level payload)]"
+      )
+      self.deferred_stages.add(stage_name)
+      return True
+    if references_mock:
+      if (
+          self.workflow_proto.strict_expressions
+          and _has_missing_upstream_output_attr(
+              stage_proto.post_condition,
+              post_view,
+              skip_stages=skip_stages,
+              closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
+              check_all_top_level=check_all_top_level,
+              subagent_stages=subagent_stages,
+              mock_top_level_keys=mock_top_keys,
+          )
+      ):
+        print(
+            f"  Post-condition '{stage_proto.post_condition}' -> references"
+            " missing upstream/closed-schema attribute on a short-circuited"
+            " branch (would FAIL at runtime)"
+        )
+        self.record_would_fail(stage_name)
+        return False
+      print(
+          f"  Post-condition '{stage_proto.post_condition}' -> False on"
+          " synthesized mock (checked at runtime)"
+      )
+      return True
+    print(
+        f"  Post-condition '{stage_proto.post_condition}' -> False"
+        " (would FAIL at runtime)"
+    )
+    self.record_would_fail(stage_name)
+    return False
 
   def print_summary(
       self, ordered_stages: list[str], referenced_actions: set[str]
@@ -986,8 +1643,38 @@ def run_dry_run(
   current_payload = engine.normalize_struct_numbers(dict(initial_payload))
   initial_base = copy.deepcopy(current_payload)
 
+  static_secret_values: list[str] = []
+  if workflow_proto.secret_keys:
+    seen_static_vals: set[str] = set()
+    for st in workflow_proto.stages:
+      actions_to_scan = []
+      if st.HasField("python_action") and st.python_action:
+        actions_to_scan.append(st.python_action)
+      if st.HasField("rollback_action") and st.rollback_action:
+        actions_to_scan.append(st.rollback_action)
+      if (
+          st.HasField("polling_policy")
+          and st.polling_policy
+          and st.polling_policy.HasField("poll_tick_action")
+          and st.polling_policy.poll_tick_action
+      ):
+        actions_to_scan.append(st.polling_policy.poll_tick_action)
+      for act in actions_to_scan:
+        sk = engine.static_kwargs_dict(act)
+        if sk:
+          for val in engine.payload_lib.extract_secret_values(
+              sk, workflow_proto.secret_keys, exempt_outputs_stage_names=False
+          ):
+            if val not in seen_static_vals:
+              seen_static_vals.add(val)
+              static_secret_values.append(val)
+
   print(f"=== DRY RUN: {workflow_proto.name} ===")
-  shown = engine.redact_payload(current_payload, workflow_proto.secret_keys)
+  shown = engine.redact_payload(
+      current_payload,
+      workflow_proto.secret_keys,
+      extra_secret_values=static_secret_values,
+  )
   print(f"Initial Payload: {json.dumps(shown, default=str)}\n")
   current_payload.setdefault("operator", state._current_operator())
 
@@ -997,6 +1684,21 @@ def run_dry_run(
       lightflow_path=workflow_path,
       log_id=preview_log_id or "<log_id>",
   )
+  # Populate state_dir (without creating any directory) so protected_paths
+  # safety checks in dry_run match runtime state/dispatch overlap rules.
+  dry_state_dir = ""
+  if log_id and str(log_id).strip():
+    try:
+      dry_state_dir = state.PassportManager(str(log_id).strip()).resolved_path
+    except Exception:  # pylint: disable=broad-exception-caught
+      dry_state_dir = ""
+  if not dry_state_dir:
+    dry_state_dir = os.path.join(
+        state.default_state_root(), "lightflow_state___dry_run__"
+    )
+  runner.state_dir = dry_state_dir
+  dry_forbidden_roots = runner._protected_forbidden_roots()
+  dry_base_dir = runner._manifest_base_dir()
   try:
     ordered_stages = runner.compile()
   except Exception as e:
@@ -1016,6 +1718,14 @@ def run_dry_run(
         " (outputs-only mode: stage outputs live under"
         " payload.outputs.<stage>)\n"
     )
+  effect_lines = _format_declared_effects_lines(
+      runner, ordered_stages, include_kind=True
+  )
+  if effect_lines:
+    print("Declared Effects Summary:")
+    for line in effect_lines:
+      print(line)
+    print()
   print("Simulated Execution Trace:")
   referenced_actions = _collect_referenced_actions(workflow_proto)
   ctx = _DryRunContext(
@@ -1024,7 +1734,29 @@ def run_dry_run(
       current_payload=current_payload,
       initial_base=initial_base,
       outputs_only=outputs_only,
+      static_secret_values=static_secret_values,
   )
+  ctx.record_secrets(initial_base)
+  if workflow_proto.protected_paths and not runner.subagent_stage_names():
+    print(
+        "⚠️ Warning: top-level protected_paths only applies to subagent_action"
+        " stages (this workflow has none); move them to stage-level"
+        " protected_paths to protect python_action/polling_policy stages.\n"
+    )
+    for raw_prot in workflow_proto.protected_paths:
+      try:
+        engine.integrity.resolve_protected_path(
+            raw_prot,
+            base_dir=dry_base_dir,
+            forbidden_roots=dry_forbidden_roots,
+        )
+      except engine.EngineError as pe:
+        shown_pe = ctx.redact(str(pe))
+        print(f"Protected path check failed: {shown_pe}\n")
+        raise state.LightflowRunFailedError(
+            f"Dry run failed: top-level protected_paths invalid ({shown_pe}).",
+            already_reported=True,
+        ) from None
 
   for stage_name in ordered_stages:
     stage_proto = runner.get_stage(stage_name)
@@ -1045,7 +1777,7 @@ def run_dry_run(
         print(f"  Timeout: {stage_proto.timeout_seconds}s")
       else:
         print("  Timeout: disabled (timeout_seconds: 0)")
-    _print_stage_policies(stage_proto)
+    _print_stage_policies(stage_proto, workflow_proto)
 
     if stage_proto.run_after:
       trigger_res = runner.evaluate_trigger_rule(stage_proto, ctx.sim_passport)
@@ -1089,7 +1821,7 @@ def run_dry_run(
         ctx.deferred_stages.add(stage_name)
         should_run = True
       else:
-        should_run = run_res.value
+        should_run = bool(run_res.value)
         print(f"  Condition '{stage_proto.run_if}' -> {should_run}")
 
     if would_fail:
@@ -1106,9 +1838,43 @@ def run_dry_run(
       sim_stamp.status = schema.StampStatus.SKIPPED
       continue
 
-    if (
-        stage_proto.HasField("polling_policy") and stage_proto.polling_policy
-    ) or (stage_proto.HasField("python_action") and stage_proto.python_action):
+    stage_protected = engine.effective_stage_protected_paths(
+        workflow_proto, stage_proto
+    )
+    if stage_protected:
+      prot_err = ""
+      for raw_prot in stage_protected:
+        try:
+          engine.integrity.resolve_protected_path(
+              raw_prot,
+              base_dir=dry_base_dir,
+              forbidden_roots=dry_forbidden_roots,
+          )
+        except engine.EngineError as pe:
+          prot_err = str(pe)
+          break
+      if prot_err:
+        print(f"  Protected path check failed: {ctx.redact(prot_err)}")
+        ctx.record_would_fail(stage_name, mark_unsimulated=True)
+        continue
+
+    is_polling = stage_proto.HasField("polling_policy") and bool(
+        stage_proto.polling_policy
+    )
+    pre_stage_payload = (
+        copy.deepcopy(ctx.current_payload)
+        if stage_proto.post_condition and not is_polling
+        else None
+    )
+    pre_mock_top_keys = (
+        set(ctx.mock_top_level_keys)
+        if stage_proto.post_condition and not is_polling
+        else None
+    )
+    uses_mock = False
+    if is_polling or (
+        stage_proto.HasField("python_action") and stage_proto.python_action
+    ):
       if not ctx.trace_python_or_poll_stage(
           stage_name, stage_proto, stage_input
       ):
@@ -1120,6 +1886,11 @@ def run_dry_run(
           stage_name, stage_proto.operator_action, stage_input
       ):
         continue
+      uses_mock = stage_name not in ctx.seeded_mock_stages
+      if uses_mock:
+        closed_keys = _closed_schema_self_keys(stage_proto)
+        if closed_keys is not None:
+          ctx.closed_schema_keys_by_stage[stage_name] = closed_keys
     elif (
         stage_proto.HasField("subagent_action") and stage_proto.subagent_action
     ):
@@ -1127,6 +1898,24 @@ def run_dry_run(
           stage_name, stage_proto.subagent_action, stage_input
       ):
         continue
+      uses_mock = stage_name not in ctx.seeded_mock_stages
+      if uses_mock:
+        closed_keys = _closed_schema_self_keys(stage_proto)
+        if closed_keys is not None:
+          ctx.closed_schema_keys_by_stage[stage_name] = closed_keys
+    ctx.record_secrets(ctx.current_payload)
+
+    if not ctx.trace_stage_post_condition(
+        stage_name, stage_proto, uses_synthesized_mock=uses_mock
+    ):
+      if pre_stage_payload is not None:
+        ctx.current_payload = pre_stage_payload
+      if pre_mock_top_keys is not None:
+        ctx.mock_top_level_keys = pre_mock_top_keys
+      ctx.mocked_stages.discard(stage_name)
+      ctx.seeded_mock_stages.discard(stage_name)
+      ctx.closed_schema_keys_by_stage.pop(stage_name, None)
+      continue
 
     sim_stamp = ctx.sim_passport.stamps.add()
     sim_stamp.stage_name = stage_name

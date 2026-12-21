@@ -27,10 +27,12 @@ from typing import Any, Optional
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
   from . import cel_lite
+  from . import integrity
   from . import schema
   from . import subagent_dispatch
 except ImportError:
   from lightflow import cel_lite  # pyrefly: ignore[missing-import]
+  from lightflow import integrity  # pyrefly: ignore[missing-import]
   from lightflow import schema  # pyrefly: ignore[missing-import]
   from lightflow import subagent_dispatch  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
@@ -78,6 +80,51 @@ def effective_subagent_workspace(action: schema.SubagentAction) -> str:
       f"Unknown subagent_action.workspace {raw!r}; expected INHERIT, BRANCH,"
       " or SHARE."
   )
+
+
+MAX_SUBAGENT_REPAIRS = 10
+
+
+def effective_subagent_max_repairs(
+    action: schema.SubagentAction,
+) -> int:
+  """Returns validated `subagent_action.max_repairs` (0..10)."""
+  raw = getattr(action, "max_repairs", None)
+  if raw is None:
+    return 0
+  if isinstance(raw, bool) or not isinstance(raw, int):
+    raise EngineError(
+        "subagent_action.max_repairs must be an integer between 0 and"
+        f" {MAX_SUBAGENT_REPAIRS}, got {raw!r}."
+    )
+  if raw < 0 or raw > MAX_SUBAGENT_REPAIRS:
+    raise EngineError(
+        "subagent_action.max_repairs must be between 0 and"
+        f" {MAX_SUBAGENT_REPAIRS}, got {raw}."
+    )
+  return raw
+
+
+def effective_stage_protected_paths(
+    workflow: schema.Lightflow,
+    stage: schema.Stage,
+) -> tuple[str, ...]:
+  """Returns deduplicated `protected_paths` checked for `stage`."""
+  is_subagent = stage.HasField("subagent_action") and bool(
+      stage.subagent_action
+  )
+  raw_paths: list[str] = []
+  if is_subagent:
+    raw_paths.extend(workflow.protected_paths)
+  raw_paths.extend(stage.protected_paths)
+  seen: set[str] = set()
+  out: list[str] = []
+  for item in raw_paths:
+    norm = item.strip() if isinstance(item, str) else str(item)
+    if norm and norm not in seen:
+      seen.add(norm)
+      out.append(norm)
+  return tuple(out)
 
 
 def load_lightflow(path: str) -> schema.Lightflow:
@@ -416,6 +463,10 @@ class CompilerMixin:
             " use letters, digits, and underscores, starting with a letter or"
             " underscore."
         )
+      if stage.name == integrity.PROGRAM_AUDIT_STAGE:
+        raise EngineError(
+            f"Stage name '{stage.name}' is reserved for Lightflow audit stamps."
+        )
       if stage.name in secret_key_set:
         raise EngineError(
             f"Stage name '{stage.name}' collides with secret_keys; rename the"
@@ -423,6 +474,13 @@ class CompilerMixin:
             " inside the stage output instead."
         )
       stage_names.add(stage.name)
+
+    for idx, p_path in enumerate(self.workflow.protected_paths):
+      if not isinstance(p_path, str) or not p_path.strip() or "\x00" in p_path:
+        raise EngineError(
+            f"Workflow protected_paths[{idx}] must be a valid non-empty path"
+            " string."
+        )
 
   def _validate_stage(
       self,
@@ -696,6 +754,46 @@ class CompilerMixin:
             f"Stage '{stage.name}': timeout_seconds must be between 0 and"
             f" 86400, got {stage.timeout_seconds}."
         )
+    for idx, p_path in enumerate(stage.protected_paths):
+      if not isinstance(p_path, str) or not p_path.strip() or "\x00" in p_path:
+        raise EngineError(
+            f"Stage '{stage.name}': protected_paths[{idx}] must be a valid"
+            " non-empty path string."
+        )
+    if stage.protected_paths and stage.HasField("operator_action"):
+      raise EngineError(
+          f"Stage '{stage.name}': protected_paths cannot be set on"
+          " operator_action stages."
+      )
+    for idx, effect in enumerate(stage.effects):
+      if not isinstance(effect, str) or not effect.strip():
+        raise EngineError(
+            f"Stage '{stage.name}': effects[{idx}] must be a non-empty string."
+        )
+    if stage.post_condition:
+      if not stage.post_condition.strip():
+        raise EngineError(
+            f"Stage '{stage.name}': post_condition cannot be an empty or"
+            " whitespace-only expression."
+        )
+      try:
+        post_cond_tree = parse_expression(stage.post_condition)
+      except (SyntaxError, ValueError) as e:
+        raise EngineError(
+            f"Stage '{stage.name}': post_condition is not a parseable"
+            f" expression: {e}"
+        ) from e
+      parsed_expressions.setdefault(stage.name, []).append(
+          ("post_condition", post_cond_tree)
+      )
+      if (
+          stage.HasField("subagent_action")
+          and stage.subagent_action
+          and effective_subagent_max_repairs(stage.subagent_action) > 0
+      ):
+        self._validate_subagent_secret_expr(
+            stage.name, "post_condition", post_cond_tree
+        )
 
   def _validate_subagent_secret_expr(
       self,
@@ -714,8 +812,7 @@ class CompilerMixin:
       raise EngineError(
           f"Stage '{stage_name}' ({field_label}) references secret_keys"
           f" {sorted(leaked)!r}; secret values are redacted before subagent"
-          " dispatch and cannot be embedded in subagent prompts or"
-          " context_files."
+          f" dispatch and cannot be referenced in {field_label}."
       )
     if has_opaque_payload_access(tree):
       raise EngineError(
@@ -788,6 +885,7 @@ class CompilerMixin:
         )
     effective_subagent_toolset(action)
     effective_subagent_workspace(action)
+    effective_subagent_max_repairs(action)
     try:
       prompt_tree = parse_expression(action.prompt)
     except (SyntaxError, ValueError) as e:
@@ -923,10 +1021,12 @@ class CompilerMixin:
                 f"Stage '{stage.name}' ({field_label}) references"
                 f" 'payload.outputs.{ref_stage}', but '{ref_stage}' is not a"
                 " stage in this workflow."
+                f"{_did_you_mean(ref_stage, self._stages_by_name)}"
             )
           if ref_stage == stage.name and field_label not in (
               "polling_policy.condition",
               "polling_policy.waiting_instructions",
+              "post_condition",
           ):
             raise EngineError(
                 f"Stage '{stage.name}' ({field_label}) cannot reference its"

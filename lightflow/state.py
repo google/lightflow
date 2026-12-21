@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 import contextlib
 import datetime
 import getpass
@@ -77,11 +78,20 @@ class LightflowRunFailedError(Exception):
   Attributes:
     already_reported: True when the raiser already printed a full footer, so the
       runner should only set the exit code and not print the message again.
+    env_note: Optional trailing reminder to preserve custom environment
+      variables when running the printed resume command.
   """
 
-  def __init__(self, message: str, *, already_reported: bool = False):
+  def __init__(
+      self,
+      message: str,
+      *,
+      already_reported: bool = False,
+      env_note: str = "",
+  ):
     super().__init__(message)
     self.already_reported = already_reported
+    self.env_note = env_note
 
 
 class LightflowStateNotFoundError(Exception):
@@ -104,11 +114,20 @@ class LightflowWaitingError(Exception):
 
   Attributes:
     already_reported: True when the raiser already printed a full footer.
+    env_note: Optional trailing reminder to preserve custom environment
+      variables when running the printed resume command.
   """
 
-  def __init__(self, message: str, *, already_reported: bool = False):
+  def __init__(
+      self,
+      message: str,
+      *,
+      already_reported: bool = False,
+      env_note: str = "",
+  ):
     super().__init__(message)
     self.already_reported = already_reported
+    self.env_note = env_note
 
 
 class LightflowSubagentDispatchedError(Exception):
@@ -155,6 +174,7 @@ EXIT_DISPATCHED = 6
 _STAMP_ICONS = {
     "PENDING": "🔄",
     "DISPATCHED": "🤖",
+    "REPAIR": "🔁",
     "COMPLETED": "✅",
     "SKIPPED": "⏭️",
     "FAILED": "❌",
@@ -271,7 +291,12 @@ class PassportManager:
     self.state_root = state_root
     resolved_path = self._resolve_workflow_id(self.workflow_id)
     self._validate_path_safety(resolved_path)
-    self.resolved_path = os.path.realpath(os.path.expanduser(resolved_path))
+    expanded_path = os.path.normpath(os.path.expanduser(resolved_path))
+    if os.path.islink(expanded_path):
+      raise ValueError(
+          f"Refusing to use symlinked Lightflow state path: {expanded_path}"
+      )
+    self.resolved_path = os.path.realpath(expanded_path)
 
   @contextlib.contextmanager
   def lock(
@@ -604,6 +629,10 @@ class PassportManager:
 
   def save_passport(self, passport: schema.Passport) -> None:
     """Saves the passport state to disk atomically."""
+    if os.path.islink(self.resolved_path):
+      raise ValueError(
+          f"Refusing to write to symlinked state path: '{self.resolved_path}'."
+      )
     os.makedirs(self.resolved_path, mode=0o700, exist_ok=True)
     self._validate_path_safety(self.resolved_path)
     passport_file = self.passport_file
@@ -619,6 +648,8 @@ class PassportManager:
       ) as f:
         temp_file = f.name
         f.write(json_str)
+        f.flush()
+        os.fsync(f.fileno())
       tmp_path = temp_file
       _retry_on_windows_sharing(lambda: os.replace(tmp_path, passport_file))
       temp_file = None
@@ -815,8 +846,8 @@ def effective_status_name(stamp: Any) -> str:
     stamp: Any Passport stamp (message or dict).
 
   Returns:
-    One of COMPLETED, SKIPPED, PENDING, PAUSED, FAILED, REJECTED, BLOCKED,
-    WAITING.
+    One of COMPLETED, SKIPPED, PENDING, DISPATCHED, REPAIR, PAUSED, FAILED,
+    REJECTED, BLOCKED, WAITING, PROGRAM_CHANGED.
   """
   if isinstance(stamp, dict):
     name = str(stamp.get("status") or "STATUS_UNSPECIFIED")
@@ -826,8 +857,12 @@ def effective_status_name(stamp: Any) -> str:
     name = schema.StampStatus.Name(stamp.status)
     reason = stamp.reason
     message = stamp.message or ""
+  if engine.is_program_changed_stamp(stamp):
+    return "PROGRAM_CHANGED"
   if name == "PENDING" and engine.is_subagent_dispatch_stamp(stamp):
     return "DISPATCHED"
+  if name == "PENDING" and engine.is_subagent_repair_stamp(stamp):
+    return "REPAIR"
   if name != "FAILED":
     return name
   by_reason = {
@@ -862,6 +897,8 @@ def run_state(
   """Computes the overall run state (`status` and the visualizer header)."""
   latest: dict[str, Any] = {}
   for stamp in stamps:
+    if engine.is_program_changed_stamp(stamp):
+      continue
     name = (
         stamp.get("stage_name", "")
         if isinstance(stamp, dict)
@@ -878,6 +915,8 @@ def run_state(
     return "FAILED"
   if any(effective[s] == "REJECTED" for s in names):
     return "REJECTED"
+  if any(effective[s] == "REPAIR" for s in names):
+    return "REPAIR"
   if any(effective[s] == "DISPATCHED" for s in names):
     return "DISPATCHED"
   if any(effective[s] == "PAUSED" for s in names):
@@ -904,7 +943,11 @@ def _is_execution_pending_stamp(stamp: Any) -> bool:
   """
   if effective_status_name(stamp) != "PENDING":
     return False
-  if engine.is_rearmed_stamp(stamp) or engine.is_poll_resume_stamp(stamp):
+  if (
+      engine.is_rearmed_stamp(stamp)
+      or engine.is_poll_resume_stamp(stamp)
+      or engine.is_subagent_repair_stamp(stamp)
+  ):
     return False
   message = (
       stamp.get("message") or ""
@@ -918,6 +961,8 @@ def _interrupted_stages(ordered_stages: list[str], stamps: Any) -> list[str]:
   """Lists stages whose latest stamp is an in-flight PENDING stamp."""
   latest: dict[str, Any] = {}
   for stamp in stamps:
+    if engine.is_program_changed_stamp(stamp):
+      continue
     name = (
         stamp.get("stage_name", "")
         if isinstance(stamp, dict)
@@ -929,6 +974,34 @@ def _interrupted_stages(ordered_stages: list[str], stamps: Any) -> list[str]:
       for stage_name in ordered_stages
       if (stamp := latest.get(stage_name)) is not None
       and _is_execution_pending_stamp(stamp)
+  ]
+
+
+def _runnable_pending_stages(
+    ordered_stages: list[str],
+    stamps: Any,
+    *,
+    blocked_stages: Collection[str] = (),
+) -> list[str]:
+  """Lists unblocked stages with a runnable PENDING stamp (in-flight, REARMED, POLL_RESUME)."""
+  blocked = set(blocked_stages)
+  latest: dict[str, Any] = {}
+  for stamp in stamps:
+    if engine.is_program_changed_stamp(stamp):
+      continue
+    name = (
+        stamp.get("stage_name", "")
+        if isinstance(stamp, dict)
+        else stamp.stage_name
+    )
+    latest[name] = stamp
+  return [
+      stage_name
+      for stage_name in ordered_stages
+      if stage_name not in blocked
+      and (stamp := latest.get(stage_name)) is not None
+      and effective_status_name(stamp) == "PENDING"
+      and not engine.is_subagent_dispatch_stamp(stamp)
   ]
 
 
@@ -994,12 +1067,15 @@ def _raise_for_run_state(
     resume_hint: str = "",
     waiting: Optional[list[str]] = None,
     dispatched: Optional[list[str]] = None,
+    repairing: Optional[list[str]] = None,
     payload_hint: str = "",
     already_reported_dispatched: bool = False,
+    env_note: str = "",
 ) -> None:
   """Raises the exception the runner maps to `state`'s exit code."""
   waiting = waiting or []
   dispatched = dispatched or []
+  repairing = repairing or []
   if state == "RUNNING":
     raise LightflowRunningError(
         "Lightflow is running in another process. Wait for it to finish and"
@@ -1013,6 +1089,14 @@ def _raise_for_run_state(
         f" continue with: {cmd}",
         already_reported=already_reported_dispatched,
     )
+  if state == "REPAIR":
+    cmd = resume_hint or "lightflow resume --log_id=<id>"
+    stages_label = ", ".join(repairing or unfinished)
+    raise LightflowRunFailedError(
+        f"Lightflow has subagent stage(s) queued for repair: {stages_label}."
+        f" Run '{cmd}' to materialize the repair dispatch.",
+        env_note=env_note,
+    )
   if state == "PAUSED":
     raise LightflowAlreadyPausedError(
         f"Lightflow is paused at operator action(s) {', '.join(paused)}."
@@ -1024,7 +1108,8 @@ def _raise_for_run_state(
     raise LightflowRunFailedError(
         f"Lightflow failed. Root failure(s): {', '.join(failed)}.{suffix} Fix"
         " the root"
-        f" cause{how}"
+        f" cause{how}",
+        env_note=env_note,
     )
   if state == "REJECTED":
     gate = rejected[0]
@@ -1035,7 +1120,8 @@ def _raise_for_run_state(
         " rejected."
         " Nothing to fix. To re-open the gate and decide again in one call:"
         f" {cmd} --stage={gate} --resolution=APPROVE|REJECT{payload_suffix}"
-        f" (or just {cmd} --stage={gate} to re-open it and pause there)."
+        f" (or just {cmd} --stage={gate} to re-open it and pause there).",
+        env_note=env_note,
     )
   if state == "WAITING":
     cmd = resume_hint or "lightflow resume --log_id=<id>"
@@ -1043,12 +1129,15 @@ def _raise_for_run_state(
         f"Lightflow is waiting: polling stage(s) {', '.join(waiting)} yielded"
         " before their external condition was met. Nothing to fix; once it is"
         " met,"
-        f" continue with: {cmd}"
+        f" continue with: {cmd}",
+        env_note=env_note,
     )
   if state == "INCOMPLETE":
+    cmd = resume_hint or "lightflow resume --log_id=<id>"
     raise LightflowRunFailedError(
-        f"Lightflow has unfinished stages: {', '.join(unfinished)}. Run"
-        " 'resume' to continue."
+        f"Lightflow has unfinished stages: {', '.join(unfinished)}. Continue"
+        f" with: {cmd}",
+        env_note=env_note,
     )
 
 
@@ -1236,6 +1325,7 @@ def collect_runs(
 _STATE_ICONS = {
     "RUNNING": "🔄",
     "DISPATCHED": "🤖",
+    "REPAIR": "🔁",
     "PAUSED": "⏸️",
     "FAILED": "❌",
     "REJECTED": "🛑",
@@ -1392,6 +1482,8 @@ def _describe_discarded_state(log_id: str, passport: schema.Passport) -> str:
   """
   latest: dict[str, schema.Stamp] = {}
   for stamp in passport.stamps:
+    if engine.is_program_changed_stamp(stamp):
+      continue
     latest[stamp.stage_name] = stamp
   completed = [
       n for n, st in latest.items() if st.status == schema.StampStatus.COMPLETED
@@ -1546,8 +1638,10 @@ def _summarise_run(
   latest: dict[str, schema.Stamp] = {}
   last_ts = 0.0
   for stamp in passport.stamps:
-    latest[stamp.stage_name] = stamp
     last_ts = max(last_ts, _stamp_epoch(stamp))
+    if engine.is_program_changed_stamp(stamp):
+      continue
+    latest[stamp.stage_name] = stamp
   states = {effective_status_name(st) for st in latest.values()}
   if running:
     state = "RUNNING"
@@ -1555,6 +1649,8 @@ def _summarise_run(
     state = "FAILED"
   elif "REJECTED" in states:
     state = "REJECTED"
+  elif "REPAIR" in states:
+    state = "REPAIR"
   elif "DISPATCHED" in states:
     state = "DISPATCHED"
   elif "PAUSED" in states:

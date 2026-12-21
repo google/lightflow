@@ -21,6 +21,8 @@ CDN dependencies.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+import copy
 import html
 import importlib.resources
 import json
@@ -93,6 +95,65 @@ def passport_to_dict(
   raise TypeError(f"Unsupported Passport type: {type(passport).__name__}")
 
 
+def _collect_workflow_static_kwargs(
+    wf_data: dict[str, Any],
+) -> list[dict[str, Any]]:
+  """Collects stage `static_kwargs` dicts from a serialized workflow dict."""
+  result: list[dict[str, Any]] = []
+  for st in wf_data.get("stages") or []:
+    if not isinstance(st, dict):
+      continue
+    for field in ("python_action", "rollback_action"):
+      act = st.get(field)
+      if isinstance(act, dict) and isinstance(act.get("static_kwargs"), dict):
+        result.append(act["static_kwargs"])
+    poll = st.get("polling_policy")
+    if isinstance(poll, dict):
+      tick = poll.get("poll_tick_action")
+      if isinstance(tick, dict) and isinstance(tick.get("static_kwargs"), dict):
+        result.append(tick["static_kwargs"])
+  return result
+
+
+def _redact_workflow_static_kwargs(
+    wf_data: dict[str, Any],
+    secrets: Sequence[str],
+    raw_payload: dict[str, Any],
+    *,
+    extra_secret_values: Sequence[str] = (),
+) -> dict[str, Any]:
+  """Returns a copy of `wf_data` with stage `static_kwargs` redacted."""
+  if not secrets:
+    return wf_data
+  copied = copy.deepcopy(wf_data)
+  extra = (raw_payload,) if raw_payload else ()
+  for st in copied.get("stages") or []:
+    if not isinstance(st, dict):
+      continue
+    for field in ("python_action", "rollback_action"):
+      act = st.get(field)
+      if isinstance(act, dict) and isinstance(act.get("static_kwargs"), dict):
+        act["static_kwargs"] = engine.redact_payload(
+            act["static_kwargs"],
+            secrets,
+            exempt_outputs_stage_names=False,
+            extra_payloads=extra,
+            extra_secret_values=extra_secret_values,
+        )
+    poll = st.get("polling_policy")
+    if isinstance(poll, dict):
+      tick = poll.get("poll_tick_action")
+      if isinstance(tick, dict) and isinstance(tick.get("static_kwargs"), dict):
+        tick["static_kwargs"] = engine.redact_payload(
+            tick["static_kwargs"],
+            secrets,
+            exempt_outputs_stage_names=False,
+            extra_payloads=extra,
+            extra_secret_values=extra_secret_values,
+        )
+  return copied
+
+
 def generate_visualizer_html(
     lightflow: Optional[schema.Lightflow | dict[str, Any]] = None,
     passport: Optional[schema.Passport | dict[str, Any]] = None,
@@ -108,19 +169,36 @@ def generate_visualizer_html(
   pp_data = passport_to_dict(passport)
   # The standalone HTML is made to be shared: hide secret payload values.
   secrets = wf_data.get("secret_keys") or []
+  raw_payload = (
+      pp_data.get("payload")
+      if pp_data is not None and isinstance(pp_data.get("payload"), dict)
+      else {}
+  )
+  static_secret_values: list[str] = []
+  if secrets:
+    seen_vals: set[str] = set()
+    for sk in _collect_workflow_static_kwargs(wf_data):
+      for val in engine.payload_lib.extract_secret_values(
+          sk, secrets, exempt_outputs_stage_names=False
+      ):
+        if val not in seen_vals:
+          seen_vals.add(val)
+          static_secret_values.append(val)
+  wf_data = _redact_workflow_static_kwargs(
+      wf_data, secrets, raw_payload, extra_secret_values=static_secret_values
+  )
   if pp_data is not None:
     pp_data = dict(pp_data)  # never mutate a caller-supplied dict
+    pp_data.pop("protected_path_snapshots", None)
+    pp_data.pop("protectedPathSnapshots", None)
     stage_names = [s.get("name", "") for s in wf_data.get("stages") or []]
     pp_data["run_state"] = state.run_state(
         stage_names, pp_data.get("stamps") or []
     )
-    raw_payload = (
-        pp_data.get("payload")
-        if isinstance(pp_data.get("payload"), dict)
-        else {}
-    )
     if secrets and isinstance(pp_data.get("payload"), dict):
-      pp_data["payload"] = engine.redact_payload(raw_payload, secrets)
+      pp_data["payload"] = engine.redact_payload(
+          raw_payload, secrets, extra_secret_values=static_secret_values
+      )
     if pp_data.get("stamps"):
       normalized_stamps = []
       for st in pp_data["stamps"]:
@@ -128,12 +206,32 @@ def generate_visualizer_html(
         st_copy["status"] = state.effective_status_name(st_copy)
         if secrets:
           if st_copy.get("message"):
-            st_copy["message"] = engine.redact_text(
-                st_copy["message"], raw_payload, secrets
+            st_copy["message"] = engine.redact_text_multi(
+                st_copy["message"],
+                (raw_payload,),
+                secrets,
+                extra_secret_values=static_secret_values,
             )
           if st_copy.get("instructions"):
-            st_copy["instructions"] = engine.redact_text(
-                st_copy["instructions"], raw_payload, secrets
+            st_copy["instructions"] = engine.redact_text_multi(
+                st_copy["instructions"],
+                (raw_payload,),
+                secrets,
+                extra_secret_values=static_secret_values,
+            )
+          if st_copy.get("resume_command"):
+            st_copy["resume_command"] = engine.redact_text_multi(
+                st_copy["resume_command"],
+                (raw_payload,),
+                secrets,
+                extra_secret_values=static_secret_values,
+            )
+          if st_copy.get("resumeCommand"):
+            st_copy["resumeCommand"] = engine.redact_text_multi(
+                st_copy["resumeCommand"],
+                (raw_payload,),
+                secrets,
+                extra_secret_values=static_secret_values,
             )
         normalized_stamps.append(st_copy)
       pp_data["stamps"] = normalized_stamps

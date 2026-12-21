@@ -31,7 +31,7 @@ except ImportError:
   from lightflow import visualizer  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
-__version__ = "0.9.2"
+__version__ = "0.9.3"
 
 EngineError = engine.EngineError
 MissingFieldError = engine.MissingFieldError

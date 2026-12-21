@@ -46,7 +46,7 @@ lightflow resume --log_id=<id> [--payload='{...}'] [--max_concurrency=<1..64>] [
 
 lightflow status --log_id=<id>     # one line per stage + any paused gate's Instructions, Schema, resume command; --verbose adds payload + stamp log
 lightflow list                     # every saved run: log ID, lightflow, state, last activity, manifest
-lightflow visualize --log_id=<id> --output=/tmp/viz.html
+lightflow visualize --log_id=<id> --output=viz.html
 lightflow cleanup --log_id=<id>    # deletes saved state and local subagent dispatch bundles; workflow artifacts on disk are untouched
 ```
 
@@ -62,24 +62,31 @@ lightflow cleanup --log_id=<id>    # deletes saved state and local subagent disp
     via `--stage=<name> --payload=@result.json` / `--payload='{...}'`), then run
     bare `lightflow resume --log_id=<id>` (bare `resume` is only needed after
     receipts or `run_workflow`; `--stage=... --payload=...` advances
-    automatically). See
+    automatically). If a stage declares `max_repairs > 0` and a receipt fails
+    `json_schema` or `post_condition`, `resume` automatically re-dispatches with
+    feedback and exits `6` again until valid or exhausted (`protected_paths`
+    tamper failures fail immediately with exit `1` and are never auto-repaired).
+    See
     [docs/reference.md](https://github.com/google/lightflow/blob/main/docs/reference.md)
     for details.
 -   **`2` SUSPENDED at an `operator_action`**: follow the printed
     `Instructions`, then `resume` with a payload matching the `Payload Schema`.
-    `--resolution=APPROVE` validates `--payload` against the gate's
-    `json_schema`; on a validation error the gate stays paused, so fix the
-    payload and re-run (`status` reprints the schema in a new conversation).
+    `--resolution=APPROVE` validates `--payload` against `json_schema` and any
+    stage `post_condition`; on failure the gate stays paused, so fix the payload
+    and re-run (`status` reprints the schema in a new conversation).
 -   **`1` FAILED or REJECTED**: the footer names the root cause and the exact
-    `resume` command. Fix the cause, then `resume` — **never `start --force`**,
-    which discards completed stages and is only for rerunning a *completed* run
-    from scratch. A rejected gate (`🛑`) is terminal unless deliberately
-    re-opened: `resume --stage=<gate> --resolution=APPROVE --payload='{...}'`
-    decides again in one call; a bare `resume --stage=<gate>` only re-opens it.
--   **`status` exits like the run**: `0` completed · `1` failed, rejected, or
-    interrupted · `6` dispatched (`subagent_action`) · `2` paused · `3` no saved
-    state · `4` running in another process (wait; don't `resume`) · `5` waiting:
-    a `polling_policy` stage yielded before its condition was met, nothing is
-    broken — surface any printed `Instructions:` and `resume` once it holds (use
-    `--max_poll_wait_seconds=0` to probe once without blocking). Use `--verbose`
-    only when you need the payload, stamp log, or Mermaid diagram.
+    `resume` command. Fix the cause, then `resume` (edits to the manifest or
+    action files since the last checkpoint are logged as `PROGRAM_CHANGED` and
+    proceed cleanly) — **never `start --force`**, which discards completed
+    stages and is only for rerunning a *completed* run from scratch. A rejected
+    gate (`🛑`) is terminal unless deliberately re-opened:
+    `resume --stage=<gate> --resolution=APPROVE --payload='{...}'` decides again
+    in one call; a bare `resume --stage=<gate>` only re-opens it.
+-   **`status` exits like the run**: `0` completed · `1` failed, rejected,
+    interrupted, or queued for repair · `6` dispatched (`subagent_action`) · `2`
+    paused · `3` no saved state · `4` running in another process (wait; don't
+    `resume`) · `5` waiting: a `polling_policy` stage yielded before its
+    condition was met, nothing is broken — surface any printed `Instructions:`
+    and `resume` once it holds (use `--max_poll_wait_seconds=0` to probe once
+    without blocking). Use `--verbose` only when you need the payload, stamp
+    log, or Mermaid diagram.

@@ -1,4 +1,4 @@
-# Example 1: Hacker News Live Curate & Digest (`hn_digest`)
+# Hacker News Live Curate & Digest (`hn_digest`)
 
 Demonstrates a `python_action` $\rightarrow$ `operator_action` $\rightarrow$
 `python_action` pipeline tapping the official, zero-auth **Hacker News Firebase
@@ -25,6 +25,6 @@ lightflow resume \
   --resolution=APPROVE \
   --payload='{"editor_note": "Strong systems & AI tooling threads today.", "output_path": "/tmp/hn_digest.md"}'
 
-# 3. Inspect the generated Markdown digest
+# 3. Inspect the generated Markdown digest (defaults to <tempdir>/hn_digest.md; e.g. /tmp/hn_digest.md on POSIX or %TEMP%\hn_digest.md on Windows)
 cat /tmp/hn_digest.md
 ```

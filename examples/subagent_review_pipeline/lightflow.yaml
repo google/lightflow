@@ -1,7 +1,10 @@
 name: subagent_review_pipeline
-description: Parallel read-only subagent reviews, zero-tool synthesis, human approval gate, and report publishing.
+description: Parallel read-only subagent reviews, zero-tool synthesis with post_condition + max_repairs, protected_paths, effects, human approval gate, and report publishing.
 strict_expressions: true
 max_concurrency: 2
+protected_paths:
+  - lightflow.yaml
+  - actions.py
 
 actions:
   - id: prepare_review_brief
@@ -14,6 +17,8 @@ actions:
 stages:
   - name: prepare_brief
     description: Write change diff and design note files to disk
+    effects:
+      - write:work_dir
     python_action:
       action_id: prepare_review_brief
 
@@ -90,9 +95,11 @@ stages:
       - security_review
       - design_review
     timeout_seconds: 120
+    post_condition: "payload.outputs.synthesize_verdict.verdict != 'APPROVE' || size(payload.outputs.synthesize_verdict.blocking_issues) == 0"
     subagent_action:
       toolset: NONE
       role: Release Arbiter
+      max_repairs: 2
       context_files:
         - "payload.outputs.prepare_brief.design_note_path"
       prompt: >-
@@ -145,6 +152,8 @@ stages:
     run_after:
       - release_approval
     run_if: "payload.outputs.release_approval.approved == true"
+    effects:
+      - write:review_report.md
     python_action:
       action_id: publish_review_report
     rollback_action:

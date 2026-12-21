@@ -3,8 +3,8 @@ description: >-
   Enterprise 22-stage multi-branch Kubernetes + Cloud IAM + ArgoCD GitOps tenant
   onboarding workflow. Demonstrates role-based early handoff, 3-way IAM status
   fan-out with human-in-the-loop quota override and ALL_DONE convergence,
-  parallel backing-resource provisioning (S3/Vault + compliance-tier KMS
-  branching) with automatic retry/rollback, and two-phase GitOps PR + ArgoCD
+  independent diamond backing-resource provisioning (S3/Vault + compliance-tier
+  KMS branching) with automatic retry/rollback, and two-phase GitOps PR + ArgoCD
   application sync polling.
 strict_expressions: true
 
@@ -33,7 +33,7 @@ actions:
   - id: check_iam_role_ready
     python_import: examples.tenant_gitops_onboarding.actions.check_iam_role_ready
 
-  # Phase 3: Parallel Backing-Resource Diamond & Compliance-Tier KMS Branch
+  # Phase 3: Independent Backing-Resource Diamond & Compliance-Tier KMS Branch
   - id: provision_external_resources
     python_import: examples.tenant_gitops_onboarding.actions.provision_external_resources
   - id: rollback_external_resources
@@ -186,8 +186,8 @@ stages:
         action_id: check_iam_role_ready
 
   # ============================================================================
-  # PHASE 3: Parallel Backing-Resource Diamond + KMS Compliance Branch (4 stages)
-  # Branching Pattern #3: Concurrent Multi-Track Diamond + Mutual-Exclusion Branch
+  # PHASE 3: Independent Backing-Resource Diamond + KMS Compliance Branch (4 stages)
+  # Branching Pattern #3: Multi-Track Diamond Fan-Out + Mutual-Exclusion Branch
   # ============================================================================
   - name: provision_external_resources
     description: Provision S3 Terraform state bucket and Vault KV mount with retry and compensating rollback

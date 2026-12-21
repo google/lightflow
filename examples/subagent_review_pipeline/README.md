@@ -16,11 +16,11 @@ graph TD
 
 ### Why Each Stage Uses Its Mechanism
 
-- **`prepare_brief` (`python_action`)**: Writes the change diff and design note to disk and returns only file paths in `passport.json` (large artifacts never bloat state).
-- **`security_review` & `design_review` (`subagent_action`, `toolset: READ_ONLY`, `max_concurrency: 2`)**: Both dispatch together in a single `exit 6` batch (`d0001_<nonce>`). Each subagent starts with a clean isolated slate, sees only the `context_files` declared for it, and returns schema-validated JSON.
-- **`synthesize_verdict` (`subagent_action`, `toolset: NONE`)**: Runs in batch `d0002_<nonce>` after both reviews finish. With `toolset: NONE`, Lightflow inlines the small `design_note.md` context file directly into the prompt and instructs the subagent to synthesize the verdict purely from the attached text without invoking tools.
+- **`prepare_brief` (`python_action`, `effects: [write:work_dir]`)**: Writes the change diff and design note to disk and returns only file paths in `passport.json` (large artifacts never bloat state).
+- **`security_review` & `design_review` (`subagent_action`, `toolset: READ_ONLY`, `max_concurrency: 2`)**: Both dispatch together in a single `exit 6` batch (`d0001_<nonce>`). Each subagent starts with a clean isolated slate, sees only the `context_files` declared for it, and returns schema-validated JSON. Workflow-level `protected_paths: [lightflow.yaml, actions.py]` verifies neither subagent tampers with the workflow files.
+- **`synthesize_verdict` (`subagent_action`, `toolset: NONE`, `post_condition` + `max_repairs: 2`)**: Runs in batch `d0002_<nonce>` after both reviews finish. With `toolset: NONE`, Lightflow inlines the small `design_note.md` context file directly into the prompt and instructs the subagent to synthesize the verdict purely from the attached text without invoking tools. A stage `post_condition` verifies that an `APPROVE` verdict carries zero `blocking_issues`, automatically re-dispatching with feedback up to `max_repairs: 2` if violated.
 - **`release_approval` (`operator_action`, `exit 2`)**: Hands control back to the main agent and human operator (who hold the full conversation context) for explicit sign-off before publishing.
-- **`publish_report` (`python_action` + `rollback_action`)**: Deterministically writes the final Markdown report to disk once approved.
+- **`publish_report` (`python_action` + `rollback_action`, `effects: [write:review_report.md]`)**: Deterministically writes the final Markdown report to disk once approved.
 
 ---
 
@@ -30,7 +30,7 @@ graph TD
 lightflow dry_run --lightflow=examples/subagent_review_pipeline/lightflow.yaml
 ```
 
-`dry_run` simulates `prepare_brief`, shows each `subagent_action`'s evaluated prompt, `toolset`, and `context_files`, synthesizes mock schema outputs for downstream stages, and exits `0`.
+`dry_run` simulates `prepare_brief`, prints the upfront `Declared Effects Summary:`, verifies `protected_paths`, shows each `subagent_action`'s evaluated prompt, `toolset`, `max_repairs`, `post_condition`, and `context_files`, synthesizes mock schema outputs for downstream stages, and exits `0`.
 
 ## 2. Run the Pipeline
 
@@ -40,7 +40,7 @@ Start the workflow:
 lightflow start --lightflow=examples/subagent_review_pipeline/lightflow.yaml --log_id=rev1
 ```
 
-Lightflow runs `prepare_brief`, writes batch `d0001_<nonce>` (`dispatch_<dispatch_id>.json` + `run_<dispatch_id>.py`) to `$LIGHTFLOW_DISPATCH_DIR`, prints the handoff instructions, and exits with code **`6` (`DISPATCHED`)**.
+Lightflow runs `prepare_brief`, writes batch `d0001_<nonce>` (`dispatch_<dispatch_id>.json` + `run_<dispatch_id>.py`) to `$LIGHTFLOW_DISPATCH_DIR` (defaults to `<tempdir>/lightflow_dispatch_<uid>`), prints the handoff instructions, and exits with code **`6` (`DISPATCHED`)**.
 
 ### Option A: Antigravity (`run_workflow`)
 

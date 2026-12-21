@@ -106,6 +106,47 @@ def _reject_unknown_keys(
   )
 
 
+def _parse_str_list(raw: Any, context: str) -> list[str]:
+  """Parses an optional string or list of strings from a manifest mapping."""
+  if raw is None:
+    return []
+  if isinstance(raw, str):
+    return [raw]
+  if isinstance(raw, list):
+    items: list[str] = []
+    for idx, item in enumerate(raw):
+      if not isinstance(item, str):
+        raise ValueError(
+            f"{context}[{idx}] must be a string, got"
+            f" {type(item).__name__} ({item!r})."
+        )
+      items.append(item)
+    return items
+  raise ValueError(
+      f"{context} must be a list of strings, got {type(raw).__name__}."
+  )
+
+
+def _parse_opt_str(raw: Any, context: str) -> str:
+  """Parses an optional string field, rejecting non-string YAML scalars."""
+  if raw is None:
+    return ""
+  if not isinstance(raw, str):
+    raise ValueError(
+        f"{context} must be a string, got {type(raw).__name__} ({raw!r})."
+    )
+  return raw
+
+
+def _str_or_empty(raw: Any) -> str:
+  """Stringifies an optional field without collapsing falsy YAML scalars."""
+  if raw is None:
+    return ""
+  if isinstance(raw, bool):
+    return "true" if raw else "false"
+  return str(raw)
+
+
 class TriggerRule(enum.IntEnum):
   """Stage trigger rule evaluating upstream dependencies."""
 
@@ -254,7 +295,9 @@ class StampReason(enum.IntEnum):
   """Why a stamp was written when it represents a control-flow transition.
 
   Valid StampStatus pairings: REJECTED/UPSTREAM_FAILED/POLL_YIELD pair with
-  FAILED; REARMED/POLL_RESUME/SUBAGENT_DISPATCH pair with PENDING.
+  FAILED; REARMED/POLL_RESUME/SUBAGENT_DISPATCH/SUBAGENT_REPAIR pair with
+  PENDING; PROGRAM_CHANGED pairs with STATUS_UNSPECIFIED (workflow-level audit
+  marker with stage_name `"__program__"`).
   """
 
   REASON_UNSPECIFIED = 0
@@ -265,6 +308,12 @@ class StampReason(enum.IntEnum):
   POLL_RESUME = 5  # PENDING: queued to continue a yielded poll
   SUBAGENT_DISPATCH = (
       6  # PENDING: dispatched to external subagent runner (exit 6)
+  )
+  SUBAGENT_REPAIR = (
+      7  # PENDING: queued to re-dispatch a subagent after validation fail
+  )
+  PROGRAM_CHANGED = (
+      8  # STATUS_UNSPECIFIED: manifest or action code changed mid-run
   )
 
   @classmethod
@@ -403,10 +452,10 @@ class PythonAction:
     if not data:
       return cls()
     _reject_unknown_keys(data, {"action_id", "static_kwargs"}, "PythonAction")
-    raw_kwargs = data.get("static_kwargs", {})
+    raw_kwargs = data.get("static_kwargs") or {}
     normalized_kwargs = _unwrap_proto_struct_fields(raw_kwargs)
     return cls(
-        action_id=str(data.get("action_id", "")),
+        action_id=_str_or_empty(data.get("action_id")),
         static_kwargs=StructDict(normalized_kwargs),
     )
 
@@ -435,12 +484,12 @@ class OperatorAction:
     _reject_unknown_keys(
         data, {"instructions", "json_schema"}, "OperatorAction"
     )
-    schema_val = data.get("json_schema", "")
+    schema_val = data.get("json_schema")
     if isinstance(schema_val, dict):
       schema_val = json.dumps(schema_val)
     return cls(
-        instructions=str(data.get("instructions", "")),
-        json_schema=str(schema_val),
+        instructions=_str_or_empty(data.get("instructions")),
+        json_schema=_str_or_empty(schema_val),
     )
 
 
@@ -471,6 +520,7 @@ class SubagentAction:
   workspace: SubagentWorkspace = SubagentWorkspace.WORKSPACE_MODE_UNSPECIFIED
   model: str = ""
   inherit_context: bool = False
+  max_repairs: Optional[int] = None
 
   def HasField(self, name: str) -> bool:  # pylint: disable=invalid-name
     if name == "toolset":
@@ -479,6 +529,8 @@ class SubagentAction:
       return self.workspace != SubagentWorkspace.WORKSPACE_MODE_UNSPECIFIED
     if name == "inherit_context":
       return bool(self.inherit_context)
+    if name == "max_repairs":
+      return self.max_repairs is not None
     val = getattr(self, name, None)
     return bool(val)
 
@@ -502,6 +554,8 @@ class SubagentAction:
       res["model"] = self.model
     if self.inherit_context:
       res["inherit_context"] = True
+    if self.max_repairs is not None:
+      res["max_repairs"] = self.max_repairs
     return res
 
   @classmethod
@@ -524,6 +578,7 @@ class SubagentAction:
             "workspace",
             "model",
             "inherit_context",
+            "max_repairs",
         },
         "SubagentAction",
     )
@@ -566,19 +621,25 @@ class SubagentAction:
           " specify 'INHERIT', 'BRANCH', or 'SHARE'."
       )
     return cls(
-        prompt=str(data.get("prompt") or ""),
-        json_schema=str(schema_val or ""),
+        prompt=_str_or_empty(data.get("prompt")),
+        json_schema=_str_or_empty(schema_val),
         context_files=context_files,
         toolset=SubagentToolset.from_value(
             data.get("toolset", SubagentToolset.TOOLSET_UNSPECIFIED)
         ),
-        role=str(data.get("role") or ""),
-        subagent_type=str(data.get("subagent_type") or ""),
+        role=_str_or_empty(data.get("role")),
+        subagent_type=_str_or_empty(data.get("subagent_type")),
         workspace=SubagentWorkspace.from_value(
             data.get("workspace", SubagentWorkspace.WORKSPACE_MODE_UNSPECIFIED)
         ),
-        model=str(data.get("model") or ""),
+        model=_str_or_empty(data.get("model")),
         inherit_context=raw_inherit,
+        max_repairs=_opt_int(
+            data,
+            "max_repairs",
+            "SubagentAction",
+            expected="a whole number of repair attempts (an integer)",
+        ),
     )
 
 
@@ -677,14 +738,14 @@ class PollingPolicy:
     )
     tick = data.get("poll_tick_action")
     return cls(
-        condition=str(data.get("condition", "")),
+        condition=_str_or_empty(data.get("condition")),
         interval_seconds=_opt_int(data, "interval_seconds", "PollingPolicy"),
         timeout_seconds=_opt_int(data, "timeout_seconds", "PollingPolicy"),
         max_attempts=_opt_int(data, "max_attempts", "PollingPolicy"),
         poll_tick_action=(
             PythonAction.from_dict(tick) if isinstance(tick, dict) else None
         ),
-        waiting_instructions=str(data.get("waiting_instructions", "")),
+        waiting_instructions=_str_or_empty(data.get("waiting_instructions")),
     )
 
 
@@ -707,6 +768,9 @@ class Stage:
   rollback_action: Optional[PythonAction] = None
   metadata: dict[str, str] = field(default_factory=dict)
   timeout_seconds: Optional[int] = None
+  post_condition: str = ""
+  protected_paths: list[str] = field(default_factory=list)
+  effects: list[str] = field(default_factory=list)
 
   def HasField(self, name: str) -> bool:  # pylint: disable=invalid-name
     val = getattr(self, name, None)
@@ -746,6 +810,12 @@ class Stage:
       res["metadata"] = dict(self.metadata)
     if self.timeout_seconds is not None:
       res["timeout_seconds"] = self.timeout_seconds
+    if self.post_condition:
+      res["post_condition"] = self.post_condition
+    if self.protected_paths:
+      res["protected_paths"] = list(self.protected_paths)
+    if self.effects:
+      res["effects"] = list(self.effects)
     return res
 
   @classmethod
@@ -768,10 +838,13 @@ class Stage:
             "rollback_action",
             "metadata",
             "timeout_seconds",
+            "post_condition",
+            "protected_paths",
+            "effects",
         },
         f"Stage '{data.get('name', '<unnamed>')}'",
     )
-    run_after_raw = data.get("run_after", [])
+    run_after_raw = data.get("run_after") or []
     if isinstance(run_after_raw, str):
       run_after = [run_after_raw]
     else:
@@ -790,8 +863,8 @@ class Stage:
     rollback = data.get("rollback_action")
 
     return cls(
-        name=str(data.get("name", "")),
-        description=str(data.get("description", "")),
+        name=_str_or_empty(data.get("name")),
+        description=_str_or_empty(data.get("description")),
         run_after=run_after,
         python_action=(
             PythonAction.from_dict(py_act)
@@ -812,7 +885,7 @@ class Stage:
             if isinstance(sub_act, dict)
             else None
         ),
-        run_if=str(data.get("run_if", "")),
+        run_if=_str_or_empty(data.get("run_if")),
         trigger_rule=TriggerRule.from_value(
             data.get("trigger_rule", TriggerRule.ALL_SUCCESS)
         ),
@@ -837,6 +910,18 @@ class Stage:
         timeout_seconds=_opt_int(
             data, "timeout_seconds", f"Stage '{data.get('name', '?')}'"
         ),
+        post_condition=_parse_opt_str(
+            data.get("post_condition"),
+            f"Stage '{data.get('name', '?')}'.post_condition",
+        ),
+        protected_paths=_parse_str_list(
+            data.get("protected_paths"),
+            f"Stage '{data.get('name', '?')}'.protected_paths",
+        ),
+        effects=_parse_str_list(
+            data.get("effects"),
+            f"Stage '{data.get('name', '?')}'.effects",
+        ),
     )
 
 
@@ -856,8 +941,8 @@ class ActionDefinition:
       return cls()
     _reject_unknown_keys(data, {"id", "python_import"}, "ActionDefinition")
     return cls(
-        id=str(data.get("id", "")),
-        python_import=str(data.get("python_import", "")),
+        id=_str_or_empty(data.get("id")),
+        python_import=_str_or_empty(data.get("python_import")),
     )
 
 
@@ -874,6 +959,7 @@ class Lightflow:
   strict_expressions: bool = False
   secret_keys: list[str] = field(default_factory=list)
   max_concurrency: Optional[int] = None
+  protected_paths: list[str] = field(default_factory=list)
 
   def HasField(self, name: str) -> bool:  # pylint: disable=invalid-name
     val = getattr(self, name, None)
@@ -899,6 +985,8 @@ class Lightflow:
       res["secret_keys"] = list(self.secret_keys)
     if self.max_concurrency is not None:
       res["max_concurrency"] = self.max_concurrency
+    if self.protected_paths:
+      res["protected_paths"] = list(self.protected_paths)
     return res
 
   @classmethod
@@ -917,10 +1005,11 @@ class Lightflow:
             "strict_expressions",
             "secret_keys",
             "max_concurrency",
+            "protected_paths",
         },
         "Lightflow",
     )
-    raw_actions = data.get("actions", [])
+    raw_actions = data.get("actions") or []
     actions_list: list[ActionDefinition] = []
     if isinstance(raw_actions, dict):
       # Allow shorthand dict in YAML: actions: {fetch_rows: my_pkg.fetch_rows}
@@ -936,7 +1025,7 @@ class Lightflow:
           actions_list.append(
               ActionDefinition(
                   id=str(act_id),
-                  python_import=str(py_imp.get("python_import", "")),
+                  python_import=_str_or_empty(py_imp.get("python_import")),
               )
           )
     elif isinstance(raw_actions, list):
@@ -946,7 +1035,7 @@ class Lightflow:
         elif isinstance(item, ActionDefinition):
           actions_list.append(item)
 
-    raw_stages = data.get("stages", [])
+    raw_stages = data.get("stages") or []
     stages_list: list[Stage] = []
     if isinstance(raw_stages, list):
       for s in raw_stages:
@@ -960,14 +1049,14 @@ class Lightflow:
       raw_secret_keys = [raw_secret_keys]
 
     return cls(
-        name=str(data.get("name", "")),
-        description=str(data.get("description", "")),
+        name=_str_or_empty(data.get("name")),
+        description=_str_or_empty(data.get("description")),
         actions=actions_list,
         stages=stages_list,
         metadata={
             str(k): str(v) for k, v in (data.get("metadata") or {}).items()
         },
-        runner_target=str(data.get("runner_target", "")),
+        runner_target=_str_or_empty(data.get("runner_target")),
         strict_expressions=bool(data.get("strict_expressions", False)),
         secret_keys=[str(k) for k in raw_secret_keys],
         max_concurrency=_opt_int(
@@ -975,6 +1064,9 @@ class Lightflow:
             "max_concurrency",
             "Lightflow",
             expected="a whole number (an integer)",
+        ),
+        protected_paths=_parse_str_list(
+            data.get("protected_paths"), "Lightflow.protected_paths"
         ),
     )
 
@@ -998,6 +1090,8 @@ class Stamp:
   REARMED = StampReason.REARMED
   POLL_RESUME = StampReason.POLL_RESUME
   SUBAGENT_DISPATCH = StampReason.SUBAGENT_DISPATCH
+  SUBAGENT_REPAIR = StampReason.SUBAGENT_REPAIR
+  PROGRAM_CHANGED = StampReason.PROGRAM_CHANGED
 
   stage_name: str = ""
   status: StampStatus = StampStatus.STATUS_UNSPECIFIED
@@ -1072,6 +1166,8 @@ class Passport:
   lightflow_name: str = ""
   lightflow_path: str = ""
   passport_version: int = PASSPORT_FORMAT_VERSION
+  protected_path_snapshots: dict[str, str] = field(default_factory=dict)
+  program_digests: dict[str, str] = field(default_factory=dict)
 
   def __post_init__(self) -> None:
     if not isinstance(self.payload, StructDict):
@@ -1081,6 +1177,10 @@ class Passport:
           s if isinstance(s, Stamp) else Stamp.from_dict(s)
           for s in self.stamps or []
       )
+    if not isinstance(self.protected_path_snapshots, dict):
+      self.protected_path_snapshots = {}
+    if not isinstance(self.program_digests, dict):
+      self.program_digests = {}
 
   def to_dict(self) -> dict[str, Any]:
     res: dict[str, Any] = {
@@ -1094,6 +1194,10 @@ class Passport:
       res["lightflow_name"] = self.lightflow_name
     if self.lightflow_path:
       res["lightflow_path"] = self.lightflow_path
+    if self.protected_path_snapshots:
+      res["protected_path_snapshots"] = dict(self.protected_path_snapshots)
+    if self.program_digests:
+      res["program_digests"] = dict(self.program_digests)
     return res
 
   @classmethod
@@ -1107,6 +1211,46 @@ class Passport:
       ver = data.get("passportVersion")
     if ver is None or ver == 0:
       ver = PASSPORT_FORMAT_VERSION
+    if "protected_path_snapshots" in data:
+      raw_snaps = data["protected_path_snapshots"]
+    elif "protectedPathSnapshots" in data:
+      raw_snaps = data["protectedPathSnapshots"]
+    else:
+      raw_snaps = None
+    parsed_snaps: dict[str, str] = {}
+    if raw_snaps is not None:
+      if not isinstance(raw_snaps, dict):
+        raise ValueError(
+            "Passport.protected_path_snapshots must be a JSON object mapping"
+            f" stage names to strings, got {type(raw_snaps).__name__}."
+        )
+      for k, v in raw_snaps.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+          raise ValueError(
+              "Passport.protected_path_snapshots keys and values must be"
+              f" strings, got ({type(k).__name__}, {type(v).__name__})."
+          )
+        parsed_snaps[k] = v
+    if "program_digests" in data:
+      raw_digests = data["program_digests"]
+    elif "programDigests" in data:
+      raw_digests = data["programDigests"]
+    else:
+      raw_digests = None
+    parsed_digests: dict[str, str] = {}
+    if raw_digests is not None:
+      if not isinstance(raw_digests, dict):
+        raise ValueError(
+            "Passport.program_digests must be a JSON object mapping"
+            f" identifiers to strings, got {type(raw_digests).__name__}."
+        )
+      for k, v in raw_digests.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+          raise ValueError(
+              "Passport.program_digests keys and values must be"
+              f" strings, got ({type(k).__name__}, {type(v).__name__})."
+          )
+        parsed_digests[k] = v
     return cls(
         payload=StructDict(copy.deepcopy(payload_data)),
         stamps=StampList(
@@ -1120,6 +1264,8 @@ class Passport:
             data.get("lightflow_path") or data.get("lightflowPath") or ""
         ),
         passport_version=int(ver),
+        protected_path_snapshots=parsed_snaps,
+        program_digests=parsed_digests,
     )
 
 

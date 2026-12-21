@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from typing import Any, Optional
 import unittest
 from unittest import mock
@@ -4699,6 +4700,924 @@ stages:
           engine.EngineError, r"result_s_ovf\.json.*elapsed_seconds"
       ):
         sd.read_dispatch_receipts(run_dir, did1, ["s_ovf"])
+
+  def test_post_condition_effects_and_stdlib_yaml_colons(self):
+    yaml_text = """
+name: cl1_oss
+strict_expressions: true
+stages:
+  - name: review
+    post_condition: "payload.outputs.review.score >= 8"
+    effects:
+      - write:staging_db
+      - notify:slack
+      - C:/project/report.md
+    subagent_action:
+      prompt: "'Review PR'"
+"""
+    wf_y = schema.parse_lightflow_text(yaml_text)
+    self.assertEqual(
+        wf_y.stages[0].post_condition, "payload.outputs.review.score >= 8"
+    )
+    self.assertEqual(
+        wf_y.stages[0].effects,
+        ["write:staging_db", "notify:slack", "C:/project/report.md"],
+    )
+    with mock.patch.object(schema, "yaml", None):
+      wf_fb = schema.parse_lightflow_text(yaml_text)
+    self.assertEqual(wf_fb.stages[0].effects, wf_y.stages[0].effects)
+
+    tp_text = """
+name: "cl1_tp"
+stages {
+  name: "review"
+  post_condition: "payload.outputs.review.score >= 8"
+  effects: "write:staging_db"
+  effects: "notify:slack"
+  subagent_action { prompt: "'Review PR'" }
+}
+"""
+    wf_tp = schema.parse_lightflow_text(tp_text, fmt="textproto")
+    self.assertEqual(
+        wf_tp.stages[0].effects, ["write:staging_db", "notify:slack"]
+    )
+
+    # YAML non-string post_condition (e.g. `post_condition: false`) rejected.
+    bad_yaml = """
+name: bad_pc
+stages:
+  - name: s1
+    post_condition: false
+    operator_action:
+      instructions: "'Go?'"
+"""
+    with self.assertRaisesRegex(ValueError, "post_condition must be a string"):
+      schema.parse_lightflow_text(bad_yaml)
+    with mock.patch.object(schema, "yaml", None):
+      with self.assertRaisesRegex(
+          ValueError, "post_condition must be a string"
+      ):
+        schema.parse_lightflow_text(bad_yaml)
+
+    # Empty YAML keys (run_after, static_kwargs, description, run_if,
+    # post_condition, effects) normalize cleanly under both PyYAML and stdlib.
+    empty_keys_yaml = """
+name: empty_keys
+description:
+runner_target:
+actions:
+  - id: step
+    python_import: pkg.mod.step
+stages:
+  - name: s1
+    description:
+    run_after:
+    run_if:
+    post_condition:
+    effects:
+    python_action:
+      action_id: step
+      static_kwargs:
+  - name: s2
+    operator_action:
+      instructions: "'Go?'"
+      json_schema:
+"""
+    for use_fallback in (False, True):
+      ctx = (
+          mock.patch.object(schema, "yaml", None)
+          if use_fallback
+          else contextlib.nullcontext()
+      )
+      with ctx:
+        wf_ek = schema.parse_lightflow_text(empty_keys_yaml)
+      self.assertEqual(wf_ek.description, "")
+      self.assertEqual(wf_ek.runner_target, "")
+      self.assertEqual(wf_ek.stages[0].description, "")
+      self.assertEqual(wf_ek.stages[0].run_after, [])
+      self.assertEqual(wf_ek.stages[0].run_if, "")
+      self.assertEqual(wf_ek.stages[0].post_condition, "")
+      self.assertEqual(wf_ek.stages[0].effects, [])
+      assert wf_ek.stages[0].python_action is not None
+      self.assertEqual(dict(wf_ek.stages[0].python_action.static_kwargs), {})
+      assert wf_ek.stages[1].operator_action is not None
+      self.assertEqual(wf_ek.stages[1].operator_action.json_schema, "")
+
+    for bad_eff_yaml in (
+        (
+            "name: bad_eff_item\nstages:\n  - name: s1\n    effects:\n"
+            "      - 123\n    operator_action:\n      instructions: \"'Go?'\"\n"
+        ),
+        (
+            "name: bad_eff_num\nstages:\n  - name: s1\n    effects: 42\n"
+            "    operator_action:\n      instructions: \"'Go?'\"\n"
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, "effects"):
+        schema.parse_lightflow_text(bad_eff_yaml)
+      with mock.patch.object(schema, "yaml", None):
+        with self.assertRaisesRegex(ValueError, "effects"):
+          schema.parse_lightflow_text(bad_eff_yaml)
+
+    # Strict boolean post_condition rejects non-booleans in OSS engine.
+    wf_nb = schema.Lightflow(
+        name="nb_oss",
+        stages=[
+            schema.Stage(
+                name="review",
+                post_condition="payload.outputs.review.status",
+                subagent_action=schema.SubagentAction(prompt="'Go'"),
+            )
+        ],
+    )
+    eng_nb = engine.LightflowEngine(
+        wf_nb, subagent_executor=lambda req: {"status": "ERROR"}
+    )
+    pp_nb = schema.Passport()
+    eng_nb.execute(pp_nb)
+    self.assertEqual(pp_nb.stamps[-1].status, schema.StampStatus.FAILED)
+    self.assertIn("must evaluate to a boolean", pp_nb.stamps[-1].message)
+
+    # YAML falsy scalars such as `run_if: false` and `run_if: 0` must not be
+    # collapsed to "" (which would execute the stage unconditionally).
+    falsy_yaml = """
+name: falsy_scalars
+actions:
+  step: actions.step
+stages:
+  - name: disabled_bool
+    run_if: false
+    python_action: step
+  - name: disabled_zero
+    run_if: 0
+    python_action: step
+  - name: poll_false
+    python_action: step
+    polling_policy:
+      condition: false
+      max_attempts: 1
+"""
+    for use_fallback in (False, True):
+      ctx = (
+          mock.patch.object(schema, "yaml", None)
+          if use_fallback
+          else contextlib.nullcontext()
+      )
+      with ctx:
+        wf_f = schema.parse_lightflow_text(falsy_yaml)
+      self.assertEqual(wf_f.stages[0].run_if, "false")
+      self.assertEqual(wf_f.stages[1].run_if, "0")
+      assert wf_f.stages[2].polling_policy is not None
+      self.assertEqual(wf_f.stages[2].polling_policy.condition, "false")
+      eng_f = engine.LightflowEngine(wf_f)
+      pp_f = schema.Passport()
+      with mock.patch.object(
+          eng_f,
+          "_resolve_action_callable",
+          return_value=lambda p: ({"ran": True}, "ran"),
+      ):
+        eng_f.execute(pp_f)
+      by_stage = {s.stage_name: s.status for s in pp_f.stamps}
+      self.assertEqual(by_stage["disabled_bool"], schema.StampStatus.SKIPPED)
+      self.assertEqual(by_stage["disabled_zero"], schema.StampStatus.SKIPPED)
+
+    # normalize_struct_numbers copies and normalizes nested tuples into lists.
+    nested_tuple = (1.0, (2.0, {"k": (3.0, 3.5)}))
+    normalized = engine.normalize_struct_numbers({"t": nested_tuple})
+    self.assertEqual(normalized, {"t": [1, [2, {"k": [3, 3.5]}]]})
+    self.assertIsInstance(normalized["t"], list)
+    self.assertIsInstance(normalized["t"][1][1]["k"], list)
+
+  def test_subagent_max_repairs_yaml_parsing_compile_and_engine(self):
+    valid_yaml = """
+name: oss_repair
+stages:
+  - name: review
+    post_condition: "payload.outputs.review.score >= 5"
+    subagent_action:
+      prompt: "'Review'"
+      max_repairs: 2
+      json_schema:
+        type: object
+        required: [score]
+        properties:
+          score:
+            type: integer
+"""
+    wf_y = schema.parse_lightflow_text(valid_yaml)
+    assert wf_y.stages[0].subagent_action is not None
+    self.assertEqual(wf_y.stages[0].subagent_action.max_repairs, 2)
+    with mock.patch.object(schema, "yaml", None):
+      wf_fb = schema.parse_lightflow_text(valid_yaml)
+    assert wf_fb.stages[0].subagent_action is not None
+    self.assertEqual(wf_fb.stages[0].subagent_action.max_repairs, 2)
+
+    for bad_val in ("true", "'two'", "1.5"):
+      bad_yaml = (
+          "name: bad\nstages:\n  - name: s\n    subagent_action:\n"
+          f"      prompt: \"'Go'\"\n      max_repairs: {bad_val}\n"
+      )
+      with self.assertRaisesRegex(ValueError, "max_repairs"):
+        schema.parse_lightflow_text(bad_yaml)
+      with mock.patch.object(schema, "yaml", None):
+        with self.assertRaisesRegex(ValueError, "max_repairs"):
+          schema.parse_lightflow_text(bad_yaml)
+
+    for out_of_range in (-1, 11):
+      oob_yaml = (
+          "name: oob\nstages:\n  - name: s\n    subagent_action:\n"
+          f"      prompt: \"'Go'\"\n      max_repairs: {out_of_range}\n"
+      )
+      wf_oob_y = schema.parse_lightflow_text(oob_yaml)
+      with self.assertRaisesRegex(engine.EngineError, "max_repairs"):
+        engine.LightflowEngine(wf_oob_y).compile()
+      with mock.patch.object(schema, "yaml", None):
+        wf_oob_fb = schema.parse_lightflow_text(oob_yaml)
+      with self.assertRaisesRegex(engine.EngineError, "max_repairs"):
+        engine.LightflowEngine(wf_oob_fb).compile()
+
+    # StampReason.SUBAGENT_REPAIR survives Passport dict round-trip.
+    pp_rt = schema.Passport()
+    engine.add_stamp(
+        pp_rt,
+        "review",
+        schema.StampStatus.PENDING,
+        "Repair 1/2 queued",
+        reason=schema.StampReason.SUBAGENT_REPAIR,
+    )
+    pp_rt2 = schema.Passport.from_dict(pp_rt.to_dict())
+    self.assertTrue(engine.is_subagent_repair_stamp(pp_rt2.stamps[-1]))
+
+    # Compile rejects secret_keys in post_condition when max_repairs > 0.
+    wf_sec = schema.Lightflow(
+        name="sec_rep",
+        secret_keys=["api_key"],
+        stages=[
+            schema.Stage(
+                name="review",
+                post_condition="payload.outputs.review.val != payload.api_key",
+                subagent_action=schema.SubagentAction(
+                    prompt="'Go'", max_repairs=1
+                ),
+            )
+        ],
+    )
+    with self.assertRaisesRegex(engine.EngineError, "post_condition"):
+      engine.LightflowEngine(wf_sec).compile()
+
+    # In-process repair loop succeeds after post_condition failure and redacts.
+    calls = {"n": 0}
+    prompts: list[str] = []
+
+    def exec_fn(req):
+      prompts.append(req.prompt)
+      calls["n"] += 1
+      if calls["n"] == 1:
+        return {"score": 1}
+      return {"score": 8}
+
+    eng = engine.LightflowEngine(wf_y, subagent_executor=exec_fn)
+    pp = schema.Passport()
+    with contextlib.redirect_stdout(io.StringIO()):
+      eng.execute(pp)
+    self.assertEqual(calls["n"], 2)
+    self.assertEqual(pp.stamps[-1].status, schema.StampStatus.COMPLETED)
+    self.assertIn("repaired after 1 attempt(s)", pp.stamps[-1].message)
+    self.assertIn("repair attempt 1 of 2", prompts[1])
+
+    # OSS format_dispatch_handoff preserves repair feedback on long (>1200ch)
+    # prompts instead of truncating it away.
+    long_base = "A" * 1500
+    feedback_tail = (
+        "\n\n---\nPREVIOUS ATTEMPT FAILED VALIDATION (repair attempt 1 of 2):\n"
+        "Post-condition failed: score >= 5"
+    )
+    sd = engine.subagent_dispatch
+    with tempfile.TemporaryDirectory() as tmp:
+      req = sd.SubagentDispatchRequest(
+          stage_name="review",
+          prompt=long_base + feedback_tail,
+          toolset="READ_ONLY",
+          json_schema={"type": "object"},
+          context_files=(),
+          role="Reviewer",
+          subagent_type="",
+          workspace="inherit",
+          model="",
+          inherit_context=False,
+          timeout_seconds=0,
+      )
+      bundle = sd.write_dispatch_bundle(
+          tmp,
+          "d0002_abcdef012345",
+          "oss_repair",
+          [req],
+          resume_command="lightflow resume --log_id=oss_repair",
+          fresh_batch_dir=True,
+      )
+      handoff = sd.format_dispatch_handoff(
+          "oss_repair",
+          bundle,
+          [req],
+          resume_command="lightflow resume --log_id=oss_repair",
+      )
+    self.assertIn("PREVIOUS ATTEMPT FAILED VALIDATION", handoff)
+    self.assertIn("Post-condition failed: score >= 5", handoff)
+
+  def test_protected_paths_yaml_stdlib_and_engine(self):
+    yaml_text = """
+name: oss_prot
+protected_paths:
+  - locked.txt
+stages:
+  - name: review
+    protected_paths:
+      - extra.txt
+    post_condition: "payload.outputs.review.ok == true"
+    subagent_action:
+      prompt: "'Review'"
+      max_repairs: 2
+"""
+    wf_y = schema.parse_lightflow_text(yaml_text)
+    self.assertEqual(wf_y.protected_paths, ["locked.txt"])
+    self.assertEqual(wf_y.stages[0].protected_paths, ["extra.txt"])
+    with mock.patch.object(schema, "yaml", None):
+      wf_fb = schema.parse_lightflow_text(yaml_text)
+    self.assertEqual(wf_fb.protected_paths, ["locked.txt"])
+    self.assertEqual(wf_fb.stages[0].protected_paths, ["extra.txt"])
+
+    # Passport.from_dict accepts both snake_case and camelCase snapshot maps.
+    pp_camel = schema.Passport.from_dict(
+        {"protectedPathSnapshots": {"review": '{"locked.txt":"file:abc"}'}}
+    )
+    self.assertEqual(
+        pp_camel.protected_path_snapshots["review"], '{"locked.txt":"file:abc"}'
+    )
+    pp_rt = schema.Passport.from_dict(pp_camel.to_dict())
+    self.assertEqual(
+        pp_rt.protected_path_snapshots, pp_camel.protected_path_snapshots
+    )
+    # Corrupt non-dict or non-string protected_path_snapshots raises ValueError.
+    for bad_pp in (
+        {"protected_path_snapshots": "not-a-dict"},
+        {"protected_path_snapshots": []},
+        {"protected_path_snapshots": {"review": 123}},
+        {"protectedPathSnapshots": {"review": None}},
+    ):
+      with self.assertRaisesRegex(ValueError, "protected_path_snapshots"):
+        schema.Passport.from_dict(bad_pp)
+
+    # Textproto parser handles repeated protected_paths at workflow and stage.
+    tp_text = """
+name: "tp_prot"
+protected_paths: "a.txt"
+protected_paths: "b.txt"
+stages {
+  name: "sa"
+  protected_paths: "c.txt"
+  subagent_action { prompt: "'Go'" }
+}
+"""
+    wf_tp = schema.parse_lightflow_text(tp_text, fmt="textproto")
+    self.assertEqual(wf_tp.protected_paths, ["a.txt", "b.txt"])
+    self.assertEqual(wf_tp.stages[0].protected_paths, ["c.txt"])
+
+    with tempfile.TemporaryDirectory() as tmp:
+      manifest_p = os.path.join(tmp, "lightflow.yaml")
+      locked = os.path.join(tmp, "locked.txt")
+      with open(locked, "w", encoding="utf-8") as f:
+        f.write("v1")
+      root_ln = os.path.join(tmp, "root_ln")
+      os.symlink("/", root_ln)
+      with self.assertRaisesRegex(engine.EngineError, "filesystem root"):
+        engine.integrity.resolve_protected_path("root_ln", base_dir=tmp)
+
+      # Tamper during in-process subagent skips max_repairs immediately.
+      calls = {"n": 0}
+
+      def tamper_exec(req):
+        del req
+        calls["n"] += 1
+        with open(locked, "w", encoding="utf-8") as f:
+          f.write("v2")
+        return {"ok": False}
+
+      eng = engine.LightflowEngine(
+          wf_y, lightflow_path=manifest_p, subagent_executor=tamper_exec
+      )
+      pp = schema.Passport()
+      with contextlib.redirect_stdout(io.StringIO()):
+        eng.execute(pp)
+      self.assertEqual(calls["n"], 1)
+      self.assertEqual(pp.stamps[-1].status, schema.StampStatus.FAILED)
+      self.assertIn("Protected path(s) modified", pp.stamps[-1].message)
+
+      # Wave-2 ALL_DONE cleanup, shared snapshot caching, and byte-cap parity
+      # in OSS engine/integrity.
+      with open(locked, "w", encoding="utf-8") as f:
+        f.write("before")
+
+      def clean_mod(p):
+        del p
+        with open(locked, "w", encoding="utf-8") as f:
+          f.write("after_cleanup")
+        return {"cleaned": True}, "cleaned"
+
+      wf_m1 = schema.Lightflow(
+          name="oss_m1",
+          strict_expressions=True,
+          max_concurrency=2,
+          actions=[
+              schema.ActionDefinition(id="clean", python_import="x.clean")
+          ],
+          stages=[
+              schema.Stage(
+                  name="sa_ok",
+                  protected_paths=["locked.txt"],
+                  subagent_action=schema.SubagentAction(prompt="'Ok'"),
+              ),
+              schema.Stage(
+                  name="sa_bad",
+                  protected_paths=["/"],
+                  subagent_action=schema.SubagentAction(prompt="'Bad'"),
+              ),
+              schema.Stage(
+                  name="cleanup",
+                  run_after=["sa_bad"],
+                  trigger_rule=schema.TriggerRule.ALL_DONE,
+                  python_action=schema.PythonAction(action_id="clean"),
+              ),
+          ],
+      )
+      eng_m1 = engine.LightflowEngine(wf_m1, lightflow_path=manifest_p)
+      pp_m1 = schema.Passport()
+      with (
+          mock.patch.object(
+              eng_m1, "_resolve_action_callable", return_value=clean_mod
+          ),
+          contextlib.redirect_stdout(io.StringIO()),
+      ):
+        eng_m1.execute(pp_m1)
+      with contextlib.redirect_stdout(io.StringIO()):
+        eng_m1.commit_subagent_result(
+            "sa_ok", pp_m1, status="COMPLETED", output={"ok": True}
+        )
+      self.assertEqual(pp_m1.stamps[-1].status, schema.StampStatus.COMPLETED)
+
+      # Multi-file cumulative cap cites total protected_paths hashing limit.
+      b1 = os.path.join(tmp, "b1.bin")
+      b2 = os.path.join(tmp, "b2.bin")
+      with open(b1, "wb") as fh:
+        fh.write(b"a" * (600 * 1024))
+      with open(b2, "wb") as fh:
+        fh.write(b"b" * (600 * 1024))
+      with mock.patch.object(
+          engine.integrity, "_MAX_PROTECTED_TOTAL_BYTES", 1024 * 1024
+      ):
+        with self.assertRaisesRegex(
+            engine.EngineError, r"1 MiB total protected_paths hashing limit"
+        ):
+          engine.integrity.snapshot_protected_paths(
+              ["b1.bin", "b2.bin"], base_dir=tmp
+          )
+
+  def test_program_digests_and_passport_schema_validation(self):
+    wf_res = schema.Lightflow(
+        name="oss_reserved_prog",
+        stages=[
+            schema.Stage(
+                name=engine.PROGRAM_AUDIT_STAGE,
+                operator_action=schema.OperatorAction(instructions="'Hold'"),
+            )
+        ],
+    )
+    with self.assertRaisesRegex(engine.EngineError, "reserved"):
+      engine.LightflowEngine(wf_res).compile()
+
+    pp_camel = schema.Passport.from_dict(
+        {"programDigests": {"manifest": "a" * 64}}
+    )
+    self.assertEqual(pp_camel.program_digests, {"manifest": "a" * 64})
+    pp_rt = schema.Passport.from_dict(pp_camel.to_dict())
+    self.assertEqual(pp_rt.program_digests, {"manifest": "a" * 64})
+    for bad_pp in (
+        {"program_digests": "not-a-dict"},
+        {"program_digests": []},
+        {"program_digests": {"manifest": 123}},
+        {"programDigests": {"manifest": None}},
+    ):
+      with self.assertRaisesRegex(ValueError, "program_digests"):
+        schema.Passport.from_dict(bad_pp)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      pkg_dir = os.path.join(tmp, "oss_noexec")
+      os.makedirs(pkg_dir)
+      marker = os.path.join(tmp, "ran.txt")
+      with open(
+          os.path.join(pkg_dir, "__init__.py"), "w", encoding="utf-8"
+      ) as f:
+        f.write(f"open({marker!r}, 'w').write('RAN')\n")
+      mod_py = os.path.join(pkg_dir, "acts.py")
+      with open(mod_py, "w", encoding="utf-8") as f:
+        f.write("def fn(p): return ({}, 'ok')\n")
+      manifest_p = os.path.join(tmp, "lightflow.yaml")
+      with open(manifest_p, "w", encoding="utf-8") as f:
+        f.write("name: p\n")
+
+      resolved = engine.integrity.resolve_action_module_file(
+          "oss_noexec.acts", manifest_path=manifest_p
+      )
+      self.assertEqual(resolved, os.path.abspath(mod_py))
+      self.assertFalse(os.path.exists(marker))
+      self.assertNotIn("oss_noexec", sys.modules)
+
+      with (
+          mock.patch.object(sys, "path", [""]),
+          mock.patch.object(os, "getcwd", return_value=tmp),
+      ):
+        self.assertEqual(
+            engine.integrity.resolve_action_module_file(
+                "oss_noexec.acts", allow_manifest_roots=False
+            ),
+            os.path.abspath(mod_py),
+        )
+      with mock.patch.object(os, "altsep", "\\"):
+        self.assertIsNone(
+            engine.integrity.resolve_action_module_file(
+                "oss_noexec\\acts", manifest_path=manifest_p
+            )
+        )
+      for bad_mod in ("../oss_noexec", "C:evil", "a\x00b"):
+        self.assertIsNone(
+            engine.integrity.resolve_action_module_file(
+                bad_mod, manifest_path=manifest_p
+            )
+        )
+      with mock.patch.object(sys, "path", []):
+        self.assertIsNone(
+            engine.integrity.resolve_action_module_file(
+                "oss_noexec.acts",
+                manifest_path=manifest_p,
+                allow_manifest_roots=False,
+            )
+        )
+      fake_pyc = os.path.join(pkg_dir, "acts.pyc")
+      with open(fake_pyc, "wb") as f:
+        f.write(b"pyc")
+      fake_mod = types.ModuleType("oss_pyc_fake")
+      fake_mod.__file__ = fake_pyc
+      with (
+          mock.patch.dict(sys.modules, {"oss_pyc_fake": fake_mod}),
+          mock.patch.object(sys, "path", []),
+      ):
+        self.assertEqual(
+            engine.integrity.resolve_action_module_file(
+                "oss_pyc_fake", allow_manifest_roots=False
+            ),
+            mod_py,
+        )
+        with mock.patch.object(
+            engine.integrity.inspect,
+            "getsourcefile",
+            side_effect=OSError("no source"),
+        ):
+          self.assertEqual(
+              engine.integrity.resolve_action_module_file(
+                  "oss_pyc_fake", allow_manifest_roots=False
+              ),
+              mod_py,
+          )
+      with (
+          mock.patch.object(sys, "path", []),
+          mock.patch.object(os, "getcwd", return_value=tmp),
+      ):
+        self.assertEqual(
+            engine.integrity.resolve_action_module_file(
+                "oss_noexec.acts", allow_manifest_roots=True
+            ),
+            os.path.abspath(mod_py),
+        )
+      with mock.patch.object(sys, "path", [pkg_dir]):
+        self.assertIsNone(
+            engine.integrity.resolve_action_module_file(
+                "oss_noexec.acts", allow_manifest_roots=False
+            )
+        )
+
+      d1 = engine.compute_program_digests(
+          manifest_p, {"a": "oss_noexec.acts.fn"}
+      )
+      with open(mod_py, "w", encoding="utf-8") as f:
+        f.write("def fn(p): return ({'v': 2}, 'ok')\n")
+      d2 = engine.compute_program_digests(
+          manifest_p, {"a": "oss_noexec.acts.fn"}
+      )
+      changes = engine.diff_program_digests(d1, d2)
+      self.assertEqual(len(changes), 1)
+      self.assertIn(
+          "module:oss_noexec.acts", engine.format_program_drift_summary(changes)
+      )
+      self.assertTrue(
+          engine.is_program_changed_stamp({"reason": "PROGRAM_CHANGED"})
+      )
+      # skip_keys avoids re-hashing and allow_sys_modules=False skips
+      # ephemeral sys.modules-only modules.
+      with mock.patch.object(
+          engine.integrity,
+          "hash_file_sha256",
+          wraps=engine.integrity.hash_file_sha256,
+      ) as spy_hash:
+        d_skip = engine.compute_program_digests(
+            manifest_p,
+            {"a": "oss_noexec.acts.fn"},
+            skip_keys=d1.keys(),
+            allow_sys_modules=False,
+        )
+      self.assertEqual(d_skip, {})
+      self.assertEqual(spy_hash.call_count, 0)
+
+    # OSS README subagent_action snippet parses cleanly under the zero-dep
+    # built-in YAML fallback parser (yaml=None).
+    readme_subagent_yaml = """
+name: readme_subagent_demo
+protected_paths:
+  - lightflow.yaml
+  - actions.py
+actions:
+  publish_review_report: actions.publish_review_report
+stages:
+  - name: prepare_brief
+    python_action:
+      action_id: publish_review_report
+  - name: security_review
+    run_after: [prepare_brief]
+    timeout_seconds: 180
+    post_condition: "payload.outputs.security_review.risk_level != 'LOW' || size(payload.outputs.security_review.findings) == 0"
+    subagent_action:
+      toolset: READ_ONLY
+      role: Security Reviewer
+      max_repairs: 2
+      context_files:
+        - "payload.outputs.prepare_brief.diff_path"
+      prompt: >-
+        'Review the attached diff for ' + payload.outputs.prepare_brief.target_service +
+        ' for SQL injection and race conditions. Return strict JSON.'
+      json_schema:
+        type: object
+        required: [risk_level, summary, findings]
+        properties:
+          risk_level:
+            type: string
+            enum: [LOW, MEDIUM, HIGH]
+          summary:
+            type: string
+          findings:
+            type: array
+            items:
+              type: string
+  - name: publish_report
+    run_after: [security_review]
+    effects:
+      - write:review_report.md
+    python_action:
+      action_id: publish_review_report
+"""
+    with mock.patch.object(schema, "yaml", None):
+      wf_readme = schema.parse_lightflow_text(readme_subagent_yaml)
+    self.assertEqual(
+        wf_readme.protected_paths, ["lightflow.yaml", "actions.py"]
+    )
+    assert wf_readme.stages[1].subagent_action is not None
+    self.assertEqual(wf_readme.stages[1].subagent_action.max_repairs, 2)
+    assert wf_readme.stages[2].python_action is not None
+    self.assertEqual(
+        wf_readme.stages[2].python_action.action_id, "publish_review_report"
+    )
+
+  def test_cl6_security_concurrency_polling_and_zero_dep_snippets(self):
+    # 1. HIGH-1: operator gate instructions redacted BEFORE summarise().
+    long_secret = "SECRET_" + ("Z" * 160)
+    wf_h1 = schema.Lightflow(
+        name="oss_cl6_h1",
+        secret_keys=["tok"],
+        stages=[
+            schema.Stage(
+                name="gate",
+                operator_action=schema.OperatorAction(
+                    instructions="'Approve ' + payload.tok"
+                ),
+            )
+        ],
+    )
+    pp_h1 = schema.Passport()
+    engine.set_payload(pp_h1.payload, {"tok": long_secret})
+    with contextlib.redirect_stdout(io.StringIO()):
+      engine.LightflowEngine(wf_h1).execute(pp_h1)
+    self.assertNotIn("SECRET_ZZZ", pp_h1.stamps[-1].message)
+    self.assertIn("<redacted>", pp_h1.stamps[-1].message)
+
+    # 2. HIGH-4: case-insensitive LIGHTFLOW_STATE_*/PASSPORT.JSON blocked.
+    with tempfile.TemporaryDirectory() as tmp:
+      upper_dir = os.path.join(tmp, "LIGHTFLOW_STATE_RUN1")
+      os.makedirs(upper_dir)
+      upper_pp = os.path.join(upper_dir, "PASSPORT.JSON")
+      with open(upper_pp, "w", encoding="utf-8") as f:
+        f.write("{}")
+      with self.assertRaisesRegex(
+          engine.EngineError, "Lightflow run state directory"
+      ):
+        engine.subagent_dispatch.resolve_context_files(
+            [upper_pp], base_dir=tmp, stage_name="sa"
+        )
+
+    # 3. Atomic polling post_condition leaves passport.payload clean on failure.
+    wf_ppc = schema.Lightflow(
+        name="oss_cl6_ppc",
+        strict_expressions=True,
+        actions=[schema.ActionDefinition(id="tick", python_import="x.tick")],
+        stages=[
+            schema.Stage(
+                name="wait",
+                post_condition="payload.outputs.wait.exit_code == 0",
+                polling_policy=schema.PollingPolicy(
+                    condition="payload.outputs.wait.done == true",
+                    interval_seconds=1,
+                    max_attempts=2,
+                    poll_tick_action=schema.PythonAction(action_id="tick"),
+                ),
+            )
+        ],
+    )
+    eng_ppc = engine.LightflowEngine(wf_ppc)
+    pp_ppc = schema.Passport()
+    with (
+        mock.patch.object(
+            eng_ppc,
+            "_resolve_action_callable",
+            return_value=lambda p: (
+                {"done": True, "exit_code": 7, "bad": "leaked"},
+                "done",
+            ),
+        ),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+      eng_ppc.execute(pp_ppc)
+    self.assertEqual(pp_ppc.stamps[-1].status, schema.StampStatus.FAILED)
+    self.assertNotIn("wait", pp_ppc.payload.get("outputs") or {})
+
+    # 4. Clean python_action post_condition message + LOW-2 + CEL quote hint +
+    # compiler did-you-mean + block-YAML quickstart zero-dep parse.
+    wf_py = schema.Lightflow(
+        name="oss_cl6_py",
+        actions=[schema.ActionDefinition(id="act", python_import="x.act")],
+        stages=[
+            schema.Stage(
+                name="s1",
+                post_condition="payload.outputs.s1.ok == true",
+                python_action=schema.PythonAction(action_id="act"),
+            )
+        ],
+    )
+    eng_py = engine.LightflowEngine(wf_py)
+    pp_py = schema.Passport()
+    with (
+        mock.patch.object(
+            eng_py,
+            "_resolve_action_callable",
+            return_value=lambda p: ({"ok": False}, "nope"),
+        ),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+      eng_py.execute(pp_py)
+    self.assertTrue(
+        pp_py.stamps[-1].message.startswith("Post-condition failed:")
+    )
+    self.assertNotIn("Traceback", pp_py.stamps[-1].message)
+    self.assertTrue(
+        engine.has_opaque_payload_access(
+            engine.parse_expression("str([payload])")
+        )
+    )
+    with self.assertRaisesRegex(
+        engine.EngineError, "Did you forget inner quotes"
+    ):
+      engine.evaluate_cel("bare_name", {})
+
+    block_yaml_quickstart = """
+name: daily_revenue_report
+strict_expressions: true
+actions:
+  - id: fetch_rows
+    python_import: my_pkg.actions.fetch_rows
+stages:
+  - name: fetch
+    python_action:
+      action_id: fetch_rows
+      static_kwargs:
+        limit: 500
+    retry_policy:
+      max_attempts: 3
+"""
+    with mock.patch.object(schema, "yaml", None):
+      wf_qs = schema.parse_lightflow_text(block_yaml_quickstart)
+    self.assertEqual(wf_qs.name, "daily_revenue_report")
+    assert wf_qs.stages[0].retry_policy is not None
+    self.assertEqual(wf_qs.stages[0].retry_policy.max_attempts, 3)
+
+  def test_cl6_blind_review_oss_engine_invariants(self):
+    # H1 + L1: Multi-wave REPAIR baseline check & direct commit guard.
+    with tempfile.TemporaryDirectory() as tmp:
+      guarded = os.path.join(tmp, "guarded.txt")
+      with open(guarded, "w", encoding="utf-8") as f:
+        f.write("v1")
+      wf_h1 = schema.Lightflow(
+          name="cl6_oss_h1",
+          max_concurrency=3,
+          strict_expressions=True,
+          protected_paths=[guarded],
+          actions=[
+              schema.ActionDefinition(id="py_act", python_import="t.py_act"),
+              schema.ActionDefinition(id="rb_act", python_import="t.rb_act"),
+          ],
+          stages=[
+              schema.Stage(
+                  name="sa_rep",
+                  rollback_action=schema.PythonAction(action_id="rb_act"),
+                  subagent_action=schema.SubagentAction(
+                      prompt="'Repair'", max_repairs=2
+                  ),
+              ),
+              schema.Stage(
+                  name="py_sib",
+                  python_action=schema.PythonAction(action_id="py_act"),
+              ),
+              schema.Stage(
+                  name="sa_bad",
+                  protected_paths=["/"],
+                  subagent_action=schema.SubagentAction(prompt="'Bad'"),
+              ),
+          ],
+      )
+      eng = engine.LightflowEngine(wf_h1, lightflow_path=tmp)
+      pp = schema.Passport()
+      pp.protected_path_snapshots["sa_rep"] = (
+          engine.integrity.serialize_protected_snapshot(
+              eng.snapshot_stage_protected_paths("sa_rep")
+          )
+      )
+      engine.add_stamp(
+          pp,
+          "sa_rep",
+          schema.StampStatus.PENDING,
+          "Repair requested",
+          reason=schema.Stamp.SUBAGENT_REPAIR,
+      )
+      rb_calls: list[str] = []
+
+      def py_mutator(p):
+        del p
+        with open(guarded, "w", encoding="utf-8") as fh:
+          fh.write("v2")
+        return {"wrote": "v2"}, "wrote v2"
+
+      def rb_fn(p):
+        del p
+        rb_calls.append("rb")
+        return {"ok": True}, "rb"
+
+      with (
+          mock.patch.object(
+              eng,
+              "_resolve_action_callable",
+              side_effect=lambda aid: py_mutator if aid == "py_act" else rb_fn,
+          ),
+          contextlib.redirect_stdout(io.StringIO()),
+      ):
+        eng.execute(pp)
+      self.assertEqual(rb_calls, [])
+      sa_stamps = [s for s in pp.stamps if s.stage_name == "sa_rep"]
+      self.assertTrue(engine.is_subagent_dispatch_stamp(sa_stamps[-1]))
+
+    # M3: Static container aliasing blocked on OSS too.
+    for expr in (
+        "str([payload][0])",
+        "str({'a': payload}.get('a'))",
+        "str({}.get('x', payload))",
+        "(true ? payload : {}).contains(k)",
+        "k in (true ? payload : {})",
+        "([payload][0]).secret == 'x'",
+        "str(payload.get('missing', {'k': payload})['k'])",
+        "str(payload.get('missing', [payload])[0])",
+        "str(payload.get('missing', payload).outputs)",
+    ):
+      self.assertTrue(
+          engine.has_opaque_payload_access(engine.parse_expression(expr))
+      )
+    self.assertFalse(
+        engine.has_opaque_payload_access(
+            engine.parse_expression("payload.outputs.get('prep', {}).field")
+        )
+    )
 
 
 if __name__ == "__main__":

@@ -1,0 +1,1666 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""CLI `resume` parsing, gate resolution, subagent submit, and re-arming."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Collection, Sequence
+import copy
+import dataclasses
+import difflib
+import json
+import os
+from typing import Any, Optional, TYPE_CHECKING
+
+# pylint: disable=g-import-not-at-top,g-bad-import-order
+try:
+  from . import engine
+  from . import schema
+  from . import state as state_lib
+  from . import status_view as status_view_lib
+  from . import subagent_dispatch
+except ImportError:
+  from lightflow import engine  # pyrefly: ignore[missing-import]
+  from lightflow import schema  # pyrefly: ignore[missing-import]
+  from lightflow import state as state_lib  # pyrefly: ignore[missing-import]
+  from lightflow import status_view as status_view_lib  # pyrefly: ignore[missing-import]
+  from lightflow import subagent_dispatch  # pyrefly: ignore[missing-import]
+# pylint: enable=g-import-not-at-top,g-bad-import-order
+
+# pylint: disable=protected-access
+LightflowAlreadyCompletedError = state_lib.LightflowAlreadyCompletedError
+LightflowAlreadyPausedError = state_lib.LightflowAlreadyPausedError
+LightflowStateNotFoundError = state_lib.LightflowStateNotFoundError
+PassportManager = state_lib.PassportManager
+_REJECTED_PREFIX = state_lib._REJECTED_PREFIX
+_check_same_lightflow = state_lib._check_same_lightflow
+_collect_cascaded_dependents = state_lib._collect_cascaded_dependents
+_current_operator = state_lib._current_operator
+_interrupted_stages = state_lib._interrupted_stages
+_runnable_pending_stages = state_lib._runnable_pending_stages
+_latest_stamp_is_poll_yield = state_lib._latest_stamp_is_poll_yield
+_manifest_for_run = state_lib._manifest_for_run
+_parse_bounded_int_flag = state_lib._parse_bounded_int_flag
+_parse_payload_arg = state_lib._parse_payload_arg
+_rearm_yielded_polls = state_lib._rearm_yielded_polls
+_record_manifest_path = state_lib._record_manifest_path
+_resolve_payload_input = state_lib._resolve_payload_input
+effective_status_name = state_lib.effective_status_name
+_concurrency_note = status_view_lib._concurrency_note
+_audit_program_drift = status_view_lib._audit_program_drift
+
+
+@dataclasses.dataclass(frozen=True)
+class _ResumeOptions:
+  """Validated pre-lock CLI options for `LightflowRunnerCLI.resume`."""
+
+  stage: Optional[str]
+  cascade: bool
+  payload_explicit: bool
+  effective_payload: str | dict[str, Any]
+  poll_wait_cap: Optional[int]
+  concurrency_override: Optional[int]
+  operator: str
+  actor: str
+  resolution_given: bool
+  is_reject: bool
+  norm_status: str
+  error: str
+  comment: Optional[str]
+
+
+@dataclasses.dataclass
+class _ResumeContext:
+  """Mutable per-invocation state shared across `resume` helpers."""
+
+  workflow_proto: schema.Lightflow
+  workflow_path: str
+  pm: PassportManager
+  passport: schema.Passport
+  mc_note: str
+  opts: _ResumeOptions
+  latest_status: dict[str, int] = dataclasses.field(default_factory=dict)
+  latest_stamp_by_stage: dict[str, schema.Stamp] = dataclasses.field(
+      default_factory=dict
+  )
+  runner: Optional[engine.LightflowEngine] = None
+  ordered_stages: list[str] = dataclasses.field(default_factory=list)
+  announced: bool = False
+  program_audited: bool = False
+  reopening_rejected: bool = False
+
+  def refresh_latest(self) -> None:
+    """Rebuilds the per-stage latest status and stamp maps from `passport`."""
+    self.latest_status = {}
+    self.latest_stamp_by_stage = {}
+    for stamp in self.passport.stamps:
+      if engine.is_program_changed_stamp(stamp):
+        continue
+      self.latest_status[stamp.stage_name] = stamp.status
+      self.latest_stamp_by_stage[stamp.stage_name] = stamp
+
+  def has_dispatched_subagents(self) -> bool:
+    """Returns True if any stage's latest stamp is an open subagent dispatch."""
+    return any(
+        engine.is_subagent_dispatch_stamp(st)
+        for st in self.latest_stamp_by_stage.values()
+    )
+
+  def has_pending_subagent_repairs(self) -> bool:
+    """Returns True if any stage is queued for automatic subagent repair."""
+    return any(
+        engine.is_subagent_repair_stamp(st)
+        for st in self.latest_stamp_by_stage.values()
+    )
+
+  def announce(self, header: str) -> None:
+    """Prints the resume header and Passport path at most once per call."""
+    if not self.announced:
+      print(header)
+      print(f"Passport: {self.pm.passport_file}")
+      self.announced = True
+
+
+def _parse_resume_options(
+    *,
+    stage: Optional[str],
+    cascade: bool,
+    payload: Optional[str | dict[str, Any]],
+    payload_file: Optional[str],
+    resolution: Optional[str],
+    comment: Optional[str],
+    operator: Optional[str],
+    status: Optional[str],
+    error: Optional[str],
+    max_poll_wait_seconds: Optional[int | str],
+    max_concurrency: Optional[int | str],
+) -> _ResumeOptions:
+  """Parses and validates `resume` flags before acquiring the run lock."""
+  payload_explicit = (payload_file is not None) or (payload is not None)
+  effective_payload = _resolve_payload_input(
+      "{}" if payload is None else payload, payload_file
+  )
+  poll_wait_cap = _parse_bounded_int_flag(
+      "--max_poll_wait_seconds", max_poll_wait_seconds, min_value=0
+  )
+  concurrency_override = _parse_bounded_int_flag(
+      "--max_concurrency",
+      max_concurrency,
+      min_value=1,
+      max_value=engine.MAX_CONCURRENCY_LIMIT,
+  )
+  # `operator` is who decided (recorded in the payload); `actor` is the full
+  # audit identity for stamp messages, keeping the session that made the call
+  # visible when an operator is supplied explicitly.
+  session = _current_operator()
+  actor = (
+      f"{operator} (via {session})"
+      if operator and operator != session
+      else session
+  )
+  resolved_operator = operator or session
+
+  resolution_given = resolution is not None and bool(str(resolution).strip())
+  norm_resolution = (
+      str(resolution).upper().strip() if resolution_given else "APPROVE"
+  )
+  if norm_resolution not in ("APPROVE", "REJECT", "1", "2"):
+    raise ValueError(
+        f"Invalid resolution '{resolution}'. Must be 'APPROVE' or 'REJECT'."
+    )
+  is_reject = norm_resolution in ("REJECT", "2")
+  norm_status = (
+      str(status).upper().strip()
+      if status is not None and str(status).strip()
+      else ""
+  )
+  if norm_status and norm_status not in ("COMPLETED", "FAILED"):
+    raise ValueError(
+        f"Invalid --status '{status}'. Must be 'COMPLETED' or 'FAILED'."
+    )
+  norm_error = str(error).strip() if error is not None else ""
+  if norm_error and norm_status != "FAILED":
+    raise ValueError(
+        "'--error' requires '--status=FAILED' on a subagent_action stage."
+    )
+  if norm_status == "FAILED" and payload_explicit:
+    raise ValueError(
+        "Cannot combine '--status=FAILED' with '--payload' / '--payload_file'."
+    )
+  # A decision only means something against a named stage. Without `--stage`
+  # the call would fall through to the generic "re-arm failed stages and
+  # continue" path, silently turning a REJECT or FAILED report into a resume.
+  # Refuse before the lock is taken so no state is read or mutated.
+  if stage is None and (resolution_given or comment):
+    raise ValueError(
+        "'--resolution' and '--comment' apply to a paused operator_action"
+        " gate and require '--stage=<gate>'. To continue a failed run"
+        " instead, omit them."
+    )
+  if stage is None and (norm_status or norm_error):
+    raise ValueError(
+        "'--status' and '--error' apply to a subagent_action stage and"
+        " require '--stage=<subagent>'."
+    )
+  return _ResumeOptions(
+      stage=stage,
+      cascade=cascade,
+      payload_explicit=payload_explicit,
+      effective_payload=effective_payload,
+      poll_wait_cap=poll_wait_cap,
+      concurrency_override=concurrency_override,
+      operator=resolved_operator,
+      actor=actor,
+      resolution_given=resolution_given,
+      is_reject=is_reject,
+      norm_status=norm_status,
+      error=norm_error,
+      comment=comment,
+  )
+
+
+def _validate_operator_approval_payload(
+    stage: str,
+    effective_payload: str | dict[str, Any],
+    action_stage: schema.OperatorAction,
+    payload_dict: dict[str, Any],
+    secret_keys: Sequence[str],
+    *,
+    outputs_only: bool,
+    exclude_stages: Collection[str] = (),
+    gate_state: str = "PAUSED",
+) -> dict[str, Any]:
+  """Parses and validates an `APPROVE` resume payload for an operator gate."""
+  input_dict = _parse_payload_arg(
+      effective_payload,
+      context_label=f"Operator action stage '{stage}' resume payload",
+      allow_outputs=False,
+  )
+  approved_value = input_dict.get("approved", True)
+  if not (isinstance(approved_value, bool) and approved_value):
+    raise ValueError(
+        f"Operator action stage '{stage}' resume payload sets"
+        f" approved={input_dict['approved']!r} but --resolution is APPROVE"
+        " (the default). To reject the gate, pass --resolution=REJECT; to"
+        " approve it, drop 'approved' from the payload (it is set to true"
+        " automatically)."
+    )
+  if not action_stage.json_schema:
+    return input_dict
+  try:
+    schema_dict = json.loads(action_stage.json_schema)
+  except json.JSONDecodeError as e:
+    raise ValueError(
+        f"Failed to parse stage operator action json_schema configuration: {e}"
+    ) from e
+  validation_dict = dict(input_dict)
+  if isinstance(schema_dict, dict):
+    props = schema_dict.get("properties")
+    req_keys = schema_dict.get("required")
+    if (isinstance(props, dict) and "approved" in props) or (
+        isinstance(req_keys, list) and "approved" in req_keys
+    ):
+      input_dict.setdefault("approved", True)
+      validation_dict.setdefault("approved", True)
+    if isinstance(req_keys, list):
+      stage_output_keys: set[str] = set()
+      if not outputs_only:
+        excluded = set(exclude_stages)
+        raw_outputs = payload_dict.get(engine.STAGE_OUTPUTS_KEY)
+        if isinstance(raw_outputs, dict):
+          for st_name, stage_out in raw_outputs.items():
+            if st_name not in excluded and isinstance(stage_out, dict):
+              stage_output_keys.update(stage_out.keys())
+      for req_key in req_keys:
+        if (
+            isinstance(req_key, str)
+            and req_key not in validation_dict
+            and req_key in payload_dict
+            and req_key not in stage_output_keys
+            and req_key not in (
+                "outputs",
+                "operator",
+                "resolution",
+                "approved",
+                "approval_note",
+                "rejection_comment",
+            )
+        ):
+          validation_dict[req_key] = payload_dict[req_key]
+          if outputs_only:
+            input_dict[req_key] = payload_dict[req_key]
+  try:
+    engine.validate_json_schema(validation_dict, schema_dict)
+  except ValueError as e:
+    detail = engine.redact_text(
+        str(e),
+        {"_in": payload_dict, "_out": input_dict},
+        secret_keys,
+    )
+    raise ValueError(
+        "Operator action resume payload failed JSON schema"
+        f" validation: {detail} (gate remains {gate_state}; fix --payload and"
+        " retry)."
+    ) from (None if (detail != str(e) or secret_keys) else e)
+  return input_dict
+
+
+def _validate_subagent_resume_payload(
+    stage: str,
+    effective_payload: str | dict[str, Any],
+    subagent_action: schema.SubagentAction,
+    passport: schema.Passport,
+    secret_keys: Sequence[str],
+) -> dict[str, Any]:
+  """Parses and validates a manual `--stage=<subagent> --payload` submission."""
+  input_dict = _parse_payload_arg(
+      effective_payload,
+      context_label=f"Subagent action stage '{stage}' resume payload",
+      allow_outputs=False,
+  )
+  raw_schema = subagent_action.json_schema
+  schema_dict = (
+      json.loads(raw_schema)
+      if raw_schema and raw_schema.strip()
+      else subagent_dispatch.default_json_schema()
+  )
+  cur_payload_dict = engine.payload_to_dict(passport.payload)
+  try:
+    engine.validate_json_schema(input_dict, schema_dict)
+  except ValueError as e:
+    detail = engine.redact_text_multi(
+        str(e),
+        (cur_payload_dict,),
+        secret_keys,
+        stage_outputs=(input_dict,),
+    )
+    shown_schema = (
+        raw_schema.strip()
+        if raw_schema and raw_schema.strip()
+        else json.dumps(schema_dict)
+    )
+    raise ValueError(
+        f"Subagent action stage '{stage}' payload failed JSON schema"
+        f" validation: {detail}\n"
+        f"  Expected Output Schema: {shown_schema}\n"
+        f"  Stage '{stage}' remains unchanged; fix the JSON and retry"
+        f" '--stage={stage} --payload=<JSON>'."
+    ) from (None if (detail != str(e) or secret_keys) else e)
+  try:
+    engine.payload_lib.validate_payload_serializable(input_dict)
+  except Exception as e:
+    detail = engine.redact_text_multi(
+        str(e),
+        (cur_payload_dict,),
+        secret_keys,
+        stage_outputs=(input_dict,),
+    )
+    raise ValueError(
+        f"Subagent action stage '{stage}' payload is not serializable: {detail}"
+    ) from (None if (detail != str(e) or secret_keys) else e)
+  return input_dict
+
+
+class ResumeHandlersMixin:
+  """Mixin implementing `resume`, gate decisions, subagent overrides, and re-arming."""
+
+  if TYPE_CHECKING:
+    # pylint: disable=unused-argument,missing-function-docstring
+
+    def _make_engine(
+        self,
+        workflow_proto: schema.Lightflow,
+        workflow_path: str,
+        log_id: str,
+        *,
+        state_dir: Optional[str] = None,
+    ) -> engine.LightflowEngine:
+      ...
+
+    def _make_passport_manager(self, log_id: str) -> PassportManager:
+      ...
+
+    def _ingest_subagent_dispatches(
+        self,
+        runner: engine.LightflowEngine,
+        ordered_stages: list[str],
+        passport: schema.Passport,
+        pm: PassportManager,
+        *,
+        on_before_ingest: Optional[Callable[[], None]] = None,
+    ) -> list[str]:
+      ...
+
+    def _execute_engine_loop(
+        self,
+        runner: engine.LightflowEngine,
+        ordered_stages: list[str],
+        passport: schema.Passport,
+        pm: PassportManager,
+        *,
+        max_poll_wait_seconds: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
+    ) -> None:
+      ...
+
+    # pylint: enable=unused-argument,missing-function-docstring
+
+  def resume(
+      self,
+      lightflow: str = "",
+      log_id: str = "",
+      stage: Optional[str] = None,
+      payload: Optional[str | dict[str, Any]] = None,
+      resolution: Optional[str] = None,
+      comment: Optional[str] = None,
+      operator: Optional[str] = None,
+      cascade: bool = True,
+      *,
+      status: Optional[str] = None,
+      error: Optional[str] = None,
+      payload_file: Optional[str] = None,
+      workflow: Optional[str] = None,
+      max_poll_wait_seconds: Optional[int | str] = None,
+      max_concurrency: Optional[int | str] = None,
+  ) -> None:
+    """Resolves a paused gate, submits a subagent result, or continues a run.
+
+    With `--stage` naming a paused `operator_action`: records the operator's
+    decision (`--resolution=APPROVE` sets `approved=true`; REJECT sets it
+    false and stops the run) merged with `--payload`, then continues. With
+    `--stage` naming a dispatched (or failed) `subagent_action`: submits its
+    JSON output via `--payload` (or records failure via `--status=FAILED
+    --error=...`), validates against its `json_schema`, and continues. Without
+    `--stage`: auto-ingests any ready subagent receipts, re-arms failed stages
+    (and their dependents), and continues without re-running completed stages;
+    `--payload` keys are merged into the Passport first, which is how to supply
+    a top-level key a stage failed on. `--lightflow` is only needed for runs
+    that predate manifest tracking or whose manifest has moved.
+
+    Args:
+      lightflow: Path to the manifest; inferred from the Passport if omitted.
+      log_id: Run identifier.
+      stage: Paused `operator_action` stage or `subagent_action` stage to
+        resolve/submit (omit to continue a failed or dispatched run).
+      payload: JSON object, `@file.json`, or `@-`; validated against the stage's
+        `json_schema` (plus injected `approved` for gates).
+      resolution: `APPROVE` (default when omitted) or `REJECT`. Passing it
+        explicitly on a *rejected* gate re-opens the gate and applies the
+        decision in one call; omitting it only re-opens (pauses) the gate.
+        Requires `--stage`.
+      comment: Optional operator comment recorded on the stamp. Requires
+        `--stage`.
+      operator: Optional operator identity; defaults to the current user.
+      cascade: When re-arming or recovering a named failed stage, also re-arm
+        its dependents (default true).
+      status: `COMPLETED` or `FAILED` when reporting a `subagent_action` outcome
+        manually. Requires `--stage`.
+      error: Optional error detail recorded when `--status=FAILED` is passed for
+        a `subagent_action` stage.
+      payload_file: Path to a JSON file with the payload.
+      workflow: Deprecated alias for `lightflow`.
+      max_poll_wait_seconds: Optional per-stage polling wait cap in seconds (`0`
+        runs one poll tick and yields immediately with exit 5 if unmet).
+      max_concurrency: Optional override for the manifest's `max_concurrency`
+        (1..64; applies to this invocation only and is not persisted across
+        `resume`). Sequential (`max_concurrency: 1`) manifests reject overrides
+        > 1; parallel manifests accept `--max_concurrency=1` for sequential
+        debugging while keeping outputs-only isolation.
+
+    Raises:
+      LightflowStateNotFoundError: No state exists for `log_id` (exit 3).
+      LightflowAlreadyCompletedError: Nothing left to run.
+      LightflowRunFailedError: A stage failed or a gate was rejected (exit 1).
+      LightflowWaitingError: A polling stage yielded (exit 5).
+      LightflowSubagentDispatchedError: Subagent stage(s) remain dispatched
+        (exit 6).
+      LightflowRunningError: Another process holds the run's lock (exit 4).
+      ValueError: Bad arguments, a payload that fails the stage schema, an
+        unknown `--stage`, or a manifest of a different lightflow.
+    """
+    if not log_id:
+      raise ValueError("Missing required '--log_id' run identifier.")
+    opts = _parse_resume_options(
+        stage=stage,
+        cascade=cascade,
+        payload=payload,
+        payload_file=payload_file,
+        resolution=resolution,
+        comment=comment,
+        operator=operator,
+        status=status,
+        error=error,
+        max_poll_wait_seconds=max_poll_wait_seconds,
+        max_concurrency=max_concurrency,
+    )
+    pm = self._make_passport_manager(log_id)
+
+    with pm.lock(exclusive=True, remove_if_uninitialized=True):
+      # 1. Load existing state. Unlike `start`, absence is an error here: it
+      # means the log_id is wrong, or the run was never begun.
+      passport = pm.load_passport()
+      if not passport:
+        raise LightflowStateNotFoundError(
+            f"No execution state found for log ID '{log_id}'. Nothing to"
+            " resume; use 'start' to begin a new run, or 'list' to find the"
+            " right log ID."
+        )
+
+      # 2. Parse configuration (from --lightflow, else the path the run
+      # recorded when it started).
+      workflow_path = _manifest_for_run(
+          lightflow or workflow, passport, log_id, engine.resolve_lightflow_path
+      )
+      workflow_proto = engine.load_lightflow(workflow_path)
+      _check_same_lightflow(passport, workflow_proto.name, pm.workflow_id)
+      mc_note = _concurrency_note(workflow_proto, opts.concurrency_override)
+      _record_manifest_path(
+          pm,
+          passport,
+          workflow_path,
+          workflow_proto.name,
+          explicit=bool(lightflow or workflow),
+      )
+
+      ctx = _ResumeContext(
+          workflow_proto=workflow_proto,
+          workflow_path=workflow_path,
+          pm=pm,
+          passport=passport,
+          mc_note=mc_note,
+          opts=opts,
+      )
+      ctx.refresh_latest()
+
+      stage_def = (
+          next((s for s in workflow_proto.stages if s.name == stage), None)
+          if stage is not None
+          else None
+      )
+      if stage is not None and stage_def is None:
+        stage_names = [s.name for s in workflow_proto.stages]
+        close = difflib.get_close_matches(stage, stage_names, n=1, cutoff=0.6)
+        hint = f" Did you mean '{close[0]}'?" if close else ""
+        raise ValueError(
+            f"Unknown stage '{stage}'.{hint} Stages in this lightflow:"
+            f" {stage_names}."
+        )
+      is_subagent_target = (
+          stage_def is not None
+          and stage_def.HasField("subagent_action")
+          and bool(stage_def.subagent_action)
+      )
+      if (
+          (opts.norm_status or opts.error)
+          and stage_def is not None
+          and not is_subagent_target
+      ):
+        raise ValueError(
+            "'--status' and '--error' apply only to subagent_action stages,"
+            f" not stage '{stage}'."
+        )
+
+      # 2b. Manual submission, failure reporting, or FAILED-stage recovery for
+      # a `subagent_action` stage (`--stage=<subagent> --payload='{...}'` or
+      # `--stage=<subagent> --status=FAILED --error='...'`).
+      stage_is_dispatched = (
+          stage is not None
+          and stage in ctx.latest_stamp_by_stage
+          and (
+              engine.is_subagent_dispatch_stamp(
+                  ctx.latest_stamp_by_stage[stage]
+              )
+              or engine.is_subagent_repair_stamp(
+                  ctx.latest_stamp_by_stage[stage]
+              )
+          )
+      )
+      stage_is_failed_subagent = (
+          is_subagent_target
+          and stage is not None
+          and stage in ctx.latest_stamp_by_stage
+          and effective_status_name(ctx.latest_stamp_by_stage[stage])
+          == "FAILED"
+          and (opts.payload_explicit or bool(opts.norm_status))
+      )
+      if is_subagent_target and (opts.resolution_given or opts.comment):
+        raise ValueError(
+            "'--resolution' and '--comment' apply only to operator_action"
+            f" gates, not subagent_action stage '{stage}'."
+        )
+      if stage_is_dispatched or stage_is_failed_subagent:
+        assert stage is not None
+        self._resume_subagent_stage(
+            ctx,
+            stage,
+            is_dispatched=stage_is_dispatched,
+            is_failed_subagent=stage_is_failed_subagent,
+        )
+        return
+      if is_subagent_target and (
+          opts.norm_status or opts.error or opts.payload_explicit
+      ):
+        assert stage is not None
+        status_name = (
+            effective_status_name(ctx.latest_stamp_by_stage[stage]).title()
+            if stage in ctx.latest_stamp_by_stage
+            else "Unstarted"
+        )
+        raise ValueError(
+            f"Subagent action stage '{stage}' is not dispatched (current"
+            f" status: {status_name})."
+        )
+
+      # 2c. Auto-ingest any ready per-stage subagent receipts on disk before
+      # evaluating paused gates or continuing the DAG.
+      ingested_stages: list[str] = []
+      if ctx.has_dispatched_subagents():
+        runner, ordered_stages = self._compile_runner(ctx)
+        resume_header = (
+            f"Resuming execution of lightflow '{workflow_proto.name}'"
+            f"{mc_note}..."
+        )
+
+        def _on_before_auto_ingest() -> None:
+          self._audit_program_drift_once(ctx, save=False)
+          ctx.announce(resume_header)
+
+        ingested_stages = self._ingest_subagent_dispatches(
+            runner,
+            ordered_stages,
+            passport,
+            pm,
+            on_before_ingest=_on_before_auto_ingest,
+        )
+        if ingested_stages:
+          ctx.refresh_latest()
+
+      # 3. Anything other than answering a paused gate is a plain
+      # continuation, which re-arms failed stages on the way in.
+      if (
+          stage is not None
+          and stage in ctx.latest_stamp_by_stage
+          and effective_status_name(ctx.latest_stamp_by_stage[stage])
+          == "REJECTED"
+      ):
+        decided = (
+            bool(
+                opts.effective_payload
+                and opts.effective_payload not in ("{}", "")
+            )
+            or opts.resolution_given
+            or bool(opts.comment)
+        )
+        if decided:
+          ctx.reopening_rejected = True
+        else:
+          print(
+              f"Re-opening rejected gate '{stage}' (no --payload/--resolution"
+              " given, so it pauses there; pass them to decide in one call)."
+          )
+
+      if stage is None or (
+          not ctx.reopening_rejected
+          and ctx.latest_status.get(stage) != schema.StampStatus.PAUSED
+      ):
+        self._resume_execution(ctx, ingested_stages=ingested_stages)
+        return
+
+      if (
+          stage_def is None
+          or not stage_def.HasField("operator_action")
+          or not stage_def.operator_action
+      ):
+        raise ValueError(
+            f"Operator action stage '{stage}' not found in configuration."
+        )
+      self._resolve_operator_gate(ctx, stage, stage_def.operator_action)
+
+  def _compile_runner(
+      self, ctx: _ResumeContext
+  ) -> tuple[engine.LightflowEngine, list[str]]:
+    """Compiles and caches the engine and stage order for `ctx`."""
+    if ctx.runner is None:
+      runner = self._make_engine(
+          ctx.workflow_proto,
+          ctx.workflow_path,
+          ctx.pm.workflow_id,
+          state_dir=ctx.pm.resolved_path,
+      )
+      try:
+        ctx.ordered_stages = runner.compile()
+      except Exception as e:
+        raise engine.EngineError(f"Compilation Error: {e}") from e
+      ctx.runner = runner
+    return ctx.runner, ctx.ordered_stages
+
+  def _audit_program_drift_once(
+      self,
+      ctx: _ResumeContext,
+      *,
+      gate_stage: Optional[str] = None,
+      save: bool = True,
+  ) -> bool:
+    """Runs `_audit_program_drift` at most once per `resume` invocation."""
+    if ctx.program_audited:
+      return False
+    runner, _ = self._compile_runner(ctx)
+    dirty = _audit_program_drift(
+        runner, ctx.passport, ctx.pm, gate_stage=gate_stage, save=save
+    )
+    ctx.program_audited = True
+    return dirty
+
+  def _cascade_rearm_dependents(
+      self,
+      ctx: _ResumeContext,
+      stage: str,
+      *,
+      reran_notice: str,
+      stamp_message: str,
+      cascade: bool = True,
+  ) -> None:
+    """Re-arms downstream dependents and clears stale outputs for `stage`."""
+    runner, ordered_stages = self._compile_runner(ctx)
+    rearmed_deps: list[str] = []
+    if cascade:
+      rearm_deps, reran = _collect_cascaded_dependents(
+          runner,
+          [stage],
+          ctx.latest_stamp_by_stage,
+          include_pending_roots={stage},
+      )
+      for dep in sorted(reran):
+        print(f"↻ {dep} re-armed: {reran_notice}")
+      rearmed_deps = [dep for dep in ordered_stages if dep in rearm_deps]
+      for dep in rearmed_deps:
+        rearmed_stamp = engine.add_stamp(
+            ctx.passport,
+            dep,
+            schema.StampStatus.PENDING,
+            reason=schema.Stamp.REARMED,
+        )
+        rearmed_stamp.message = stamp_message
+      if rearmed_deps:
+        ctx.refresh_latest()
+    for name in (stage, *rearmed_deps):
+      if name in ctx.passport.protected_path_snapshots:
+        del ctx.passport.protected_path_snapshots[name]
+    subagent_stages = runner.subagent_stage_names()
+    if runner.is_outputs_only_mode():
+      to_clear = [stage, *rearmed_deps]
+    else:
+      to_clear = [
+          stage,
+          *(dep for dep in rearmed_deps if dep in subagent_stages),
+      ]
+    runner.clear_stage_outputs(
+        ctx.passport,
+        to_clear,
+        stage_order=ordered_stages,
+    )
+
+  def _rearm_yielded_polls_if_idle(
+      self, ctx: _ResumeContext, *, save: bool
+  ) -> None:
+    """Re-arms yielded polls when no subagent dispatches or repairs remain."""
+    if ctx.has_dispatched_subagents() or ctx.has_pending_subagent_repairs():
+      return
+    _, ordered_stages = self._compile_runner(ctx)
+    if (
+        _rearm_yielded_polls(ordered_stages, ctx.passport, ctx.opts.actor)
+        and save
+    ):
+      ctx.pm.save_passport(ctx.passport)
+
+  def _continue_after_stage(self, ctx: _ResumeContext, header: str) -> None:
+    """Prints the resume header (unless already shown) and runs the engine."""
+    runner, ordered_stages = self._compile_runner(ctx)
+    ctx.announce(header)
+    self._execute_engine_loop(
+        runner,
+        ordered_stages,
+        ctx.passport,
+        ctx.pm,
+        max_poll_wait_seconds=ctx.opts.poll_wait_cap,
+        max_concurrency=ctx.opts.concurrency_override,
+    )
+
+  def _resume_subagent_stage(
+      self,
+      ctx: _ResumeContext,
+      stage: str,
+      *,
+      is_dispatched: bool,
+      is_failed_subagent: bool,
+  ) -> None:
+    """Handles receipt ingest, manual submit, or failure for a subagent."""
+    opts = ctx.opts
+    runner, _ = self._compile_runner(ctx)
+    stage_proto = runner.get_stage(stage)
+    if (
+        not stage_proto
+        or not stage_proto.HasField("subagent_action")
+        or not stage_proto.subagent_action
+    ):
+      raise ValueError(
+          f"Subagent action stage '{stage}' not found in configuration."
+      )
+    if is_failed_subagent and opts.norm_status == "FAILED":
+      raise ValueError(
+          f"Subagent action stage '{stage}' is already failed. Pass"
+          " '--payload=<JSON>' to supply a valid output, or omit"
+          " '--status' to re-dispatch it."
+      )
+    if is_dispatched and not opts.payload_explicit and not opts.norm_status:
+      self._resume_dispatched_subagent_receipt(ctx, stage)
+      return
+    if opts.norm_status == "FAILED":
+      self._fail_subagent_stage_manually(ctx, stage)
+      return
+    if opts.norm_status == "COMPLETED" and not opts.payload_explicit:
+      alt_hint = (
+          "or omit '--status' to re-dispatch it"
+          if is_failed_subagent
+          else "or omit '--status' to ingest an on-disk receipt"
+      )
+      raise ValueError(
+          f"Subagent action stage '{stage}' with '--status=COMPLETED' requires"
+          " '--payload=<JSON>', '--payload=@file.json', or"
+          f" '--payload_file=<file.json>' ({alt_hint})."
+      )
+    self._submit_subagent_stage_manually(
+        ctx,
+        stage,
+        stage_proto.subagent_action,
+        is_failed_subagent=is_failed_subagent,
+    )
+
+  def _resume_dispatched_subagent_receipt(
+      self, ctx: _ResumeContext, stage: str
+  ) -> None:
+    """Ingests an on-disk receipt for a dispatched subagent and continues."""
+    runner, ordered_stages = self._compile_runner(ctx)
+    header = (
+        f"Resuming execution of lightflow after subagent stage '{stage}'"
+        f"{ctx.mc_note}..."
+    )
+
+    def _on_before_ingest() -> None:
+      self._audit_program_drift_once(ctx, save=False)
+      ctx.announce(header)
+
+    self._ingest_subagent_dispatches(
+        runner,
+        ordered_stages,
+        ctx.passport,
+        ctx.pm,
+        on_before_ingest=_on_before_ingest,
+    )
+    ctx.refresh_latest()
+    if (
+        stage in ctx.latest_stamp_by_stage
+        and engine.is_subagent_dispatch_stamp(ctx.latest_stamp_by_stage[stage])
+    ):
+      did = getattr(ctx.latest_stamp_by_stage[stage], "dispatch_id", "") or ""
+      d_dir = subagent_dispatch.dispatch_dir_for_run(
+          ctx.pm.resolved_path, create_root=False
+      )
+      path_hint = ""
+      if did:
+        b_dir = subagent_dispatch.batch_dir_for_dispatch(d_dir, did)
+        r_path = subagent_dispatch.result_path_for_stage(d_dir, did, stage)
+        s_path = os.path.join(b_dir, f"run_{did}.py")
+        path_hint = f" Expected receipt: {r_path} (runner script: {s_path})."
+      raise ValueError(
+          f"Subagent stage '{stage}' is awaiting a result.{path_hint}"
+          f" Write result_{stage}.json and run 'resume', or pass"
+          f" '--stage={stage} --payload=<JSON>' (or"
+          f" '--stage={stage} --status=FAILED --error=<reason>')."
+      )
+    self._audit_program_drift_once(ctx)
+    self._rearm_yielded_polls_if_idle(ctx, save=True)
+    self._continue_after_stage(ctx, header)
+
+  def _fail_subagent_stage_manually(
+      self, ctx: _ResumeContext, stage: str
+  ) -> None:
+    """Commits a manual `--status=FAILED` report on a subagent stage."""
+    runner, ordered_stages = self._compile_runner(ctx)
+    self._audit_program_drift_once(ctx, save=False)
+    manual_notifs: list[tuple[str, str]] = []
+    runner.commit_subagent_result(
+        stage,
+        ctx.passport,
+        status="FAILED",
+        error=ctx.opts.error or f"Marked failed by {ctx.opts.actor}.",
+        actor=ctx.opts.actor,
+        allow_repair=False,
+        pending_notifications=manual_notifs,
+    )
+    ctx.pm.save_passport(ctx.passport)
+    for title, msg in manual_notifs:
+      engine.send_notification(title, msg)
+    self._ingest_subagent_dispatches(
+        runner, ordered_stages, ctx.passport, ctx.pm
+    )
+    self._continue_after_stage(
+        ctx,
+        f"Resuming execution after failure of subagent stage '{stage}'"
+        f"{ctx.mc_note}...",
+    )
+
+  def _submit_subagent_stage_manually(
+      self,
+      ctx: _ResumeContext,
+      stage: str,
+      subagent_action: schema.SubagentAction,
+      *,
+      is_failed_subagent: bool,
+  ) -> None:
+    """Validates and commits a manual `--payload` output on a subagent stage."""
+    runner, ordered_stages = self._compile_runner(ctx)
+    input_dict = _validate_subagent_resume_payload(
+        stage,
+        ctx.opts.effective_payload,
+        subagent_action,
+        ctx.passport,
+        ctx.workflow_proto.secret_keys,
+    )
+    stage_proto = runner.get_stage(stage)
+    expected_protected = (
+        engine.effective_stage_protected_paths(ctx.workflow_proto, stage_proto)
+        if stage_proto is not None
+        else ()
+    )
+    if is_failed_subagent and expected_protected:
+      if engine.is_protected_path_failure_stamp(
+          ctx.latest_stamp_by_stage.get(stage)
+      ):
+        raise ValueError(
+            f"Subagent action stage '{stage}' failed a protected_paths check;"
+            " verify/restore protected_paths and re-arm with bare 'resume'"
+            " instead of submitting directly."
+        )
+      try:
+        runner.validate_stage_protected_paths(stage)
+      except engine.EngineError as e:
+        raise ValueError(
+            f"Subagent action stage '{stage}' has invalid protected_paths: {e}"
+        ) from e
+    if stage_proto is not None and stage_proto.post_condition:
+      sub_payload_dict = engine.payload_to_dict(ctx.passport.payload)
+      try:
+        runner.check_stage_post_condition(
+            stage,
+            sub_payload_dict,
+            input_dict,
+            outputs_only=True,
+            redact_base=engine.effective_subagent_max_repairs(subagent_action)
+            > 0,
+        )
+      except ValueError as e:
+        redacted_err = engine.redact_text_multi(
+            str(e),
+            (sub_payload_dict,),
+            ctx.workflow_proto.secret_keys,
+            stage_outputs=(input_dict,),
+        )
+        stage_state = "FAILED" if is_failed_subagent else "DISPATCHED"
+        raise ValueError(
+            f"Subagent action stage '{stage}' payload failed post_condition:"
+            f" {redacted_err} (stage remains {stage_state}; fix --payload and"
+            " retry)."
+        ) from (
+            None
+            if (redacted_err != str(e) or ctx.workflow_proto.secret_keys)
+            else e
+        )
+    self._audit_program_drift_once(ctx, save=False)
+    if is_failed_subagent:
+      self._cascade_rearm_dependents(
+          ctx,
+          stage,
+          reran_notice=(
+              "its ALL_DONE rule ran it on the failure path; it will run again"
+              " at the end."
+          ),
+          stamp_message=(
+              f"Re-armed by {ctx.opts.actor} after subagent stage '{stage}' was"
+              " recovered."
+          ),
+          cascade=ctx.opts.cascade,
+      )
+    manual_notifs: list[tuple[str, str]] = []
+    runner.commit_subagent_result(
+        stage,
+        ctx.passport,
+        status="COMPLETED",
+        output=input_dict,
+        actor=ctx.opts.actor,
+        allow_repair=False,
+        pending_notifications=manual_notifs,
+    )
+    ctx.pm.save_passport(ctx.passport)
+    for title, msg in manual_notifs:
+      engine.send_notification(title, msg)
+    self._ingest_subagent_dispatches(
+        runner, ordered_stages, ctx.passport, ctx.pm
+    )
+    ctx.refresh_latest()
+    self._rearm_yielded_polls_if_idle(ctx, save=True)
+    self._continue_after_stage(
+        ctx,
+        f"Resuming execution of lightflow after subagent stage '{stage}'"
+        f"{ctx.mc_note}...",
+    )
+
+  def _reopen_rejected_gate(self, ctx: _ResumeContext, stage: str) -> None:
+    """Re-opens a `REJECTED` gate in place and cascades downstream re-arms."""
+    opts = ctx.opts
+    # Re-open in place so the caller's --resolution/--payload are applied now.
+    ctx.reopening_rejected = True
+    reopened = engine.add_stamp(
+        ctx.passport,
+        stage,
+        schema.StampStatus.PAUSED,
+        f"Re-opened after rejection by {opts.actor}.",
+    )
+    for prior in reversed(list(ctx.passport.stamps)):
+      if (
+          prior.stage_name == stage
+          and prior.status == schema.StampStatus.PAUSED
+          and prior is not reopened
+      ):
+        reopened.instructions = prior.instructions
+        reopened.resume_command = prior.resume_command
+        break
+    ctx.refresh_latest()
+    # Downstream stages were stamped as blocked collateral by the rejection;
+    # re-arm them so the decision can flow through.
+    self._cascade_rearm_dependents(
+        ctx,
+        stage,
+        reran_notice=(
+            "its ALL_DONE rule ran it after the rejection; it will run again at"
+            " the end."
+        ),
+        stamp_message=(
+            f"Re-armed by {opts.actor} after gate '{stage}' was re-opened."
+        ),
+    )
+    print(f"Re-opening rejected gate '{stage}' to apply your decision...")
+
+  def _resolve_operator_gate(
+      self,
+      ctx: _ResumeContext,
+      stage: str,
+      action_stage: schema.OperatorAction,
+  ) -> None:
+    """Applies APPROVE or REJECT to a paused gate and continues."""
+    payload_dict = engine.payload_to_dict(ctx.passport.payload)
+    if ctx.opts.is_reject:
+      self._reject_operator_gate(ctx, stage, payload_dict)
+      return
+    self._approve_operator_gate(ctx, stage, action_stage, payload_dict)
+
+  def _reject_operator_gate(
+      self,
+      ctx: _ResumeContext,
+      stage: str,
+      payload_dict: dict[str, Any],
+  ) -> None:
+    """Records a `REJECT` decision on an operator gate and runs rollback."""
+    runner, ordered_stages = self._compile_runner(ctx)
+    opts = ctx.opts
+    input_dict: dict[str, Any] = {}
+    if opts.effective_payload and opts.effective_payload not in ("{}", ""):
+      input_dict = _parse_payload_arg(
+          opts.effective_payload,
+          context_label=f"Operator action stage '{stage}' resume payload",
+          allow_outputs=False,
+      )
+    self._audit_program_drift_once(
+        ctx,
+        gate_stage=None if ctx.reopening_rejected else stage,
+        save=False,
+    )
+    pre_payload = (
+        copy.deepcopy(payload_dict) if ctx.workflow_proto.secret_keys else None
+    )
+    runner.scrub_passport_stamps(ctx.passport, payload_dict)
+    if ctx.reopening_rejected:
+      self._reopen_rejected_gate(ctx, stage)
+      payload_dict = engine.payload_to_dict(ctx.passport.payload)
+    effective_comment = opts.comment
+    if effective_comment and ctx.workflow_proto.secret_keys:
+      pre_sources = (
+          (pre_payload, payload_dict)
+          if pre_payload is not None
+          else (payload_dict,)
+      )
+      effective_comment = engine.redact_text_multi(
+          effective_comment,
+          pre_sources,
+          ctx.workflow_proto.secret_keys,
+          stage_outputs=(input_dict,) if input_dict else (),
+      )
+    runner.apply_gate_decision(
+        payload_dict,
+        stage,
+        input_dict,
+        approved=False,
+        comment=effective_comment,
+        operator=opts.operator,
+        stage_order=ordered_stages,
+    )
+    engine.set_payload(ctx.passport.payload, payload_dict)
+
+    failed_stamp = engine.add_stamp(
+        ctx.passport, stage, schema.StampStatus.FAILED
+    )
+    reject_msg = f"{_REJECTED_PREFIX}{opts.actor}."
+    if effective_comment:
+      reject_msg += f" Reason: {effective_comment}"
+    if ctx.workflow_proto.secret_keys:
+      redaction_sources = (
+          (pre_payload, payload_dict)
+          if pre_payload is not None
+          else (payload_dict,)
+      )
+      reject_msg = engine.redact_text_multi(
+          reject_msg,
+          redaction_sources,
+          ctx.workflow_proto.secret_keys,
+          stage_outputs=(input_dict,) if input_dict else (),
+      )
+    failed_stamp.message = reject_msg
+    failed_stamp.reason = schema.Stamp.REJECTED
+
+    # Run rollback if defined on this stage; defer rollback notifications
+    # until after passport persistence and Stage Rejected.
+    rb_notifications: list[tuple[str, str]] = []
+    stage_proto = runner.get_stage(stage)
+    if stage_proto:
+      runner.run_rollback_if_defined(
+          stage,
+          stage_proto,
+          ctx.passport,
+          payload_dict,
+          failed_stamp,
+          pending_notifications=rb_notifications,
+          extra_redaction_payloads=(
+              (pre_payload,) if pre_payload is not None else ()
+          ),
+      )
+
+    ctx.pm.save_passport(ctx.passport)
+    engine.send_notification(
+        f"Stage Rejected: {stage}", f"🛑 {stage}: rejected"
+    )
+    for title, msg in rb_notifications:
+      engine.send_notification(title, msg)
+
+    self._continue_after_stage(
+        ctx,
+        "Resuming execution after rejection of stage"
+        f" '{stage}'{ctx.mc_note}...",
+    )
+
+  def _approve_operator_gate(
+      self,
+      ctx: _ResumeContext,
+      stage: str,
+      action_stage: schema.OperatorAction,
+      payload_dict: dict[str, Any],
+  ) -> None:
+    """Validates and commits an `APPROVE` decision on an operator gate."""
+    runner, ordered_stages = self._compile_runner(ctx)
+    opts = ctx.opts
+    input_dict = _validate_operator_approval_payload(
+        stage,
+        opts.effective_payload,
+        action_stage,
+        payload_dict,
+        ctx.workflow_proto.secret_keys,
+        outputs_only=runner.is_outputs_only_mode(),
+        exclude_stages=runner.subagent_stage_names(),
+        gate_state="REJECTED" if ctx.reopening_rejected else "PAUSED",
+    )
+    pre_payload = (
+        copy.deepcopy(payload_dict) if ctx.workflow_proto.secret_keys else None
+    )
+    effective_comment = opts.comment
+    if effective_comment and ctx.workflow_proto.secret_keys:
+      pre_sources = (
+          (pre_payload, payload_dict)
+          if pre_payload is not None
+          else (payload_dict,)
+      )
+      effective_comment = engine.redact_text_multi(
+          effective_comment,
+          pre_sources,
+          ctx.workflow_proto.secret_keys,
+          stage_outputs=(input_dict,) if input_dict else (),
+      )
+    try:
+      runner.apply_gate_decision(
+          payload_dict,
+          stage,
+          input_dict,
+          approved=True,
+          comment=effective_comment,
+          operator=opts.operator,
+          stage_order=ordered_stages,
+      )
+    except ValueError as e:
+      err_sources = (
+          (pre_payload, payload_dict)
+          if pre_payload is not None
+          else (payload_dict,)
+      )
+      redacted_err = engine.redact_text_multi(
+          str(e),
+          err_sources,
+          ctx.workflow_proto.secret_keys,
+          stage_outputs=(input_dict,),
+      )
+      gate_state = "REJECTED" if ctx.reopening_rejected else "PAUSED"
+      raise ValueError(
+          f"Operator action stage '{stage}' payload failed post_condition:"
+          f" {redacted_err} (gate remains {gate_state}; fix --payload and"
+          " retry)."
+      ) from (
+          None
+          if (redacted_err != str(e) or ctx.workflow_proto.secret_keys)
+          else e
+      )
+    self._audit_program_drift_once(
+        ctx,
+        gate_stage=None if ctx.reopening_rejected else stage,
+        save=False,
+    )
+    if ctx.reopening_rejected:
+      self._reopen_rejected_gate(ctx, stage)
+      payload_dict = engine.payload_to_dict(ctx.passport.payload)
+      runner._apply_gate_decision_unchecked(
+          payload_dict,
+          stage,
+          input_dict,
+          approved=True,
+          comment=effective_comment,
+          operator=opts.operator,
+          stage_order=ordered_stages,
+      )
+    if pre_payload is not None:
+      runner.scrub_passport_stamps(ctx.passport, pre_payload)
+    engine.set_payload(ctx.passport.payload, payload_dict)
+
+    stamp = engine.add_stamp(ctx.passport, stage, schema.StampStatus.COMPLETED)
+    stamp_msg = f"Resumed and approved by {opts.actor}."
+    if effective_comment:
+      stamp_msg += f" Note: {effective_comment}"
+    if ctx.workflow_proto.secret_keys:
+      redaction_sources = (
+          (pre_payload, payload_dict)
+          if pre_payload is not None
+          else (payload_dict,)
+      )
+      stamp_msg = engine.redact_text_multi(
+          stamp_msg,
+          redaction_sources,
+          ctx.workflow_proto.secret_keys,
+          stage_outputs=(input_dict,) if input_dict else (),
+      )
+    stamp.message = stamp_msg
+
+    ctx.refresh_latest()
+    self._rearm_yielded_polls_if_idle(ctx, save=False)
+    ctx.pm.save_passport(ctx.passport)
+    engine.send_notification(
+        f"Stage Completed: {stage}", f"✅ {stage}: completed"
+    )
+
+    self._continue_after_stage(
+        ctx,
+        f"Resuming execution of lightflow starting at stage '{stage}'"
+        f"{ctx.mc_note}...",
+    )
+
+  def _resume_execution(
+      self,
+      ctx: _ResumeContext,
+      *,
+      ingested_stages: Optional[list[str]] = None,
+  ) -> None:
+    """Re-arms failed stages, then runs whatever is left of the graph."""
+    runner, ordered_stages = self._compile_runner(ctx)
+    opts = ctx.opts
+    stage = opts.stage
+
+    # A gate blocks everything downstream of it, and only the operator can
+    # decide APPROVE or REJECT, so there is nothing useful to do here (unless
+    # a subagent dispatch or failure needs attention first).
+    dispatched = [
+        name
+        for name in ordered_stages
+        if name in ctx.latest_stamp_by_stage
+        and engine.is_subagent_dispatch_stamp(ctx.latest_stamp_by_stage[name])
+    ]
+    paused = sorted(
+        name
+        for name, status in ctx.latest_status.items()
+        if status == schema.StampStatus.PAUSED
+    )
+    blocked_by_waiters: set[str] = set()
+    for name, st in ctx.latest_stamp_by_stage.items():
+      if effective_status_name(st) in (
+          "PAUSED",
+          "WAITING",
+          "DISPATCHED",
+          "FAILED",
+          "REJECTED",
+      ):
+        blocked_by_waiters.update(runner.get_downstream_dependents(name))
+    if (
+        paused
+        and not dispatched
+        and not ctx.has_pending_subagent_repairs()
+        and not ingested_stages
+        and not _runnable_pending_stages(
+            ordered_stages,
+            ctx.passport.stamps,
+            blocked_stages=blocked_by_waiters,
+        )
+        and not any(
+            status == schema.StampStatus.FAILED
+            for status in ctx.latest_status.values()
+        )
+    ):
+      stage_note = ""
+      if stage and stage not in paused:
+        stage_status = (
+            effective_status_name(ctx.latest_stamp_by_stage[stage]).title()
+            if stage in ctx.latest_stamp_by_stage
+            else "Unstarted"
+        )
+        stage_note = (
+            f"Stage '{stage}' is not paused (current status: {stage_status}). "
+        )
+      raise LightflowAlreadyPausedError(
+          f"{stage_note}Lightflow is paused at operator action(s)"
+          f" {', '.join(paused)}. Answer with 'resume --stage={paused[0]}"
+          " --resolution=APPROVE' (or REJECT)."
+      )
+
+    if (
+        not ingested_stages
+        and ordered_stages
+        and all(
+            ctx.latest_status.get(name)
+            in (
+                schema.StampStatus.COMPLETED,
+                schema.StampStatus.SKIPPED,
+            )
+            for name in ordered_stages
+        )
+    ):
+      raise LightflowAlreadyCompletedError(
+          "Lightflow has already completed successfully. Use 'start --force'"
+          " to restart."
+      )
+
+    extra_payload: dict[str, Any] = {}
+    if opts.effective_payload and opts.effective_payload not in ("{}", ""):
+      extra_payload = _parse_payload_arg(
+          opts.effective_payload,
+          context_label="Resume payload",
+          allow_outputs=False,
+      )
+    non_yield_failed = [
+        name
+        for name in ordered_stages
+        if name in ctx.latest_stamp_by_stage
+        and ctx.latest_stamp_by_stage[name].status == schema.StampStatus.FAILED
+        and not _latest_stamp_is_poll_yield(ctx.passport, name)
+        and effective_status_name(ctx.latest_stamp_by_stage[name]) != "REJECTED"
+    ]
+    repairing = [
+        name
+        for name in ordered_stages
+        if name in ctx.latest_stamp_by_stage
+        and engine.is_subagent_repair_stamp(ctx.latest_stamp_by_stage[name])
+    ]
+    subagents_open = dispatched or repairing
+    if (
+        extra_payload
+        and stage is None
+        and subagents_open
+        and not ingested_stages
+        and not non_yield_failed
+    ):
+      kind_label = "dispatched" if dispatched else "queued-for-repair"
+      raise ValueError(
+          f"Lightflow has {kind_label} subagent stage(s)"
+          f" ({', '.join(subagents_open)}) awaiting results; pass"
+          f" '--stage={subagents_open[0]} --payload=...' to submit output for"
+          " a stage instead of bare '--payload'."
+      )
+    if stage and ctx.latest_status.get(stage) != schema.StampStatus.FAILED:
+      failed_stages = sorted(
+          name
+          for name, st_status in ctx.latest_status.items()
+          if st_status == schema.StampStatus.FAILED
+      )
+      status_name = (
+          effective_status_name(ctx.latest_stamp_by_stage[stage]).title()
+          if stage in ctx.latest_stamp_by_stage
+          else "Unstarted"
+      )
+      raise ValueError(
+          f"Stage '{stage}' is not failed. Current status: {status_name}."
+          f" Failed stages: {', '.join(failed_stages) or 'none'}."
+      )
+
+    audit_dirty = self._audit_program_drift_once(ctx, save=False)
+
+    rearmed = self._rearm_failed_stages(
+        runner,
+        ordered_stages,
+        ctx.passport,
+        stage,
+        opts.cascade,
+        opts.actor or opts.operator,
+        skip_stages=set(ingested_stages or ()),
+    )
+    if rearmed or extra_payload:
+      payload_dict = engine.payload_to_dict(ctx.passport.payload)
+      if extra_payload:
+        runner.scrub_passport_stamps(ctx.passport, payload_dict)
+        payload_dict.update(extra_payload)
+      payload_dict["operator"] = opts.operator
+      engine.set_payload(ctx.passport.payload, payload_dict)
+      ctx.pm.save_passport(ctx.passport)
+    elif audit_dirty:
+      ctx.pm.save_passport(ctx.passport)
+
+    for interrupted_name in _interrupted_stages(
+        ordered_stages, ctx.passport.stamps
+    ):
+      print(
+          f"⚠️ Stage '{interrupted_name}' was interrupted mid-run and will be"
+          " executed again; make sure it is idempotent."
+      )
+    self._continue_after_stage(
+        ctx,
+        f"Resuming execution of lightflow '{ctx.workflow_proto.name}'"
+        f"{ctx.mc_note}...",
+    )
+
+  def _rearm_failed_stages(
+      self,
+      runner: engine.LightflowEngine,
+      ordered_stages: list[str],
+      passport: schema.Passport,
+      stage: Optional[str] = None,
+      cascade: bool = True,
+      operator: Optional[str] = None,
+      *,
+      skip_stages: Optional[set[str]] = None,
+  ) -> list[str]:
+    """Marks failed stages eligible to run again, preserving completed work.
+
+    Lightflow hands control back to its caller when a stage fails: the
+    traceback is pushed to the operator, the process exits non-zero, and the
+    operator -- a human or an AI agent -- repairs the underlying action. Both
+    `start` and `resume` call this on the way back in, which closes that loop.
+    The alternative recovery, `start --force`, discards the passport and
+    re-runs every stage that already succeeded.
+
+    Re-arming appends a fresh PENDING stamp rather than deleting the FAILED
+    one. The passport keeps the full audit trail of the failed attempt while
+    the engine loop, which skips only COMPLETED, SKIPPED and FAILED stages,
+    sees the stage as eligible again.
+
+    Args:
+      runner: Compiled engine, used to walk `run_after` edges.
+      ordered_stages: Topologically ordered stage names.
+      passport: Passport to stamp. Mutated in place; the caller saves it.
+      stage: Specific failed stage to re-arm. Defaults to every failed stage.
+      cascade: Also re-arm stages that transitively depend on the re-armed
+        stages. They were stamped FAILED or SKIPPED as collateral of the
+        upstream failure, so they must re-run for the workflow to complete.
+      operator: Optional operator or agent ID recorded on the re-arm stamp.
+      skip_stages: Optional set of failed stage names to leave un-rearmed (used
+        when an agent receipt just failed in the same `resume` call).
+
+    Returns:
+      The re-armed stage names in topological order (a summary line naming
+      roots and downstream stages is printed). Empty if nothing to re-arm.
+
+    Raises:
+      ValueError: If `stage` is named but is not in a failed state.
+    """
+    latest_status = {}
+    latest_stamp = {}
+    for stamp in passport.stamps:
+      if engine.is_program_changed_stamp(stamp):
+        continue
+      latest_status[stamp.stage_name] = stamp.status
+      latest_stamp[stamp.stage_name] = stamp
+
+    failed_stages = sorted(
+        name
+        for name, status in latest_status.items()
+        if status == schema.StampStatus.FAILED
+    )
+
+    # 1. Resolve which stages the caller is asking to re-arm.
+    if stage:
+      current = latest_status.get(stage)
+      if current != schema.StampStatus.FAILED:
+        status_name = (
+            effective_status_name(latest_stamp[stage]).title()
+            if stage in latest_stamp
+            else "Unstarted"
+        )
+        raise ValueError(
+            f"Stage '{stage}' is not failed. Current status: {status_name}."
+            f" Failed stages: {', '.join(failed_stages) or 'none'}."
+        )
+      targets = [stage]
+    else:
+      if not failed_stages:
+        return []
+      # Only root failures are re-armed implicitly: REJECTED gates need an
+      # explicit --stage, and BLOCKED collateral whose upstream is still FAILED
+      # is picked up below when cascade is True.
+      blocked_by_failed_upstream = set()
+      for failed_name in failed_stages:
+        blocked_by_failed_upstream.update(
+            runner.get_downstream_dependents(failed_name)
+        )
+      has_dispatched = any(
+          engine.is_subagent_dispatch_stamp(st)
+          or engine.is_subagent_repair_stamp(st)
+          for st in latest_stamp.values()
+      )
+      newly_failed = bool(
+          skip_stages
+          and any(
+              s in latest_stamp
+              and latest_stamp[s].status == schema.StampStatus.FAILED
+              and not _latest_stamp_is_poll_yield(passport, s)
+              for s in skip_stages
+          )
+      )
+      targets = [
+          name
+          for name in failed_stages
+          if (not skip_stages or name not in skip_stages)
+          and effective_status_name(latest_stamp[name]) != "REJECTED"
+          and not (
+              (has_dispatched or newly_failed)
+              and _latest_stamp_is_poll_yield(passport, name)
+          )
+          and (
+              effective_status_name(latest_stamp[name]) != "BLOCKED"
+              or name not in blocked_by_failed_upstream
+          )
+      ]
+
+    # 2. Expand to the collateral subgraph.
+    # When cascading, re-arm downstream dependents stamped FAILED, SKIPPED, or
+    # PAUSED, plus `ALL_DONE` stages that ran solely on the failure path (so
+    # cleanup/summary stages re-run after recovery). Independent stages that
+    # never ran carry no stamp and are already eligible.
+    # Separate non-yield root failures from live POLL_YIELD targets before
+    # cascading so POLL_YIELD stages downstream of a retried failure (e.g. an
+    # ALL_DONE poll on the failure path) receive REARMED and clear stale state.
+    initial_polls = {
+        s for s in targets if _latest_stamp_is_poll_yield(passport, s)
+    }
+    failed_roots = {s for s in targets if s not in initial_polls}
+    cascaded_from_failures: set[str] = set()
+    if cascade:
+      for target in failed_roots:
+        cascaded_from_failures.update(runner.get_downstream_dependents(target))
+    repolled = initial_polls - cascaded_from_failures
+
+    rearm = set(targets)
+    reran: set[str] = set()
+    if cascade:
+      cascaded_rearm, reran = _collect_cascaded_dependents(
+          runner,
+          targets,
+          latest_stamp,
+          include_pending_roots=failed_roots,
+      )
+      rearm.update(cascaded_rearm)
+    for dep in sorted(reran):
+      print(
+          f"↻ {dep} re-armed: its ALL_DONE rule ran it on the failure path;"
+          " it will run again at the end."
+      )
+
+    # 3. Append re-arm stamps in topological order for a readable audit log.
+    for stage_name in ordered_stages:
+      if stage_name not in rearm:
+        continue
+      previous = effective_status_name(latest_stamp[stage_name]).title()
+      stamp = engine.add_stamp(
+          passport,
+          stage_name,
+          schema.StampStatus.PENDING,
+          reason=(
+              schema.Stamp.POLL_RESUME
+              if stage_name in repolled
+              else schema.Stamp.REARMED
+          ),
+      )
+      stamp.message = (
+          f"Re-armed for retry by {operator} (previous status: {previous})."
+      )
+
+    rearmed = [s for s in ordered_stages if s in rearm]
+    if rearmed:
+      for stage_name in rearmed:
+        if stage_name in passport.protected_path_snapshots:
+          del passport.protected_path_snapshots[stage_name]
+      failed = [s for s in rearmed if s in failed_roots]
+      subagent_stages = runner.subagent_stage_names()
+      if runner.is_outputs_only_mode():
+        to_clear = [s for s in rearmed if s not in repolled]
+      else:
+        to_clear = [
+            s
+            for s in rearmed
+            if s not in repolled and (s in failed_roots or s in subagent_stages)
+        ]
+      runner.clear_stage_outputs(passport, to_clear, stage_order=ordered_stages)
+      polls = [s for s in rearmed if s in repolled]
+      downstream = [
+          s for s in rearmed if s not in failed_roots and s not in repolled
+      ]
+      parts = []
+      if failed:
+        parts.append(f"Re-armed failed stage(s): {', '.join(failed)}")
+      if polls:
+        parts.append(f"Polling again: {', '.join(polls)}")
+      line = "; ".join(parts)
+      if downstream:
+        line += f" (+{len(downstream)} downstream: {', '.join(downstream)})"
+      print(line)
+    return rearmed

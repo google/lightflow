@@ -196,6 +196,17 @@ def analyze_variances(
   )
 
 
+def _resolve_tmp_path(raw_path: str) -> str:
+  """Maps POSIX `/tmp/` demo paths to `tempfile.gettempdir()` on Windows."""
+  if os.name == "nt" and raw_path.startswith("/tmp/"):
+    return os.path.normpath(
+        os.path.join(
+            tempfile.gettempdir(), raw_path.removeprefix("/tmp/").lstrip("/\\")
+        )
+    )
+  return raw_path
+
+
 def render_report(
     payload: dict[str, Any],
     default_output: str = "",
@@ -212,14 +223,12 @@ def render_report(
   fallback_output = default_output or os.path.join(
       tempfile.gettempdir(), "q3_revenue_brief.md"
   )
-  if os.name == "nt" and fallback_output.startswith("/tmp/"):
-    fallback_output = os.path.join(
-        tempfile.gettempdir(), fallback_output.removeprefix("/tmp/")
-    )
-  output_path = str(
-      gate_out.get("output_path")
-      or payload.get("output_path")
-      or fallback_output
+  output_path = _resolve_tmp_path(
+      str(
+          gate_out.get("output_path")
+          or payload.get("output_path")
+          or fallback_output
+      )
   )
   commentary = str(
       gate_out.get("commentary")
@@ -276,10 +285,12 @@ def send_report(
   render_out = outputs.get("render_report", {})
   approve_out = outputs.get("approve_send", {})
 
-  report_path = str(
-      render_out.get("report_path")
-      or payload.get("output_path")
-      or "/tmp/q3_revenue_brief.md"
+  report_path = _resolve_tmp_path(
+      str(
+          render_out.get("report_path")
+          or payload.get("output_path")
+          or "/tmp/q3_revenue_brief.md"
+      )
   )
   channel = str(
       approve_out.get("channel")

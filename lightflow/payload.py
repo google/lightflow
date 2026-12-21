@@ -155,25 +155,29 @@ def redact_text_multi(
     secret_keys: Collection[str],
     *,
     stage_outputs: Sequence[dict[str, Any]] = (),
+    extra_secret_values: Collection[str] = (),
 ) -> str:
   """Replaces secret values across root payloads and raw stage outputs."""
-  if not text or not secret_keys:
+  if not text or (not secret_keys and not extra_secret_values):
     return text
-  merged: set[str] = set()
-  for payload_dict in payload_dicts:
-    if isinstance(payload_dict, dict):
-      merged.update(
-          extract_secret_values(
-              payload_dict, secret_keys, exempt_outputs_stage_names=True
-          )
-      )
-  for stage_out in stage_outputs:
-    if isinstance(stage_out, dict):
-      merged.update(
-          extract_secret_values(
-              stage_out, secret_keys, exempt_outputs_stage_names=False
-          )
-      )
+  merged: set[str] = {
+      v for v in extra_secret_values if isinstance(v, str) and v
+  }
+  if secret_keys:
+    for payload_dict in payload_dicts:
+      if isinstance(payload_dict, dict):
+        merged.update(
+            extract_secret_values(
+                payload_dict, secret_keys, exempt_outputs_stage_names=True
+            )
+        )
+    for stage_out in stage_outputs:
+      if isinstance(stage_out, dict):
+        merged.update(
+            extract_secret_values(
+                stage_out, secret_keys, exempt_outputs_stage_names=False
+            )
+        )
   if not merged:
     return text
   return _scrub_secrets(text, sorted(merged, key=len, reverse=True))
@@ -184,6 +188,8 @@ def redact_payload(
     secret_keys: Collection[str],
     *,
     exempt_outputs_stage_names: bool = True,
+    extra_payloads: Sequence[dict[str, Any]] = (),
+    extra_secret_values: Collection[str] = (),
 ) -> dict[str, Any]:
   """Returns a copy with every value under a secret key replaced.
 
@@ -197,18 +203,37 @@ def redact_payload(
     exempt_outputs_stage_names: When True (root Passport payload), keys directly
       under top-level `outputs` are treated as stage names rather than secrets.
       Pass False when redacting raw stage output dicts.
+    extra_payloads: Additional root payload dicts whose secret values should
+      also be scrubbed from string fields in `payload_dict`.
+    extra_secret_values: Pre-extracted secret strings to scrub in addition to
+      values found in `payload_dict` and `extra_payloads`.
 
   Returns:
     `payload_dict` itself when there are no secret keys, else a redacted copy.
   """
   secrets = set(secret_keys)
-  if not secrets:
+  if not secrets and not extra_secret_values:
     return payload_dict
-  secret_vals = extract_secret_values(
-      payload_dict,
-      secrets,
-      exempt_outputs_stage_names=exempt_outputs_stage_names,
-  )
+  merged_vals: set[str] = {
+      v for v in extra_secret_values if isinstance(v, str) and v
+  }
+  if secrets:
+    merged_vals.update(
+        extract_secret_values(
+            payload_dict,
+            secrets,
+            exempt_outputs_stage_names=exempt_outputs_stage_names,
+        )
+    )
+    for extra in extra_payloads:
+      if isinstance(extra, dict):
+        merged_vals.update(
+            extract_secret_values(
+                extra, secrets, exempt_outputs_stage_names=True
+            )
+        )
+  secret_vals = sorted(merged_vals, key=len, reverse=True)
+  pattern = _compile_secret_pattern(secret_vals) if secret_vals else None
 
   def walk(value: Any, is_root: bool = False) -> Any:
     if isinstance(value, dict):
@@ -227,8 +252,8 @@ def redact_payload(
       return [walk(v) for v in value]
     if isinstance(value, tuple):
       return tuple(walk(v) for v in value)
-    if isinstance(value, str) and secret_vals:
-      return _scrub_secrets(value, secret_vals)
+    if isinstance(value, str) and pattern is not None:
+      return pattern.sub(lambda _: REDACTED, value)
     return value
 
   return walk(payload_dict, is_root=exempt_outputs_stage_names)
@@ -728,20 +753,100 @@ def is_subagent_dispatch_stamp(
   )
 
 
+def is_subagent_repair_stamp(
+    stamp: Union[schema.Stamp, dict[str, Any]],
+) -> bool:
+  """Returns True when `stamp` carries `PENDING` + `Reason.SUBAGENT_REPAIR`."""
+  return _pending_stamp_has_reason(
+      stamp, schema.Stamp.SUBAGENT_REPAIR, "SUBAGENT_REPAIR"
+  )
+
+
+def is_protected_path_failure_stamp(
+    stamp: Union[schema.Stamp, dict[str, Any], None],
+) -> bool:
+  """Returns True when `stamp` is a FAILED stamp citing a protected_paths issue."""
+  if stamp is None:
+    return False
+  if isinstance(stamp, dict):
+    if stamp.get("status") not in (_FAILED, "FAILED"):
+      return False
+    msg = stamp.get("message") or ""
+  else:
+    if getattr(stamp, "status", None) != _FAILED:
+      return False
+    msg = getattr(stamp, "message", "") or ""
+  return (
+      msg.startswith("Protected path")
+      or "protected path change(s):" in msg
+      or "failed protected path verification:" in msg
+  )
+
+
+def is_program_changed_stamp(
+    stamp: Union[schema.Stamp, dict[str, Any]],
+) -> bool:
+  """Returns True when `stamp` is a `PROGRAM_CHANGED` audit entry."""
+  reason = (
+      stamp.get("reason")
+      if isinstance(stamp, dict)
+      else getattr(stamp, "reason", None)
+  )
+  return reason in (schema.Stamp.PROGRAM_CHANGED, "PROGRAM_CHANGED")
+
+
+def subagent_repair_attempts_used(
+    passport: schema.Passport, stage_name: str
+) -> int:
+  """Counts `SUBAGENT_REPAIR` stamps in `stage_name`'s current dispatch cycle."""
+  count = 0
+  for stamp in reversed(list(passport.stamps)):
+    if stamp.stage_name != stage_name:
+      continue
+    if is_subagent_repair_stamp(stamp):
+      count += 1
+      continue
+    if is_subagent_dispatch_stamp(stamp):
+      continue
+    break
+  return count
+
+
+def latest_subagent_repair_feedback(
+    passport: schema.Passport,
+    stage_name: str,
+    *,
+    across_dispatches: bool = False,
+) -> tuple[int, str]:
+  """Returns `(repair_attempt_number, feedback)` for `stage_name`'s active repair."""
+  for stamp in reversed(list(passport.stamps)):
+    if stamp.stage_name != stage_name:
+      continue
+    if is_subagent_repair_stamp(stamp):
+      return (
+          subagent_repair_attempts_used(passport, stage_name),
+          stamp.instructions or stamp.message or "",
+      )
+    if across_dispatches and is_subagent_dispatch_stamp(stamp):
+      continue
+    break
+  return 0, ""
+
+
 def normalize_struct_numbers(value: Any) -> Any:
   """Normalizes struct numbers: converts whole floats to int."""
   if isinstance(value, float) and value.is_integer():
     return int(value)
   if isinstance(value, dict):
     return {k: normalize_struct_numbers(v) for k, v in value.items()}
-  if isinstance(value, list):
+  if isinstance(value, (list, tuple)):
     return [normalize_struct_numbers(item) for item in value]
   return value
 
 
 def payload_to_dict(payload: schema.StructDict) -> dict[str, Any]:
   """Returns a Passport payload as a plain dict (whole floats as ints)."""
-  return normalize_struct_numbers(payload.to_dict())
+  return normalize_struct_numbers(dict(payload))
 
 
 def set_payload(
@@ -806,7 +911,16 @@ def passport_to_json(passport: schema.Passport) -> str:
 
 def passport_from_json(text: str) -> schema.Passport:
   """Parses `passport.json` text, tolerating unknown fields."""
-  raw = json.loads(text)
+
+  def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+      if k in out:
+        raise ValueError(f"Duplicate key {k!r} in passport JSON.")
+      out[k] = v
+    return out
+
+  raw = json.loads(text, object_pairs_hook=_no_duplicate_keys)
   ver = _check_passport_version(raw)
   passport = schema.Passport.from_dict(raw)
   passport.passport_version = ver

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from typing import Any
 import urllib.error
 import urllib.request
@@ -112,6 +113,15 @@ def fetch_usgs_feed(
   )
 
 
+def _resolve_output_path(raw_path: str) -> str:
+  """Resolves an output path, mapping `/tmp/` to tempdir on Windows."""
+  if os.name == "nt" and raw_path.startswith("/tmp/"):
+    raw_path = os.path.join(
+        tempfile.gettempdir(), raw_path.removeprefix("/tmp/").lstrip("/\\")
+    )
+  return os.path.abspath(raw_path)
+
+
 def emit_bulletin(
     payload: dict[str, Any],
     default_output: str = "/tmp/usgs_bulletin.md",
@@ -131,7 +141,7 @@ def emit_bulletin(
       or payload
   )
   severity = str(dispatch.get("severity", "ADVISORY")).upper()
-  output_path = os.path.abspath(
+  output_path = _resolve_output_path(
       str(dispatch.get("output_path") or default_output)
   )
 

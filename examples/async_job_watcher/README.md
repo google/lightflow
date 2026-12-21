@@ -1,4 +1,4 @@
-# Example 4: Asynchronous Background Job Watcher (`async_job_watcher`)
+# Asynchronous Background Job Watcher (`async_job_watcher`)
 
 Demonstrates **`polling_policy`** (waiting on an external process whose duration
 is unknown in advance) and **`trigger_rule: ALL_DONE`** cleanup using a

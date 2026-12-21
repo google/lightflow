@@ -70,3 +70,101 @@ jobs:
         env:
           PYTHONPATH: .
         run: python -B -m unittest discover -s tests -v
+
+  prev-tag-compat:
+    name: Previous release tag compatibility (Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install current wheel and dependencies
+        run: python -m pip install --upgrade pip && python -m pip install .
+      - name: Run previous tag's unit tests against installed wheel
+        shell: python
+        run: |
+          import os, pathlib, re, subprocess, sys, tarfile, tempfile
+          repo = pathlib.Path.cwd().resolve()
+          head_sha = subprocess.check_output(
+              ["git", "rev-parse", "HEAD"], text=True
+          ).strip()
+          tags = [
+              t.strip()
+              for t in subprocess.check_output(
+                  [
+                      "git",
+                      "-c",
+                      "versionsort.suffix=-",
+                      "tag",
+                      "--merged",
+                      "HEAD",
+                      "--list",
+                      "v[0-9]*.[0-9]*.[0-9]*",
+                      "--sort=-v:refname",
+                  ],
+                  text=True,
+              ).splitlines()
+              if t.strip() and re.fullmatch(r"v\d+\.\d+\.\d+", t.strip())
+          ]
+          prev_tag = None
+          for tag in tags:
+            tag_sha = subprocess.check_output(
+                ["git", "rev-list", "-n", "1", tag], text=True
+            ).strip()
+            if tag_sha != head_sha:
+              prev_tag = tag
+              break
+          if not prev_tag:
+            print("No earlier v* tag found; skipping compatibility check.")
+            sys.exit(0)
+          print(f"Testing current wheel against previous tag {prev_tag} tests...")
+          with tempfile.TemporaryDirectory() as tmp:
+            prev_dir = pathlib.Path(tmp) / "prev_tag"
+            prev_dir.mkdir()
+            tar_bytes = subprocess.check_output(
+                ["git", "archive", prev_tag, "tests", "examples"]
+            )
+            tar_path = pathlib.Path(tmp) / "prev.tar"
+            tar_path.write_bytes(tar_bytes)
+            with tarfile.open(tar_path, "r:") as tf:
+              tf.extractall(prev_dir, filter="data")
+            env = os.environ.copy()
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PYTHONPATH"] = str(prev_dir)
+            env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+            where = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-c",
+                    "import lightflow, pathlib; print(pathlib.Path(lightflow.__file__).resolve())",
+                ],
+                cwd=prev_dir,
+                env=env,
+                text=True,
+            ).strip()
+            print("Installed wheel lightflow.__file__:", where)
+            where_path = pathlib.Path(where)
+            assert not where_path.is_relative_to(repo), f"Expected site-packages, got {where}"
+            assert not where_path.is_relative_to(prev_dir), f"Expected site-packages, got {where}"
+            excluded = {
+                "test_context_footprint.py",
+                "test_reliability_benchmark.py",
+            }
+            test_modules = sorted(
+                f"tests.{p.stem}"
+                for p in (prev_dir / "tests").glob("test_*.py")
+                if p.name not in excluded
+            )
+            assert test_modules, f"No test modules found in {prev_tag}"
+            print("Running previous-tag test modules:", test_modules)
+            subprocess.run(
+                [sys.executable, "-B", "-m", "unittest", *test_modules, "-v"],
+                cwd=prev_dir,
+                env=env,
+                check=True,
+            )

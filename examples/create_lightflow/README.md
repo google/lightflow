@@ -1,4 +1,4 @@
-# Example 5: A Lightflow to Create Lightflows (`create_lightflow`)
+# A Lightflow to Create Lightflows (`create_lightflow`)
 
 Why dump a 200-line markdown skill into an AI agent's context window and hope it
 doesn't skip unit testing, mismatch stage output keys, or forget `run_after`
@@ -70,9 +70,13 @@ Create `/tmp/hello_billing/actions.py` and resolve the gate with a
 cat << 'EOF' > /tmp/hello_billing/actions.py
 from typing import Any
 
-def calculate_invoice(payload: dict[str, Any], **kwargs: Any) -> tuple[dict[str, Any], str]:
+def calculate_invoice(
+    payload: dict[str, Any], dry_run: bool = False, **kwargs: Any
+) -> tuple[dict[str, Any], str]:
     items = payload.get("items", [120, 80])
     total = sum(items)
+    if dry_run:
+        return {"invoice_total": total}, f"[DRY RUN] Would calculate ${total}"
     return {"invoice_total": total}, f"Calculated invoice total ${total}"
 EOF
 
@@ -94,6 +98,7 @@ and suspends at **Step 3 (`draft_and_explain_manifest`)**.
 cat << 'EOF' > /tmp/hello_billing/lightflow.yaml
 name: hello_billing
 description: Calculate invoice total and pause for CFO approval.
+strict_expressions: true
 
 actions:
   - id: calculate_invoice

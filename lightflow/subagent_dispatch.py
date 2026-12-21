@@ -455,9 +455,26 @@ def next_dispatch_id(passport: Any) -> str:
 def _is_within_root(path: str, root: str) -> bool:
   """Returns True when `path` equals or lies beneath `root`."""
   try:
-    return os.path.commonpath([path, root]) == root
+    norm_path = os.path.normcase(path)
+    norm_root = os.path.normcase(root)
+    return os.path.commonpath([norm_path, norm_root]) == norm_root
   except ValueError:
     return False
+
+
+def _is_state_passport_path(path: str) -> bool:
+  """Returns True when `path` targets a `passport.json*` inside `lightflow_state_*`."""
+  file_name = os.path.basename(path).lower()
+  if not file_name.startswith("passport.json"):
+    return False
+  cur = os.path.dirname(os.path.normpath(path))
+  while True:
+    parent, base = os.path.split(cur)
+    if base.lower().startswith("lightflow_state_"):
+      return True
+    if not parent or parent == cur:
+      return False
+    cur = parent
 
 
 def resolve_context_files(
@@ -500,12 +517,9 @@ def resolve_context_files(
           if os.path.isabs(expanded)
           else os.path.realpath(os.path.join(base_dir, expanded))
       )
-      parent_name = os.path.basename(os.path.dirname(abs_path))
-      file_name = os.path.basename(abs_path)
-      if any(_is_within_root(abs_path, r) for r in real_forbidden) or (
-          parent_name.startswith("lightflow_state_")
-          and file_name.startswith("passport.json")
-      ):
+      if any(
+          _is_within_root(abs_path, r) for r in real_forbidden
+      ) or _is_state_passport_path(abs_path):
         raise cel_lite.EngineError(
             f"Stage '{stage_name}': context_files[{idx}] path {abs_path!r}"
             " points inside a Lightflow run state directory (which may hold"
@@ -787,15 +801,14 @@ def _find_uncompleted_extra_stages(
   ]
 
 
-def load_existing_bundle(
+def _load_verified_bundle_manifest(
     dispatch_dir: str,
     dispatch_id: str,
-    expected_stage_names: Sequence[str],
     *,
     max_concurrency: Optional[int] = None,
     resume_command: Optional[str] = None,
-) -> Optional[SubagentDispatchBundle]:
-  """Returns a verified reusable bundle if runner/manifest match and no extra stages would re-run."""
+) -> Optional[tuple[str, str, str, str, dict[str, Any]]]:
+  """Loads and cryptographically verifies a batch manifest and runner script."""
   _validate_dispatch_id(dispatch_id)
   if not _verify_private_dir_no_create(dispatch_dir):
     return None
@@ -847,12 +860,32 @@ def load_existing_bundle(
       hashlib.sha256(expected_script).digest(),
   ):
     return None
-  stages = data.get("stages")
-  if not isinstance(stages, list):
+  if not isinstance(data.get("stages"), list):
     return None
+  return batch_dir, manifest_path, runner_script_path, digest, data
+
+
+def load_existing_bundle(
+    dispatch_dir: str,
+    dispatch_id: str,
+    expected_stage_names: Sequence[str],
+    *,
+    max_concurrency: Optional[int] = None,
+    resume_command: Optional[str] = None,
+) -> Optional[SubagentDispatchBundle]:
+  """Returns a verified reusable bundle if runner/manifest match and no extra stages would re-run."""
+  verified = _load_verified_bundle_manifest(
+      dispatch_dir,
+      dispatch_id,
+      max_concurrency=max_concurrency,
+      resume_command=resume_command,
+  )
+  if verified is None:
+    return None
+  batch_dir, manifest_path, runner_script_path, digest, data = verified
   bundle_stages = tuple(
       s.get("stage_name")
-      for s in stages
+      for s in data["stages"]
       if isinstance(s, dict) and isinstance(s.get("stage_name"), str)
   )
   expected_set = set(expected_stage_names)
@@ -1217,11 +1250,24 @@ def _format_handoff_instructions(
     )
   if len(requests) == 1:
     req = requests[0]
-    prompt_preview = (
-        req.prompt
-        if len(req.prompt) <= 1200
-        else req.prompt[:1197] + f"... (full prompt in {bundle.manifest_path})"
-    )
+    repair_marker = "\n\n---\nPREVIOUS ATTEMPT FAILED VALIDATION ("
+    if len(req.prompt) <= 1200:
+      prompt_preview = req.prompt
+    elif repair_marker in req.prompt:
+      base_part, repair_part = req.prompt.rsplit(repair_marker, 1)
+      repair_tail = repair_marker + repair_part
+      if len(repair_tail) > 700:
+        repair_tail = repair_tail[:697] + "..."
+      base_budget = max(200, 1200 - len(repair_tail) - 40)
+      if len(base_part) > base_budget:
+        base_part = base_part[: base_budget - 3] + "..."
+      prompt_preview = (
+          f"{base_part}{repair_tail} (full prompt in {bundle.manifest_path})"
+      )
+    else:
+      prompt_preview = (
+          req.prompt[:1197] + f"... (full prompt in {bundle.manifest_path})"
+      )
     placeholder = shlex.quote(_schema_payload_placeholder(req.json_schema))
     ctx_note = (
         "include a brief summary of relevant prior conversation"
@@ -1399,54 +1445,40 @@ def format_status_dispatch_hint(
         f" (run '{resume_command}' to ingest)."
     )
   try:
-    dir_ok = _verify_private_dir_no_create(
-        dispatch_dir
-    ) and _verify_private_dir_no_create(batch_dir, reject_mode_mask=0o077)
-    raw = (
-        _read_private_file_bytes(manifest_path, _MAX_MANIFEST_BYTES)
-        if dir_ok
-        else None
-    )
-    runner_ok = (
-        dir_ok
-        and _read_private_file_bytes(runner_path, _MAX_RUNNER_SCRIPT_BYTES)
-        is not None
-    )
+    verified = _load_verified_bundle_manifest(dispatch_dir, dispatch_id)
   except cel_lite.EngineError:
-    raw = None
-    runner_ok = False
+    verified = None
+  bundle_files_present = os.path.lexists(manifest_path) or os.path.lexists(
+      runner_path
+  )
   is_antigravity = bool(
       os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
   )
-  if raw is not None:
-    lines.append(f"  Dispatch manifest: {manifest_path}")
-    try:
-      manifest = json.loads(raw.decode("utf-8"))
-    except (
-        UnicodeDecodeError,
-        json.JSONDecodeError,
-        ValueError,
-        RecursionError,
-    ):
-      manifest = None
-      runner_ok = False
-    extra_uncompleted: list[str] = []
-    if isinstance(manifest, dict) and isinstance(manifest.get("stages"), list):
-      bundle_stages = tuple(
-          s.get("stage_name")
-          for s in manifest["stages"]
-          if isinstance(s, dict) and isinstance(s.get("stage_name"), str)
-      )
+  manifest: Optional[dict[str, Any]] = None
+  extra_uncompleted: list[str] = []
+  runner_ok = False
+  if verified is not None:
+    _, _, _, _, verified_manifest = verified
+    bundle_stages = tuple(
+        s.get("stage_name")
+        for s in verified_manifest["stages"]
+        if isinstance(s, dict) and isinstance(s.get("stage_name"), str)
+    )
+    if set(stage_names).issubset(set(bundle_stages)):
+      manifest = verified_manifest
       extra_uncompleted = _find_uncompleted_extra_stages(
           dispatch_dir, dispatch_id, bundle_stages, stage_names
       )
-    if runner_ok and extra_uncompleted:
-      lines.append(
-          f"  Dispatch bundle {dispatch_id} also includes"
-          f" {', '.join(extra_uncompleted)} (no COMPLETED receipt); run"
-          f" '{resume_command}' to mint an updated batch."
-      )
-    elif runner_ok and is_antigravity:
+      runner_ok = not extra_uncompleted
+  if extra_uncompleted:
+    lines.append(
+        f"  Dispatch bundle {dispatch_id} also includes"
+        f" {', '.join(extra_uncompleted)} (no COMPLETED receipt); run"
+        f" '{resume_command}' to mint an updated batch."
+    )
+  elif runner_ok and manifest is not None:
+    lines.append(f"  Dispatch manifest: {manifest_path}")
+    if is_antigravity:
       desc = (
           f"Lightflow '{lightflow_name}' subagents ({dispatch_id}:"
           f" {', '.join(stage_names)})"
@@ -1455,60 +1487,59 @@ def format_status_dispatch_hint(
           "  Run with run_workflow (runner script -- do not run with python3):",
           f"    run_workflow(ScriptPath={runner_path!r}, Description={desc!r})",
       ])
-    if isinstance(manifest, dict) and isinstance(manifest.get("stages"), list):
-      pending_set = set(stage_names) - set(ready)
-      for st in manifest["stages"]:
-        s_name = st.get("stage_name") if isinstance(st, dict) else None
-        if s_name in pending_set:
-          schema_str = json.dumps(
-              st.get("json_schema") or default_json_schema()
-          )
-          toolset_str = format_toolset_label(
-              str(st.get("toolset", "READ_WRITE"))
-          )
-          lines.append(
-              f"  Pending '{s_name}' [toolset={toolset_str}]: Output"
-              f" Schema={schema_str}"
-          )
-          if st.get("context_files"):
-            lines.append(f"    Context files: {', '.join(st['context_files'])}")
-    if len(stage_names) == 1:
-      stage_arg = shlex.quote(stage_names[0])
-      lines.append(
-          f"  Submit (advances automatically): {resume_command}"
-          f" --stage={stage_arg} --payload=@result.json (or"
-          " --payload='<JSON>', or --status=FAILED --error='<reason>')"
-      )
-      if ready or (runner_ok and is_antigravity):
+    pending_set = set(stage_names) - set(ready)
+    for st in manifest["stages"]:
+      s_name = st.get("stage_name") if isinstance(st, dict) else None
+      if s_name in pending_set:
+        schema_str = json.dumps(st.get("json_schema") or default_json_schema())
+        toolset_str = format_toolset_label(str(st.get("toolset", "READ_WRITE")))
         lines.append(
-            f"  Or ingest receipts and continue with: {resume_command}"
+            f"  Pending '{s_name}' [toolset={toolset_str}]: Output"
+            f" Schema={schema_str}"
         )
-    elif not extra_uncompleted:
-      run_note = (
-          f" (or run {runner_path} via run_workflow -- do not run with python3)"
-          if (runner_ok and not is_antigravity)
-          else ""
-      )
-      lines.extend([
-          f"  Write atomic result_<stage>.json in {batch_dir}{run_note}:",
-          '    {"dispatch_id": "'
-          + dispatch_id
-          + '", "stage_name": "<stage>", "status": "COMPLETED", "output":'
-          " {...}}",
-          '    (or "status": "FAILED", "error": "<reason>")',
-          (
-              "  (Or submit stage-by-stage with --stage=<name>"
-              " --payload=@result.json or --payload='<JSON>'.)"
-          ),
-          f"  Continue with: {resume_command}",
-      ])
-    else:
-      lines.append(f"  Continue with: {resume_command}")
+        cf_list = st.get("context_files")
+        if isinstance(cf_list, list) and cf_list:
+          lines.append(
+              f"    Context files: {', '.join(str(p) for p in cf_list)}"
+          )
+  elif bundle_files_present:
+    lines.append(
+        f"  ⚠️ Dispatch bundle {dispatch_id} on disk failed integrity"
+        f" verification; run '{resume_command}' to mint a fresh verified batch."
+    )
   else:
     lines.append(
         f"  Dispatch bundle for {dispatch_id} not yet materialized on disk"
         f" (run '{resume_command}' to materialize)."
     )
+  if len(stage_names) == 1:
+    stage_arg = shlex.quote(stage_names[0])
+    lines.append(
+        f"  Submit (advances automatically): {resume_command}"
+        f" --stage={stage_arg} --payload=@result.json (or"
+        " --payload='<JSON>', or --status=FAILED --error='<reason>')"
+    )
+    if ready or (runner_ok and is_antigravity):
+      lines.append(f"  Or ingest receipts and continue with: {resume_command}")
+  elif runner_ok:
+    run_note = (
+        f" (or run {runner_path} via run_workflow -- do not run with python3)"
+        if not is_antigravity
+        else ""
+    )
+    lines.extend([
+        f"  Write atomic result_<stage>.json in {batch_dir}{run_note}:",
+        '    {"dispatch_id": "'
+        + dispatch_id
+        + '", "stage_name": "<stage>", "status": "COMPLETED", "output": {...}}',
+        '    (or "status": "FAILED", "error": "<reason>")',
+        (
+            "  (Or submit stage-by-stage with --stage=<name>"
+            " --payload=@result.json or --payload='<JSON>'.)"
+        ),
+        f"  Continue with: {resume_command}",
+    ])
+  elif not bundle_files_present:
     lines.append(f"  Continue with: {resume_command}")
   env_note = active_env_note()
   if env_note:

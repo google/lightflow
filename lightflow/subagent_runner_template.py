@@ -136,6 +136,10 @@ def _load_verified_manifest() -> dict[str, Any]:
 
 def _atomic_write_json(path: str, data: dict[str, Any]) -> None:
   """Atomically writes strict RFC-8259 JSON with mode 0600 and fsync."""
+  if not _verify_private_batch_dir(BATCH_DIR):
+    raise PermissionError(
+        f"Refusing to write receipt in unsafe batch directory {BATCH_DIR!r}."
+    )
   payload_text = (
       json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n"
   )
@@ -251,6 +255,23 @@ def _write_receipt(
     return False
 
 
+def _is_forbidden_state_passport(path: str) -> bool:
+  """Returns True when `path` or its realpath points to a state `passport.json`."""
+  for candidate in (path, os.path.realpath(path)):
+    file_name = os.path.basename(candidate).lower()
+    if not file_name.startswith("passport.json"):
+      continue
+    cur = os.path.dirname(os.path.normpath(candidate))
+    while True:
+      parent, base = os.path.split(cur)
+      if base.lower().startswith("lightflow_state_"):
+        return True
+      if not parent or parent == cur:
+        break
+      cur = parent
+  return False
+
+
 def _read_inline_context_files(paths: Sequence[str]) -> str:
   """Reads UTF-8 `context_files` (<=128 KiB total) inside nonce fences."""
   nonce = secrets.token_hex(6)
@@ -260,10 +281,25 @@ def _read_inline_context_files(paths: Sequence[str]) -> str:
   ]
   total_bytes = 0
   flags = (
-      os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+      os.O_RDONLY
+      | getattr(os, "O_BINARY", 0)
+      | getattr(os, "O_NONBLOCK", 0)
+      | getattr(os, "O_NOFOLLOW", 0)
   )
   for path in paths:
-    fd = os.open(path, flags)
+    if _is_forbidden_state_passport(path):
+      raise ValueError(
+          f"toolset=NONE context_file {path!r} points inside a Lightflow run"
+          " state directory."
+      )
+    try:
+      fd = os.open(path, flags)
+    except OSError as exc:
+      if getattr(exc, "errno", None) == getattr(errno, "ELOOP", None):
+        raise ValueError(
+            f"toolset=NONE context_file {path!r} cannot be a symlink."
+        ) from exc
+      raise
     try:
       st = os.fstat(fd)
       if not stat.S_ISREG(st.st_mode):
@@ -297,7 +333,12 @@ def _read_inline_context_files(paths: Sequence[str]) -> str:
   return "\n\n".join(blocks)
 
 
-def _build_stage_prompt(stage: dict[str, Any], parent_context: str) -> str:
+def _build_stage_prompt(
+    stage: dict[str, Any],
+    parent_context: str,
+    *,
+    preloaded_inline_context: Optional[str] = None,
+) -> str:
   """Assembles the prompt sent to one subagent, including toolset guardrails."""
   sections = []
   toolset = stage.get("toolset") or "READ_WRITE"
@@ -318,10 +359,12 @@ def _build_stage_prompt(stage: dict[str, Any], parent_context: str) -> str:
   context_files = stage.get("context_files") or []
   if context_files:
     if toolset == "NONE":
-      sections.append(
-          "Attached context files:\n"
-          + _read_inline_context_files(context_files)
+      inline_text = (
+          preloaded_inline_context
+          if preloaded_inline_context is not None
+          else _read_inline_context_files(context_files)
       )
+      sections.append("Attached context files:\n" + inline_text)
     else:
       file_lines = "\n".join(f"- {p}" for p in context_files)
       sections.append(f"Context files to inspect:\n{file_lines}")
@@ -378,6 +421,24 @@ async def _run_batch() -> None:
   stages = manifest["stages"]
   sem = asyncio.Semaphore(max(1, int(MAX_CONCURRENCY)))
   parent_context = await _fetch_parent_context(stages)
+  # Pre-read inline context_files for toolset=NONE stages before launching any
+  # READ_WRITE subagent in this batch so a sibling cannot swap a file to a
+  # symlink pointing at passport.json mid-batch.
+  preloaded_inline: dict[str, tuple[Optional[str], Optional[Exception]]] = {}
+  for st in stages:
+    s_name = st["stage_name"]
+    if (st.get("toolset") or "READ_WRITE") == "NONE" and st.get(
+        "context_files"
+    ):
+      res_path = os.path.join(BATCH_DIR, f"result_{s_name}.json")
+      if not _is_completed(res_path, s_name):
+        try:
+          preloaded_inline[s_name] = (
+              _read_inline_context_files(st["context_files"]),
+              None,
+          )
+        except Exception as preload_exc:  # pylint: disable=broad-exception-caught
+          preloaded_inline[s_name] = (None, preload_exc)
   if MAX_CONCURRENCY > 1 and len(stages) > 1:
     _phase(f"Lightflow subagents ({DISPATCH_ID})")
 
@@ -395,7 +456,14 @@ async def _run_batch() -> None:
       budget_exc_cls = _host_global("BudgetExceeded")
       with_budget_fn = _host_global("with_budget")
       try:
-        final_prompt = _build_stage_prompt(stage, parent_context)
+        preloaded_text, preloaded_err = preloaded_inline.get(
+            s_name, (None, None)
+        )
+        if preloaded_err is not None:
+          raise preloaded_err
+        final_prompt = _build_stage_prompt(
+            stage, parent_context, preloaded_inline_context=preloaded_text
+        )
         toolset = stage.get("toolset") or "READ_WRITE"
         primary_type = stage.get("run_workflow_type_name") or "self"
         candidate_types = [primary_type]

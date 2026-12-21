@@ -1,4 +1,4 @@
-# Example 2: USGS Global Earthquake Triage & Bulletin (`usgs_seismic_alert`)
+# USGS Global Earthquake Triage & Bulletin (`usgs_seismic_alert`)
 
 Demonstrates a live telemetry `python_action` $\rightarrow$ `operator_action`
 $\rightarrow$ `python_action` pipeline tapping the official, zero-auth **USGS
@@ -26,6 +26,6 @@ lightflow resume \
   --resolution=APPROVE \
   --payload='{"severity": "ADVISORY"}'
 
-# 3. View the bulletin
+# 3. View the bulletin (defaults to <tempdir>/usgs_bulletin.md; e.g. /tmp/usgs_bulletin.md on POSIX or %TEMP%\usgs_bulletin.md on Windows)
 cat /tmp/usgs_bulletin.md
 ```

@@ -130,6 +130,8 @@ _REPEATED_KEYS = frozenset({
     "run_after",
     "secret_keys",
     "context_files",
+    "protected_paths",
+    "effects",
     "fields",
     "values",
 })
@@ -384,6 +386,15 @@ def _parse_yaml_scalar(val_str: str) -> Any:
     return s
 
 
+def _find_yaml_mapping_colon(s: str) -> int:
+  """Returns the index of a YAML mapping `:` separator in an unquoted item."""
+  n = len(s)
+  for i, ch in enumerate(s):
+    if ch == ":" and (i + 1 == n or s[i + 1] in (" ", "\t")):
+      return i
+  return -1
+
+
 def _parse_simple_yaml(text: str) -> dict[str, Any]:
   """Best-effort YAML subset parser used only when PyYAML is not installed.
 
@@ -470,14 +481,14 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
   def parse_node(min_indent: int, allow_same_indent_list: bool = False) -> Any:
     nonlocal idx
     if idx >= n:
-      return {}
+      return None
     first_indent, first_content = lines[idx]
     if first_indent < min_indent and not (
         allow_same_indent_list
         and first_indent == min_indent - 1
         and first_content.startswith("- ")
     ):
-      return {}
+      return None
 
     if first_content.startswith("- "):
       arr = []
@@ -490,8 +501,12 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
         idx += 1
         if not item_str:
           arr.append(parse_node(first_indent + 1))
-        elif ":" in item_str and not item_str.startswith(('"', "'", "{", "[")):
-          k, _, v = item_str.partition(":")
+        elif (
+            not item_str.startswith(('"', "'", "{", "["))
+            and (colon_idx := _find_yaml_mapping_colon(item_str)) >= 0
+        ):
+          k = item_str[:colon_idx]
+          v = item_str[colon_idx + 1 :]
           item_dict: dict[str, Any] = {}
           item_dict[k.strip()] = parse_value(first_indent, v)
           while (
@@ -532,6 +547,8 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
     return obj
 
   res = parse_node(0)
+  if res is None:
+    res = {}
   if idx < n:
     raise ValueError(
         f"could not parse line {lines[idx][1]!r} (unexpected indentation)"

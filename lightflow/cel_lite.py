@@ -501,6 +501,8 @@ def _is_rooted_on_payload(node: ast.AST) -> bool:
         and cur.func.attr == "get"
     ):
       stack.append(cur.func.value)
+      if len(cur.args) >= 2:
+        stack.append(cur.args[1])
     elif isinstance(cur, ast.IfExp):
       stack.append(cur.body)
       stack.append(cur.orelse)
@@ -560,13 +562,74 @@ def extract_payload_key_refs(tree: Optional[ast.Expression]) -> list[str]:
   return refs
 
 
+def _is_direct_payload_chain(node: ast.AST) -> bool:
+  """True when `node` is a direct attribute/subscript/`.get()` chain on `payload`."""
+  cur = node
+  while True:
+    if _is_payload_node(cur):
+      return True
+    if isinstance(cur, (ast.Attribute, ast.Subscript)):
+      cur = cur.value
+    elif (
+        isinstance(cur, ast.Call)
+        and isinstance(cur.func, ast.Attribute)
+        and cur.func.attr == "get"
+    ):
+      if len(cur.args) >= 2 and _contains_payload_container(cur.args[1]):
+        return False
+      cur = cur.func.value
+    else:
+      return False
+
+
+def _contains_payload_container(node: ast.AST) -> bool:
+  """True when `node` evaluates to or wraps a payload container node."""
+  stack: list[ast.AST] = [node]
+  while stack:
+    cur = stack.pop()
+    if _is_payload_container_node(cur):
+      return True
+    if isinstance(cur, ast.IfExp):
+      stack.append(cur.body)
+      stack.append(cur.orelse)
+    elif isinstance(cur, (ast.List, ast.Tuple)):
+      stack.extend(cur.elts)
+    elif isinstance(cur, ast.Dict):
+      stack.extend(k for k in cur.keys if k is not None)
+      stack.extend(v for v in cur.values if v is not None)
+    elif isinstance(cur, ast.BoolOp):
+      stack.extend(cur.values)
+    elif isinstance(cur, ast.BinOp):
+      stack.append(cur.left)
+      stack.append(cur.right)
+    elif isinstance(cur, (ast.Subscript, ast.Attribute)):
+      if not _is_direct_payload_chain(cur.value):
+        stack.append(cur.value)
+    elif (
+        isinstance(cur, ast.Call)
+        and isinstance(cur.func, ast.Attribute)
+        and cur.func.attr == "get"
+    ):
+      if len(cur.args) >= 2:
+        stack.append(cur.args[1])
+      if not _is_direct_payload_chain(cur.func.value):
+        stack.append(cur.func.value)
+  return False
+
+
 def has_opaque_payload_access(tree: Optional[ast.Expression]) -> bool:
   """True when `tree` uses dynamic payload key access or container str()."""
   if tree is None:
     return False
-  if _is_payload_container_node(tree.body):
+  if _contains_payload_container(tree.body):
     return True
   for node in ast.walk(tree):
+    if (
+        isinstance(node, (ast.Attribute, ast.Subscript))
+        and not _is_direct_payload_chain(node.value)
+        and _contains_payload_container(node.value)
+    ):
+      return True
     if isinstance(node, ast.Subscript) and _is_rooted_on_payload(node.value):
       sl = node.slice
       if isinstance(sl, ast.Constant) and isinstance(sl.value, (str, int)):
@@ -595,7 +658,7 @@ def has_opaque_payload_access(tree: Optional[ast.Expression]) -> bool:
             )
             or (
                 node.func.attr == "contains"
-                and _is_payload_container_node(node.func.value)
+                and _contains_payload_container(node.func.value)
             )
         )
     ):
@@ -603,7 +666,7 @@ def has_opaque_payload_access(tree: Optional[ast.Expression]) -> bool:
     if isinstance(node, ast.Compare):
       prev: ast.AST = node.left
       for op, comp in zip(node.ops, node.comparators):
-        if isinstance(op, (ast.In, ast.NotIn)) and _is_payload_container_node(
+        if isinstance(op, (ast.In, ast.NotIn)) and _contains_payload_container(
             comp
         ):
           lhs = prev
@@ -617,7 +680,7 @@ def has_opaque_payload_access(tree: Optional[ast.Expression]) -> bool:
         and isinstance(node.func, ast.Name)
         and node.func.id in ("string", "str")
         and len(node.args) == 1
-        and _is_payload_container_node(node.args[0])
+        and _contains_payload_container(node.args[0])
     ):
       return True
   return False
@@ -876,7 +939,10 @@ class SafeCelEvaluator:
         return None
       if name in self.context:
         return self.context[name]
-      raise NameError(f"Name '{name}' is not defined in context.")
+      raise NameError(
+          f"Name '{name}' is not defined in context. Did you forget inner"
+          " quotes for a literal string (e.g. \"'...'\" or '\"...\"')?"
+      )
 
     elif isinstance(node, ast.Attribute):
       value = self._eval(node.value)

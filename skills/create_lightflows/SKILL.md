@@ -72,16 +72,23 @@ maps to:
 name: weekly_incident_digest
 strict_expressions: true
 actions:
-  - {id: fetch,  python_import: digest.actions.fetch_incidents}
-  - {id: group,  python_import: digest.actions.group_by_service}
-  - {id: post,   python_import: digest.actions.post_to_channel}
+  - id: fetch
+    python_import: digest.actions.fetch_incidents
+  - id: group
+    python_import: digest.actions.group_by_service
+  - id: post
+    python_import: digest.actions.post_to_channel
 stages:
   - name: fetch_incidents                       # step 1: mechanical
-    python_action: {action_id: fetch}
-    retry_policy: {max_attempts: 3, initial_backoff_seconds: 5}
+    python_action:
+      action_id: fetch
+    retry_policy:
+      max_attempts: 3
+      initial_backoff_seconds: 5
   - name: group_by_service                      # step 2a: mechanical
     run_after: [fetch_incidents]
-    python_action: {action_id: group}
+    python_action:
+      action_id: group
   - name: draft_summary                         # step 2b: isolated subagent
     run_after: [group_by_service]
     subagent_action:
@@ -101,7 +108,8 @@ stages:
       instructions: "'Ask the on-call lead to confirm this summary before it is posted: ' + payload.outputs.draft_summary.summary_md"
   - name: post_to_channel                       # step 4: mechanical
     run_after: [lead_confirms]
-    python_action: {action_id: post}
+    python_action:
+      action_id: post
 ```
 
 Keep the skill: replace its step list with `lightflow start --lightflow=<dir>`
@@ -125,7 +133,8 @@ strict_expressions: true
 # max_concurrency: 4
 # Optional: payload keys (any depth) shown as <redacted> in the visualizer,
 # status --verbose, dry-run output, and subagent_action dispatches (and rejected
-# at compile time in subagent_action.prompt / context_files). passport.json keeps the real values.
+# at compile time in subagent_action.prompt, context_files, and repair-enabled
+# post_condition). passport.json keeps the real values.
 secret_keys: [api_token]
 
 actions:
@@ -205,10 +214,11 @@ def fetch_metrics(
     so untouched pass-through keys are omitted from `payload.outputs.<stage>`);
     avoid shallow copies like `{**payload, "k": v}`.
 3.  **Cross-Check `payload.outputs.<stage>` Against `run_after`**: Any stage
-    whose `run_if`, `instructions`, `waiting_instructions`,
+    whose `run_if`, `post_condition`, `instructions`, `waiting_instructions`,
     `subagent_action.prompt`, or `subagent_action.context_files` reads
     `payload.outputs.<upstream>.<key>` must list `<upstream>` (directly or
-    transitively) in `run_after`.
+    transitively) in `run_after` (`post_condition` may also read
+    `payload.outputs.<self>`).
 4.  **Timeouts, Polling & Resilience**: Set stage-level `timeout_seconds`
     (`0`–`86400`; `0` disables the bound) on a stage to bound a `python_action`
     (or individual poll tick); for long-running external jobs, prefer
@@ -219,8 +229,9 @@ def fetch_metrics(
     `trigger_rule: ALL_DONE` for cleanup; keep cleanup stages idempotent, since
     an `ALL_DONE` stage that ran on a failure path runs again after `resume`.
 
-    A polling stage in YAML (the tick action goes under `poll_tick_action`; a
-    stage may not also set `python_action`):
+    A polling stage in YAML (prefer `poll_tick_action`; setting both
+    `poll_tick_action` and stage-level `python_action` is rejected, while
+    stage-level `python_action` alone remains a legacy fallback):
 
     ```yaml
     - name: await_job
@@ -252,16 +263,17 @@ def fetch_metrics(
     `has()` never raises.
 7.  **Strict Expressions \& Explicit Namespaces**: Set top-level
     `strict_expressions: true` on new lightflows so a misspelled or
-    not-yet-populated key in `run_if` / `condition` / `waiting_instructions` /
-    `instructions` / `subagent_action.prompt` / `subagent_action.context_files`
-    fails the stage instead of silently evaluating to `null` (guard optional
-    keys with `has(...)`). Read upstream values as
-    `payload.outputs.<stage>.<key>`: in sequential (`max_concurrency: 1`)
-    workflows the top-level mirror is last-writer-wins across stages (and the
-    engine warns when a stage overwrites a top-level key that an expression
-    reads); in parallel (`max_concurrency > 1`) workflows stages write strictly
-    to `payload.outputs.<stage>`. `outputs` is a reserved top-level key
-    (`--payload` may not set it).
+    not-yet-populated key in `run_if` / `post_condition` / `condition` /
+    `waiting_instructions` / `instructions` / `subagent_action.prompt` /
+    `subagent_action.context_files` fails the stage instead of silently
+    evaluating to `null` (guard optional keys with `has(...)`). Read upstream
+    values as `payload.outputs.<stage>.<key>`: in sequential
+    (`max_concurrency: 1`) workflows the top-level mirror is last-writer-wins
+    across stages (and the engine warns when a stage overwrites a top-level key
+    that an expression reads); in parallel (`max_concurrency > 1`) workflows
+    stages write strictly to `payload.outputs.<stage>`. `outputs` is a reserved
+    top-level key (`start --payload` may not set it; `dry_run --payload` may
+    seed `outputs.<stage>` to simulate downstream branches).
 8.  **Parallel Fan-Out (`max_concurrency`)**: Set `max_concurrency` (`2`–`64`,
     default `1`) with `strict_expressions: true` to run independent branches on
     bounded worker threads with serialized `Passport` commits. Parallel
@@ -283,17 +295,20 @@ def fetch_metrics(
     subagent not to invoke tools). Optional fields: `role`, `subagent_type`
     (explicit host override, e.g. `research`, `self`, `Explore`), `workspace`
     (`INHERIT`/`inherit`, `BRANCH`/`branch`, `SHARE`/`share`; `branch`/`share`
-    are ephemeral — commit/push or return patches in JSON output), `model`, and
+    are ephemeral — commit/push or return patches in JSON output), `model`,
     `inherit_context` (`false` default; set `true` to forward bounded parent
-    context). Subagent outputs are always written strictly to
-    `payload.outputs.<stage>` (even when `max_concurrency: 1`). Supports
-    stage-level `timeout_seconds` and `rollback_action` (not `retry_policy`);
-    `secret_keys` are rejected in `prompt` and `context_files` expressions at
-    compile time and redacted at runtime. Exits with code `6` (`DISPATCHED`).
-    Use `operator_action` (`exit 2`) when you need the main agent or a human
-    with full conversation context; use `subagent_action` (`exit 6`) when you
-    want isolated subagent(s) with controlled files and tools. See
-    `examples/subagent_review_pipeline/`:
+    context), and `max_repairs` (`0`–`10`, default `0`: automatic exit-6
+    re-dispatch with redacted failure feedback when `json_schema`,
+    serialization, or `post_condition` fails). Subagent outputs are always
+    written strictly to `payload.outputs.<stage>` (even when
+    `max_concurrency: 1`). Supports stage-level `timeout_seconds`,
+    `post_condition`, `protected_paths`, `effects`, and `rollback_action` (not
+    `retry_policy`); `secret_keys` are rejected in `prompt`, `context_files`,
+    and repair-enabled `post_condition` at compile time and redacted at runtime.
+    Exits with code `6` (`DISPATCHED`). Use `operator_action` (`exit 2`) when
+    you need the main agent or a human with full conversation context; use
+    `subagent_action` (`exit 6`) when you want isolated subagent(s) with
+    controlled files and tools. See `examples/subagent_review_pipeline/`:
 
     ```yaml
     - name: breaking_check
@@ -324,6 +339,43 @@ def fetch_metrics(
             summary:
               type: string
     ```
+10. **Verification & Integrity Guardrails (`post_condition`, `protected_paths`,
+    `effects`)**: Add stage-level `post_condition` (strict-boolean CEL
+    expression reading `payload.outputs.<self>` and upstream outputs) to enforce
+    content invariants beyond JSON Schema (retried on `python_action`,
+    auto-repaired on `subagent_action` with `max_repairs`, keeps
+    `operator_action` paused on `APPROVE`, fails `polling_policy` when unmet).
+    Declare workflow-level `protected_paths` (checked across all
+    `subagent_action` stages) or stage-level `protected_paths` (on
+    `python_action`, `polling_policy`, or `subagent_action`; disallowed on
+    `operator_action`; relative paths resolve from the manifest directory) to
+    fail immediately on unauthorized file edits (SHA-256 detection, not OS
+    sandboxing; never retried or auto-repaired). List short human-readable
+    `effects` per stage so `dry_run`, fresh `start`, and `visualizer.html`
+    surface one upfront summary (quote YAML strings containing `": "`). Note:
+    `"__program__"` is a reserved stage name (used for `PROGRAM_CHANGED` audit
+    stamps) and rejected by `compile()`.
+
+    ```yaml
+    protected_paths:
+      - lightflow.yaml
+      - actions.py
+    stages:
+      - name: synthesize_verdict
+        run_after: [security_review]
+        post_condition: "payload.outputs.synthesize_verdict.verdict != 'APPROVE' || size(payload.outputs.synthesize_verdict.blocking_issues) == 0"
+        subagent_action:
+          toolset: NONE
+          max_repairs: 2
+          prompt: "'Synthesize verdict from reviews. Return strict JSON.'"
+      - name: publish_report
+        run_after: [synthesize_verdict]
+        effects:
+          - write:review_report.md
+          - "notify: release channel"   # quote strings containing ": "
+        python_action:
+          action_id: publish_review_report
+    ```
 
 ## 4. Validating Your New Workflow
 
@@ -333,5 +385,5 @@ expression evaluation, and gate schemas:
 ```bash
 lightflow dry_run --lightflow=lightflow.yaml
 lightflow render --lightflow=lightflow.yaml
-lightflow visualize --lightflow=lightflow.yaml --output=/tmp/visualizer.html
+lightflow visualize --lightflow=lightflow.yaml --output=visualizer.html
 ```

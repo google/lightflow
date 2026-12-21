@@ -18,8 +18,8 @@ lightflow dry_run --lightflow=lightflow.yaml
 #    and optional --max_concurrency=<1..64> on parallel manifests)
 lightflow start --lightflow=lightflow.yaml --log_id=my_run --payload='{}'
 
-# 3. Check status (exit 0 done, 1 failed, 2 paused, 3 no state, 4 running, 5 waiting on a poll,
-#    6 dispatched subagent stage(s); prints Passport path + per-stage lines with failure/pending progress
+# 3. Check status (exit 0 done, 1 failed/rejected/interrupted/repair, 2 paused, 3 no state, 4 running,
+#    5 waiting on a poll, 6 dispatched subagent stage(s); prints Passport path + per-stage lines with failure/pending progress
 #    messages; add --verbose for payload, sequential-mode per-key provenance + Mermaid). --lightflow
 #    is optional for runs started by this version. `lightflow list` shows all runs.
 lightflow status --log_id=my_run
@@ -76,7 +76,14 @@ lightflow resume --log_id=my_run --stage=<subagent_stage> --status=FAILED --erro
         `lightflow resume --log_id=<id>`. For a single stage you may
         alternatively call
         `lightflow resume --log_id=<id> --stage=<name> --payload='{...}'` (or
-        `--status=FAILED --error='...'`).
+        `--status=FAILED --error='...'`). If a stage declares `max_repairs > 0`
+        and a receipt fails `json_schema` or `post_condition`, `resume`
+        automatically re-dispatches with failure feedback and exits `6` again
+        until valid or exhausted. Tamper failures under `protected_paths` never
+        auto-repair and fail immediately (`exit 1`); revert/inspect the modified
+        files and run `resume` to re-arm.
 -   **Prefer `resume` over `start --force` after failures**: Lightflow's
     append-only `Passport` preserves completed stages so side effects are never
-    duplicated. Fix the failing action and call `resume`.
+    duplicated. Fix the failing action and call `resume` (edits to the manifest
+    or action files between checkpoints are logged as `PROGRAM_CHANGED` and
+    proceed cleanly).

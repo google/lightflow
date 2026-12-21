@@ -143,15 +143,17 @@
     .status-dot[data-status="PENDING"] { background-color: #0ea5e9; }
     .status-dot[data-status="DISPATCHED"] { background-color: #8b5cf6; animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
     .status-dot[data-status="PAUSED"] { background-color: #f59e0b; animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
-    .status-dot[data-status="WAITING"] { background-color: #f59e0b; }
+    .status-dot[data-status="WAITING"], .status-dot[data-status="REPAIR"] { background-color: #f59e0b; }
+    .status-dot[data-status="PROGRAM_CHANGED"] { background-color: #8b5cf6; }
     .status-dot[data-status="FAILED"], .status-dot[data-status="REJECTED"] { background-color: #f43f5e; }
     .status-dot[data-status="BLOCKED"], .status-dot[data-status="SKIPPED"], .status-dot[data-status="REARMED"] { background-color: #475569; }
     .status-badge { background-color: #1e293b; color: #94a3b8; border: 1px solid transparent; }
     .status-badge[data-status="COMPLETED"] { background-color: #022c22; color: #6ee7b7; border-color: #065f46; font-weight: 600; }
     .status-badge[data-status="PENDING"], .status-badge[data-status="RUNNING"] { background-color: #082f49; color: #7dd3fc; border-color: #075985; }
     .status-badge[data-status="DISPATCHED"] { background-color: #2e1065; color: #ddd6fe; border-color: #6d28d9; font-weight: 600; animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
+    .status-badge[data-status="PROGRAM_CHANGED"] { background-color: #2e1065; color: #ddd6fe; border-color: #6d28d9; font-weight: 600; }
     .status-badge[data-status="PAUSED"] { background-color: #451a03; color: #fcd34d; border-color: #92400e; font-weight: 600; animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
-    .status-badge[data-status="WAITING"] { background-color: #451a03; color: #fcd34d; border-color: #92400e; font-weight: 600; }
+    .status-badge[data-status="WAITING"], .status-badge[data-status="REPAIR"] { background-color: #451a03; color: #fcd34d; border-color: #92400e; font-weight: 600; }
     .status-badge[data-status="FAILED"], .status-badge[data-status="REJECTED"] { background-color: #4c0519; color: #fda4af; border-color: #9f1239; font-weight: 600; }
     .status-badge[data-status="SKIPPED"], .status-badge[data-status="BLOCKED"] { background-color: #0f172a; color: #64748b; }
     .status-badge[data-status="REARMED"] { background-color: #1e293b; color: #cbd5e1; border-color: #475569; }
@@ -160,7 +162,7 @@
     .stage-card[data-status="DISPATCHED"] { outline-color: rgba(139, 92, 246, 0.6); border-color: #8b5cf6; }
     .stage-card[data-status="PAUSED"] { outline-color: rgba(245, 158, 11, 0.6); border-color: #f59e0b; animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
     .stage-card[data-status="PAUSED"] .status-badge { animation: none; }
-    .stage-card[data-status="WAITING"] { outline-color: rgba(245, 158, 11, 0.5); border-color: rgba(245, 158, 11, 0.6); }
+    .stage-card[data-status="WAITING"], .stage-card[data-status="REPAIR"] { outline-color: rgba(245, 158, 11, 0.5); border-color: rgba(245, 158, 11, 0.6); }
     .stage-card[data-status="FAILED"], .stage-card[data-status="REJECTED"] { outline-color: #f43f5e; border-color: #e11d48; }
     .stage-card[data-status="SKIPPED"], .stage-card[data-status="BLOCKED"] { border-style: dashed; border-color: #334155; opacity: 0.6; }
     .stage-card[data-status="REARMED"] { border-style: dashed; border-color: #475569; }
@@ -332,23 +334,26 @@
           </button>
         </div>
 
-        <!-- Orientation Switcher -->
-        <div class="flex items-center bg-[var(--app-muted,#1e293b)] rounded-xl p-1 border border-[var(--app-border,#334155)] text-xs">
-          <button id="orient-tb" onclick="setOrientation('TB')" class="px-2 py-1.5 rounded-lg font-medium transition bg-[var(--app-primary,#38bdf8)] text-[var(--app-primary-foreground,#0f172a)] shadow-sm" title="Vertical (Top-to-Bottom)">
-            ⬇️ Vert
+        <!-- Canvas-only Orientation & Camera Actions (hidden on non-graph tabs) -->
+        <div id="dag-header-controls" class="flex items-center gap-2 flex-wrap">
+          <!-- Orientation Switcher -->
+          <div class="flex items-center bg-[var(--app-muted,#1e293b)] rounded-xl p-1 border border-[var(--app-border,#334155)] text-xs">
+            <button id="orient-tb" onclick="setOrientation('TB')" class="px-2 py-1.5 rounded-lg font-medium transition bg-[var(--app-primary,#38bdf8)] text-[var(--app-primary-foreground,#0f172a)] shadow-sm" title="Vertical (Top-to-Bottom)">
+              ⬇️ Vert
+            </button>
+            <button id="orient-lr" onclick="setOrientation('LR')" class="px-2 py-1.5 rounded-lg font-medium transition text-[var(--app-muted-foreground,#94a3b8)] hover:text-[var(--app-foreground,#f1f5f9)]" title="Horizontal (Left-to-Right)">
+              ➡️ Horiz
+            </button>
+          </div>
+
+          <!-- Quick Camera Actions -->
+          <button onclick="focusStart()" title="Reset View to Root Stage" class="px-2.5 py-1.5 rounded-xl bg-[var(--app-muted,#1e293b)] hover:bg-[var(--app-border,#334155)] border border-[var(--app-border,#334155)] text-xs text-[var(--app-muted-foreground,#94a3b8)] hover:text-[var(--app-foreground,#f1f5f9)] transition flex items-center gap-1">
+            <span>🎯</span> Reset View
           </button>
-          <button id="orient-lr" onclick="setOrientation('LR')" class="px-2 py-1.5 rounded-lg font-medium transition text-[var(--app-muted-foreground,#94a3b8)] hover:text-[var(--app-foreground,#f1f5f9)]" title="Horizontal (Left-to-Right)">
-            ➡️ Horiz
+          <button onclick="fitView()" title="Fit Entire DAG in Viewport" class="px-2.5 py-1.5 rounded-xl bg-[var(--app-muted,#1e293b)] hover:bg-[var(--app-border,#334155)] border border-[var(--app-border,#334155)] text-xs text-[var(--app-muted-foreground,#94a3b8)] hover:text-[var(--app-foreground,#f1f5f9)] transition flex items-center gap-1">
+            <span>⛶</span> Fit All
           </button>
         </div>
-
-        <!-- Quick Camera Actions -->
-        <button onclick="focusStart()" title="Reset View to Root Stage" class="px-2.5 py-1.5 rounded-xl bg-[var(--app-muted,#1e293b)] hover:bg-[var(--app-border,#334155)] border border-[var(--app-border,#334155)] text-xs text-[var(--app-muted-foreground,#94a3b8)] hover:text-[var(--app-foreground,#f1f5f9)] transition flex items-center gap-1">
-          <span>🎯</span> Reset View
-        </button>
-        <button onclick="fitView()" title="Fit Entire DAG in Viewport" class="px-2.5 py-1.5 rounded-xl bg-[var(--app-muted,#1e293b)] hover:bg-[var(--app-border,#334155)] border border-[var(--app-border,#334155)] text-xs text-[var(--app-muted-foreground,#94a3b8)] hover:text-[var(--app-foreground,#f1f5f9)] transition flex items-center gap-1">
-          <span>⛶</span> Fit All
-        </button>
 
         <!-- Inspector Toggle Button -->
         <button id="toggle-inspector-btn" onclick="toggleInspector()" class="px-2.5 py-1.5 rounded-xl bg-[var(--app-muted,#1e293b)] hover:bg-[var(--app-border,#334155)] border border-[var(--app-border,#334155)] text-xs text-[var(--app-muted-foreground,#94a3b8)] hover:text-[var(--app-foreground,#f1f5f9)] transition flex items-center gap-1">
@@ -360,8 +365,8 @@
     <!-- Main Workspace Area -->
     <main class="flex-1 relative bg-[var(--app-card,#131b2e)] border border-[var(--app-card-border,#1e293b)] rounded-2xl shadow-xl overflow-hidden flex flex-col min-h-0">
       
-      <!-- Filter Toolbar -->
-      <div class="px-4 py-2 border-b border-[var(--app-border,#334155)] bg-[var(--app-card,#131b2e)]/95 backdrop-blur flex items-center justify-between gap-3 text-xs z-10 shrink-0">
+      <!-- Filter Toolbar (DAG Canvas only) -->
+      <div id="dag-filter-toolbar" class="px-4 py-2 border-b border-[var(--app-border,#334155)] bg-[var(--app-card,#131b2e)]/95 backdrop-blur flex items-center justify-between gap-3 text-xs z-10 shrink-0">
         <div class="flex items-center gap-2 flex-1 max-w-md">
           <svg class="w-4 h-4 text-[var(--app-muted-foreground,#94a3b8)]" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
           <input id="search-input" type="text" placeholder="Search stages or actions..." oninput="onSearch(this.value)" class="w-full bg-transparent border-none outline-none text-[var(--app-foreground,#f1f5f9)] placeholder-[var(--app-muted-foreground,#94a3b8)] focus:ring-0">
@@ -383,6 +388,12 @@
         </div>
       </div>
 
+      <!-- Upfront Declared Effects Summary Bar (hidden unless stages declare effects) -->
+      <div id="wf-effects-bar" class="hidden px-4 py-2 border-b border-[var(--app-border,#334155)] bg-slate-950/40 text-xs flex items-center gap-2 flex-wrap shrink-0">
+        <span class="font-semibold text-sky-300 shrink-0">Declared Effects:</span>
+        <div id="wf-effects-list" class="flex items-center gap-2 flex-wrap font-mono text-[11px] text-slate-300"></div>
+      </div>
+
       <!-- Workspace Body (Full Width Canvas + Overlay Drawer) -->
       <div class="flex-1 relative overflow-hidden flex min-h-0">
         
@@ -401,6 +412,7 @@
                 </marker>
               </defs>
               <g id="edges-group"></g>
+              <g id="edge-labels-group"></g>
             </svg>
 
             <!-- HTML Nodes Layer -->
@@ -494,6 +506,12 @@
               </div>
             </div>
 
+            <!-- Latest Stamp Message (surfaced above raw manifest details) -->
+            <div id="inspect-stamp-box" class="space-y-1">
+              <label class="text-[10px] font-semibold text-[var(--app-muted-foreground,#94a3b8)] uppercase tracking-wider">Latest Stamp</label>
+              <div id="inspect-stamp-msg" class="p-2.5 rounded-xl bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 whitespace-pre-wrap leading-relaxed"></div>
+            </div>
+
             <!-- Dynamic Configuration Fields -->
             <div id="inspect-action-details" class="bg-slate-950/80 p-3 rounded-xl border border-slate-800 space-y-2"></div>
 
@@ -510,12 +528,6 @@
                   <code id="inspect-condition" class="bg-slate-900 px-1.5 py-0.5 rounded text-amber-300 font-mono break-all inline-block mt-0.5"></code>
                 </div>
               </div>
-            </div>
-
-            <!-- Latest Stamp Message -->
-            <div id="inspect-stamp-box" class="space-y-1">
-              <label class="text-[10px] font-semibold text-[var(--app-muted-foreground,#94a3b8)] uppercase tracking-wider">Latest Stamp</label>
-              <div id="inspect-stamp-msg" class="p-2.5 rounded-xl bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 whitespace-pre-wrap leading-relaxed"></div>
             </div>
           </div>
         </aside>
@@ -580,11 +592,29 @@
         mcBadge.classList.remove("hidden");
       }
 
+      const effectsBar = document.getElementById("wf-effects-bar");
+      const effectsList = document.getElementById("wf-effects-list");
+      const effectStages = (WORKFLOW_DATA.stages || []).filter(
+        s => Array.isArray(s.effects) && s.effects.length > 0
+      );
+      if (effectsBar && effectsList && effectStages.length > 0) {
+        effectsList.innerHTML = effectStages
+          .map(
+            s =>
+              `<span class="px-2 py-0.5 rounded bg-slate-800 border border-slate-700">${escapeHtml(s.name)}: ${escapeHtml(s.effects.join(", "))}</span>`
+          )
+          .join("");
+        effectsBar.classList.remove("hidden");
+      }
+
       const badge = document.getElementById("wf-status-badge");
+      const stageStamps = (PASSPORT_DATA && PASSPORT_DATA.stamps || []).filter(
+        s => getDisplayStatus(s) !== "PROGRAM_CHANGED"
+      );
       const runState = PASSPORT_DATA && (
         PASSPORT_DATA.run_state ||
-        (PASSPORT_DATA.stamps && PASSPORT_DATA.stamps.length > 0
-          ? PASSPORT_DATA.stamps[PASSPORT_DATA.stamps.length - 1].status
+        (stageStamps.length > 0
+          ? getDisplayStatus(stageStamps[stageStamps.length - 1])
           : "")
       );
       if (runState) {
@@ -596,6 +626,11 @@
 
     function setTab(tab) {
       const tabs = ['graph', 'timeline', 'payload', 'raw'];
+      const isGraph = tab === 'graph';
+      const headerControls = document.getElementById('dag-header-controls');
+      if (headerControls) headerControls.classList.toggle('hidden', !isGraph);
+      const filterToolbar = document.getElementById('dag-filter-toolbar');
+      if (filterToolbar) filterToolbar.classList.toggle('hidden', !isGraph);
       tabs.forEach(t => {
         const btn = document.getElementById('tab-' + t);
         const view = document.getElementById('view-' + t);
@@ -669,16 +704,22 @@
       ["COMPLETED", "DONE"],
       ["PENDING", "STARTED"],
       ["REARMED", "RE-ARMED"],
+      ["REPAIR", "REPAIR"],
+      ["PROGRAM_CHANGED", "PROGRAM CHANGED"],
     ]);
 
     const INSPECTOR_STATUS_LABELS = new Map([
       ["REARMED", "RE-ARMED"],
+      ["REPAIR", "REPAIR QUEUED"],
+      ["PROGRAM_CHANGED", "PROGRAM CHANGED"],
     ]);
 
     const TIMELINE_FALLBACKS = new Map([
       ["COMPLETED", "Executed successfully."],
       ["PENDING", "Started."],
       ["REARMED", "Re-armed for resume."],
+      ["REPAIR", "Queued for automatic subagent repair."],
+      ["PROGRAM_CHANGED", "Program source changed since last checkpoint."],
       ["DISPATCHED", "Dispatched to external subagent runner."],
       ["PAUSED", "Paused."],
       ["WAITING", "Polling yielded."],
@@ -691,11 +732,17 @@
     function getDisplayStatus(stamp) {
       if (!stamp) return "";
       const st = stamp.status || "";
+      const reason = stamp.reason || "";
+      if (reason === "PROGRAM_CHANGED" || st === "PROGRAM_CHANGED") {
+        return "PROGRAM_CHANGED";
+      }
       if (st === "PENDING") {
-        const reason = stamp.reason || "";
         const msg = stamp.message || "";
         if (reason === "SUBAGENT_DISPATCH") {
           return "DISPATCHED";
+        }
+        if (reason === "SUBAGENT_REPAIR") {
+          return "REPAIR";
         }
         if (
           reason === "REARMED" ||
@@ -781,8 +828,10 @@
 
       const nodesContainer = document.getElementById("dag-nodes-container");
       const edgesGroup = document.getElementById("edges-group");
+      const edgeLabelsGroup = document.getElementById("edge-labels-group");
       nodesContainer.innerHTML = "";
       edgesGroup.innerHTML = "";
+      edgeLabelsGroup.innerHTML = "";
 
       // Draw SVG Edges
       stages.forEach(stage => {
@@ -855,23 +904,41 @@
         });
 
         if (stage.run_if && parentCount > 0) {
-          const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
-          text.dataset.runIfTarget = stage.name;
+          const rawCond = String(stage.run_if);
+          const shortCond = rawCond.length > 34 ? `${rawCond.slice(0, 31)}...` : rawCond;
+          const labelText = `if: ${shortCond}`;
+          const pillW = Math.min(252, Math.max(48, Math.round(labelText.length * 6.2 + 14)));
+          const pillH = 16;
+          const labelGroup = document.createElementNS("http://www.w3.org/2000/svg", "g");
+          labelGroup.dataset.runIfTarget = stage.name;
+          labelGroup.setAttribute("pointer-events", "auto");
           const labelX = layoutOrientation === 'TB' ? targetPos.x + nodeWidth / 2 : targetPos.x + 8;
-          const labelY = layoutOrientation === 'TB' ? targetPos.y - 12 : targetPos.y - 8;
-          text.setAttribute("x", labelX);
-          text.setAttribute("y", labelY);
-          text.setAttribute("fill", "#f59e0b");
+          const pillCenterY = layoutOrientation === 'TB' ? targetPos.y - 31 : targetPos.y - 12;
+          const rectX = layoutOrientation === 'TB' ? labelX - pillW / 2 : labelX - 6;
+          const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+          rect.setAttribute("x", String(rectX));
+          rect.setAttribute("y", String(pillCenterY - pillH / 2));
+          rect.setAttribute("width", String(pillW));
+          rect.setAttribute("height", String(pillH));
+          rect.setAttribute("rx", "4");
+          rect.setAttribute("fill", "#0b0f19");
+          rect.setAttribute("fill-opacity", "0.94");
+          rect.setAttribute("stroke", "rgba(245, 158, 11, 0.45)");
+          rect.setAttribute("stroke-width", "1");
+          const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
+          text.setAttribute("x", String(labelX));
+          text.setAttribute("y", String(pillCenterY + 3.5));
+          text.setAttribute("fill", "#fbbf24");
           text.setAttribute("font-size", "10");
           text.setAttribute("font-family", "monospace");
           text.setAttribute("text-anchor", layoutOrientation === 'TB' ? "middle" : "start");
-          const rawCond = String(stage.run_if);
-          const shortCond = rawCond.length > 34 ? `${rawCond.slice(0, 31)}...` : rawCond;
-          text.textContent = `if: ${shortCond}`;
+          text.textContent = labelText;
           const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
           title.textContent = `if: ${rawCond}`;
-          text.appendChild(title);
-          edgesGroup.appendChild(text);
+          labelGroup.appendChild(title);
+          labelGroup.appendChild(rect);
+          labelGroup.appendChild(text);
+          edgeLabelsGroup.appendChild(labelGroup);
         }
       });
 
@@ -1017,6 +1084,7 @@
           ${sa.prompt ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">Prompt:</span> <div class="bg-slate-900 p-2 rounded text-violet-200 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(sa.prompt)}</div></div>` : ''}
           ${filesList.length ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">Context Files:</span> <div class="bg-slate-900 p-2 rounded text-violet-300 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(filesList.join('\n'))}</div></div>` : ''}
           <div class="mt-1.5"><span class="text-slate-400">Toolset / Config:</span> <span class="font-mono text-slate-300">${escapeHtml(tsLabel)}${sa.subagent_type ? ` / type=${escapeHtml(sa.subagent_type)}` : ''} / workspace=${escapeHtml(wsLabel)}${sa.model ? ` / model=${escapeHtml(sa.model)}` : ''}${sa.role ? ` / role=${escapeHtml(sa.role)}` : ''}${sa.inherit_context ? ' / inherit_context=true' : ''}</span></div>
+          ${sa.max_repairs ? `<div class="mt-1.5"><span class="text-slate-400">Max Repairs:</span> <span class="font-mono text-amber-300">${escapeHtml(sa.max_repairs)}</span></div>` : ''}
           <div class="mt-1.5"><span class="text-slate-400">Output Namespace:</span> <span class="font-mono text-sky-300">payload.outputs.${escapeHtml(stage.name)}</span></div>
           ${sa.json_schema ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">Output Schema:</span> <pre class="bg-slate-900 p-2 rounded text-[10px] text-sky-200 font-mono mt-1 overflow-x-auto leading-relaxed">${escapeHtml(formatSchemaJson(sa.json_schema))}</pre></div>` : ''}
         `;
@@ -1090,6 +1158,34 @@
         `;
       }
 
+      if (stage.post_condition) {
+        detailsHtml += `
+          <div class="mt-2 pt-2 border-t border-slate-800">
+            <span class="text-slate-400 font-semibold">Post-Condition:</span>
+            <code class="block bg-slate-900 p-2 rounded text-[10px] text-amber-300 font-mono mt-1 overflow-x-auto">${escapeHtml(stage.post_condition)}</code>
+          </div>
+        `;
+      }
+
+      const stageProtected = [
+        ...(stage.subagent_action && Array.isArray(WORKFLOW_DATA.protected_paths) ? WORKFLOW_DATA.protected_paths : []),
+        ...(Array.isArray(stage.protected_paths) ? stage.protected_paths : []),
+      ];
+      const uniqueProtected = [
+        ...new Set(stageProtected.map(p => String(p).trim()).filter(Boolean)),
+      ];
+      if (uniqueProtected.length > 0) {
+        detailsHtml += `
+          <div class="mt-1.5"><span class="text-slate-400 font-semibold">Protected Paths:</span> <span class="font-mono text-amber-300">${escapeHtml(uniqueProtected.join(", "))}</span></div>
+        `;
+      }
+
+      if (Array.isArray(stage.effects) && stage.effects.length > 0) {
+        detailsHtml += `
+          <div class="mt-1.5"><span class="text-slate-400 font-semibold">Declared Effects:</span> <span class="font-mono text-sky-300">${escapeHtml(stage.effects.join(", "))}</span></div>
+        `;
+      }
+
       document.getElementById("inspect-type-icon").textContent = icon;
       document.getElementById("inspect-kind").textContent = kind;
       document.getElementById("inspect-action-details").innerHTML = detailsHtml;
@@ -1115,7 +1211,13 @@
         const sLabel = INSPECTOR_STATUS_LABELS.get(sDisplay) || sDisplay || "UNKNOWN";
         let stampText = `[${s.timestamp || "N/A"}] Status: ${sLabel}\n${s.message || "No execution message."}`;
         if (s.instructions) {
-          stampText += `\n\nEvaluated Instructions:\n${s.instructions}`;
+          const instrLabel =
+            sDisplay === "REPAIR"
+              ? "Repair Feedback"
+              : sDisplay === "WAITING"
+                ? "Waiting Instructions"
+                : "Evaluated Instructions";
+          stampText += `\n\n${instrLabel}:\n${s.instructions}`;
         }
         if (s.resume_command) {
           stampText += `\n\nResume with:\n${s.resume_command}`;
@@ -1156,11 +1258,15 @@
         const safeStatus = escapeHtml(displayStatus);
         const statusLabel = CARD_BADGE_LABELS.get(displayStatus) || safeStatus || "PENDING";
         const tsMs = stamp.timestamp ? Date.parse(stamp.timestamp) : NaN;
+        const rawReason = stamp.reason || "";
+        const isExecPending =
+          displayStatus === "PENDING" &&
+          (!rawReason || rawReason === "REASON_UNSPECIFIED" || rawReason === 0);
         let durationSuffix = "";
-        if ((displayStatus === "PENDING" || displayStatus === "DISPATCHED") && !Number.isNaN(tsMs)) {
+        if ((isExecPending || displayStatus === "DISPATCHED") && !Number.isNaN(tsMs)) {
           lastStartMs.set(stamp.stage_name, tsMs);
         } else if (
-          ["COMPLETED", "FAILED", "REJECTED", "PAUSED", "WAITING"].includes(displayStatus) &&
+          ["COMPLETED", "FAILED", "REJECTED", "PAUSED", "WAITING", "REPAIR"].includes(displayStatus) &&
           !Number.isNaN(tsMs) &&
           lastStartMs.has(stamp.stage_name)
         ) {
@@ -1195,7 +1301,7 @@
           <div class="flex-1 bg-[var(--app-card,#131b2e)] border border-[var(--app-border,#334155)] rounded-2xl p-3.5 shadow-sm">
             <div class="flex items-center justify-between gap-2 flex-wrap">
               <div class="flex items-center gap-2 flex-wrap">
-                <span class="font-bold text-xs text-[var(--app-foreground,#f1f5f9)] font-mono">${escapeHtml(stamp.stage_name)}</span>
+                <span class="font-bold text-xs text-[var(--app-foreground,#f1f5f9)] font-mono">${escapeHtml(stamp.stage_name === "__program__" ? "workflow" : stamp.stage_name)}</span>
                 <span class="status-badge text-[9px] px-1.5 py-0.5 rounded font-mono" data-status="${safeStatus}">${statusLabel}</span>
               </div>
               <span class="text-[10px] font-mono text-[var(--app-muted-foreground,#94a3b8)]">${escapeHtml(stamp.timestamp || "")}${escapeHtml(durationSuffix)}</span>
@@ -1404,7 +1510,7 @@
         el.style.display = show ? "" : "none";
         if (show) visibleEdgeTargets.add(el.dataset.target);
       });
-      document.querySelectorAll("#edges-group [data-run-if-target]").forEach(el => {
+      document.querySelectorAll("#edge-labels-group [data-run-if-target]").forEach(el => {
         const show = visibleEdgeTargets.has(el.dataset.runIfTarget);
         el.style.display = show ? "" : "none";
       });

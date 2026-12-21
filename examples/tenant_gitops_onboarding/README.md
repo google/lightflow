@@ -3,8 +3,9 @@
 A **22-stage, 4-phase, multi-branch** reference workflow that models how a
 cloud-native platform engineering team provisions an isolated Kubernetes tenant
 environment end-to-end across **Change Advisory Governance**, **IdP + SCIM 2.0
-Group Push**, **Cloud IAM OIDC Workload Identity**, **Parallel Storage &
-Compliance-Tiered KMS Encryption**, and **Two-Phase GitOps PR + ArgoCD Sync**.
+Group Push**, **Cloud IAM OIDC Workload Identity**, **Independent Storage &
+Compliance-Tiered KMS Encryption Diamond**, and **Two-Phase GitOps PR + ArgoCD
+Sync**.
 
 Every external API, GitOps repository, and cloud control plane is **100% mocked
 in a local temporary directory** (`control_plane_state.json` + rendered GitOps
@@ -15,11 +16,14 @@ zero credentials or network calls.
 
 ## Why This Example Exists
 
-While `examples/hn_digest` (3 stages) and `examples/pypi_upgrade_guard` (4
+While `examples/hn_digest` (3 stages) and `examples/pypi_upgrade_guard` (3
 stages) introduce single-gate approvals and compensating rollbacks on small
 linear pipelines, real-world platform orchestration graphs combine **multiple
-branching topologies, conditional human-in-the-loop escalations, parallel
-diamond fan-out/fan-in, and stateful polling loops** in a single workflow.
+branching topologies, conditional human-in-the-loop escalations, diamond
+fan-out/fan-in branches, and stateful polling loops** in a single workflow.
+*(This manifest runs sequentially with default `max_concurrency: 1`; see
+`examples/parallel_release_checks` for concurrent multi-branch execution with
+`max_concurrency > 1`.)*
 
 `tenant_gitops_onboarding` showcases **every advanced Lightflow primitive**
 using strict stage-scoped output isolation (`payload.outputs.<stage>.<key>`):
@@ -55,10 +59,12 @@ using strict stage-scoped output isolation (`payload.outputs.<stage>.<key>`):
         compound `run_if` guard to converge both the automated `'SUCCESS'` path
         and the approved `'QUOTA_EXCEEDED'` path (while cascading `SKIPPED` if
         Gate #2 is rejected).
-3.  **Branching Pattern #3 — Concurrent Backing-Resource Diamond +
+3.  **Branching Pattern #3 — Independent Backing-Resource Diamond +
     Compliance-Tier KMS Branch (Phase 3)**:
-    -   Once `wait_iam_role_ready` completes, the DAG fans out into **three
-        concurrent children**:
+    -   Once `wait_iam_role_ready` completes, the DAG fans out topologically
+        into **three independent branches** (executed sequentially under default
+        `max_concurrency: 1`; see `examples/parallel_release_checks` for
+        concurrent execution):
         -   **Track A (Storage + Vault with Retry & Rollback)**:
             `provision_external_resources` provisions the Terraform state bucket
             (`s3://platform-tfstate-<alias>`) and Vault KV mount
@@ -115,7 +121,7 @@ flowchart TD
     S11 -->|"trigger_rule: ALL_DONE"| S12(["12. wait_iam_role_ready (Poll OIDC IAM)"])
   end
 
-  subgraph P3["Phase 3: Parallel Backing-Resource Diamond + KMS Branch (4 stages)"]
+  subgraph P3["Phase 3: Independent Backing-Resource Diamond + KMS Branch (4 stages)"]
     S12 --> S13["13. provision_external_resources (Retry + Rollback)"]
     S12 -->|"compliance_tier == 'pci'"| S14["14. provision_dedicated_kms_key"]
     S12 -->|"compliance_tier != 'pci'"| S15["15. apply_shared_kms_policy"]
@@ -151,8 +157,7 @@ lightflow dry_run --lightflow=examples/tenant_gitops_onboarding/lightflow.yaml
 lightflow start \
   --lightflow=examples/tenant_gitops_onboarding/lightflow.yaml \
   --log_id=tenant_pci_demo \
-  --payload='{"alias": "payments-eu", "compliance_tier": "pci", "require_manual_quota_override": true}' \
-  --force
+  --payload='{"alias": "payments-eu", "compliance_tier": "pci", "require_manual_quota_override": true}'
 
 # Step 2: Approve Gate #1 - runs Phase 1 & Phase 2, then pauses at Gate #2 (prompt_iam_quota_override)
 lightflow resume \
@@ -160,7 +165,7 @@ lightflow resume \
   --stage=verify_spec \
   --resolution=APPROVE
 
-# Step 3: Approve Gate #2 - provisions dedicated PCI KMS key in parallel with S3/Vault,
+# Step 3: Approve Gate #2 - provisions dedicated PCI KMS key alongside S3/Vault,
 #         checkpoints the catalog, merges GitOps PRs #101 & #102, and syncs ArgoCD
 lightflow resume \
   --log_id=tenant_pci_demo \
@@ -174,13 +179,12 @@ lightflow resume \
 ```bash
 # Starts with compliance_tier="standard" and automated IAM creation (iam_status="SUCCESS").
 # Skips Gate #2 (prompt_iam_quota_override), skips provision_dedicated_kms_key,
-# executes apply_shared_kms_policy in parallel with provision_external_resources,
+# runs apply_shared_kms_policy alongside provision_external_resources,
 # and joins at checkpoint_catalog.
 lightflow start \
   --lightflow=examples/tenant_gitops_onboarding/lightflow.yaml \
   --log_id=tenant_std_demo \
-  --payload='{"alias": "analytics-us", "compliance_tier": "standard"}' \
-  --force
+  --payload='{"alias": "analytics-us", "compliance_tier": "standard"}'
 
 lightflow resume \
   --log_id=tenant_std_demo \
@@ -195,8 +199,7 @@ lightflow resume \
 lightflow start \
   --lightflow=examples/tenant_gitops_onboarding/lightflow.yaml \
   --log_id=tenant_rollback_demo \
-  --payload='{"alias": "payments-eu", "simulate_artifact_failure": true}' \
-  --force
+  --payload='{"alias": "payments-eu", "simulate_artifact_failure": true}'
 
 # Approving Gate #1 runs through Phase 2, retries provision_external_resources twice,
 # runs rollback_external_resources to clean up partial artifacts, and stops before Phase 4
@@ -205,7 +208,7 @@ lightflow resume \
   --stage=verify_spec \
   --resolution=APPROVE
 
-# Surgically resume ONLY from provision_external_resources - Phases 1-2 and the parallel
+# Surgically resume ONLY from provision_external_resources - Phases 1-2 and the sibling
 # KMS key stage remain COMPLETED and are not re-executed!
 lightflow resume \
   --log_id=tenant_rollback_demo \
@@ -220,8 +223,7 @@ lightflow resume \
 lightflow start \
   --lightflow=examples/tenant_gitops_onboarding/lightflow.yaml \
   --log_id=tenant_non_admin_demo \
-  --payload='{"alias": "payments-eu", "simulate_non_admin": true}' \
-  --force
+  --payload='{"alias": "payments-eu", "simulate_non_admin": true}'
 
 lightflow resume \
   --log_id=tenant_non_admin_demo \

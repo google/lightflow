@@ -49,7 +49,7 @@ def _resolve_requirements_path(raw_path: str) -> str:
   """Resolves a requirements path, mapping `/tmp/` to tempdir on Windows."""
   if os.name == "nt" and raw_path.startswith("/tmp/"):
     raw_path = os.path.join(
-        tempfile.gettempdir(), raw_path.removeprefix("/tmp/")
+        tempfile.gettempdir(), raw_path.removeprefix("/tmp/").lstrip("/\\")
     )
   return os.path.abspath(raw_path)
 

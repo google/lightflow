@@ -1,4 +1,4 @@
-# Example 3: PyPI Dependency Audit, Approval & Automatic Rollback (`pypi_upgrade_guard`)
+# PyPI Dependency Audit, Approval & Automatic Rollback (`pypi_upgrade_guard`)
 
 Demonstrates a live `python_action` $\rightarrow$ `operator_action`
 $\rightarrow$ `python_action` + **`rollback_action`** pipeline using the

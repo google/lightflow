@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from typing import Any
 import urllib.error
 import urllib.request
@@ -123,6 +124,15 @@ def fetch_top_stories(
   )
 
 
+def _resolve_output_path(raw_path: str) -> str:
+  """Resolves an output path, mapping `/tmp/` to tempdir on Windows."""
+  if os.name == "nt" and raw_path.startswith("/tmp/"):
+    raw_path = os.path.join(
+        tempfile.gettempdir(), raw_path.removeprefix("/tmp/").lstrip("/\\")
+    )
+  return os.path.abspath(raw_path)
+
+
 def publish_digest(
     payload: dict[str, Any],
     default_output: str = "/tmp/hn_digest.md",
@@ -140,7 +150,7 @@ def publish_digest(
       outputs.get("editorial_gate") or payload.get("editorial") or payload
   )
   editor_note = str(editorial.get("editor_note", "")).strip()
-  output_path = os.path.abspath(
+  output_path = _resolve_output_path(
       str(editorial.get("output_path") or default_output)
   )
 

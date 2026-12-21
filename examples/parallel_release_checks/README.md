@@ -1,4 +1,4 @@
-# Example 8: Parallel Release Checks (`parallel_release_checks`)
+# Parallel Release Checks (`parallel_release_checks`)
 
 Demonstrates **bounded local DAG parallelism (`max_concurrency: 3`)**,
 collision-free output namespacing under `strict_expressions: true`,
@@ -41,7 +41,7 @@ lightflow start --lightflow=examples/parallel_release_checks --log_id=rel_seq --
 lightflow resume --log_id=rel_seq --stage=release_gate --resolution=APPROVE
 
 # 5. Inspect the interactive DAG & timeline HTML visualizer
-lightflow visualize --log_id=rel_par --output=/tmp/parallel_viz.html
+lightflow visualize --log_id=rel_par --output=parallel_viz.html
 
 # 6. Clean up saved state
 lightflow cleanup --log_id=rel_par
