@@ -8077,7 +8077,7 @@ stages:
           f"""
 name: cl3_oss_overlap_{tag}
 protected_paths:
-  - "{bad_path}"
+  - {json.dumps(bad_path)}
 stages:
   - name: audit
     subagent_action:
