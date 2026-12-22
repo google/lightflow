@@ -59,14 +59,9 @@ except ImportError:
 # pylint: disable=protected-access
 EngineError = cel_lite.EngineError
 StageTimeoutError = cel_lite.StageTimeoutError
-_POLL_HEARTBEAT_INTERVAL_SECONDS = polling_lib._POLL_HEARTBEAT_INTERVAL_SECONDS
-_SUBAGENT_OUTPUT_PREVIEW_MAX_CHARS = (
-    subagent_lifecycle_lib._SUBAGENT_OUTPUT_PREVIEW_MAX_CHARS
-)
 _format_subagent_output_preview = (
     subagent_lifecycle_lib._format_subagent_output_preview
 )
-_format_poll_elapsed = polling_lib._format_poll_elapsed
 poll_tick_budget = polling_lib.poll_tick_budget
 
 
@@ -128,6 +123,8 @@ is_subagent_repair_exhausted_stamp = (
 is_protected_path_failure_stamp = payload_lib.is_protected_path_failure_stamp
 cel_stage_status_from_stamp = payload_lib.cel_stage_status_from_stamp
 is_program_changed_stamp = payload_lib.is_program_changed_stamp
+latest_stamps_by_stage = payload_lib.latest_stamps_by_stage
+trailing_dispatch_ids = payload_lib.trailing_dispatch_ids
 subagent_repair_attempts_used = payload_lib.subagent_repair_attempts_used
 latest_subagent_repair_feedback = payload_lib.latest_subagent_repair_feedback
 top_level_key_provenance = payload_lib.top_level_key_provenance
@@ -165,6 +162,7 @@ collect_static_secret_values = compiler_lib.collect_static_secret_values
 expand_loops = expander.expand_loops
 LoopCollectorSpec = expander.LoopCollectorSpec
 LoopMetadata = expander.LoopMetadata
+collect_loop_iteration_snapshots = expander.collect_loop_iteration_snapshots
 PROGRAM_AUDIT_STAGE = integrity.PROGRAM_AUDIT_STAGE
 compute_program_digests = integrity.compute_program_digests
 diff_program_digests = integrity.diff_program_digests
@@ -280,13 +278,10 @@ def check_loop_manifest_compatibility(
   ):
     return
   check_shrunk_loop_orphans(loop_metadata, passport, loop_name=loop_name)
-  latest_status: dict[str, int] = {}
-  latest_stamp: dict[str, schema.Stamp] = {}
-  for stamp in passport.stamps:
-    if is_program_changed_stamp(stamp):
-      continue
-    latest_status[stamp.stage_name] = stamp.status
-    latest_stamp[stamp.stage_name] = stamp
+  latest_stamp = latest_stamps_by_stage(passport.stamps)
+  latest_status: dict[str, int] = {
+      name: st.status for name, st in latest_stamp.items()
+  }
   if loop_name is not None:
     spec_only = loop_metadata.get_collector(loop_name)
     targets = [(loop_name, spec_only)] if spec_only is not None else []
@@ -881,14 +876,17 @@ class LightflowEngine(
     secret_keys = self.workflow.secret_keys
 
     def _redact_pc(text: str) -> str:
-      merged_extra = (*self._static_secret_values, *extra_secret_values)
-      if not secret_keys and not merged_extra:
+      if (
+          not secret_keys
+          and not self._static_secret_values
+          and not extra_secret_values
+      ):
         return text
-      return redact_text_multi(
+      return self.redact_text(
           text,
-          (payload_view, *extra_redaction_payloads),
-          secret_keys,
-          extra_secret_values=merged_extra,
+          payload_view,
+          *extra_redaction_payloads,
+          extra_secret_values=extra_secret_values,
       )
 
     try:
@@ -925,6 +923,7 @@ class LightflowEngine(
       *,
       outputs_only: Optional[bool] = None,
       redact_base: bool = False,
+      extra_secret_values: Collection[str] = (),
       stage_statuses: Optional[Mapping[str, str]] = None,
   ) -> None:
     """Evaluates `stage.post_condition` on a tentative copy with `stage_output`."""
@@ -937,11 +936,13 @@ class LightflowEngine(
         stage_output,
         outputs_only=outputs_only,
         redact_base=redact_base,
+        extra_secret_values=extra_secret_values,
     )
     self.evaluate_stage_post_condition(
         stage_name,
         scoped_view,
         extra_redaction_payloads=(base_payload, tentative),
+        extra_secret_values=extra_secret_values,
         stage_statuses=stage_statuses,
     )
 
@@ -1167,11 +1168,10 @@ class LightflowEngine(
     if not stage.run_after:
       return True, schema.StampStatus.PENDING, ""
 
-    latest_status = {}
-    for stamp in passport.stamps:
-      if is_program_changed_stamp(stamp):
-        continue
-      latest_status[stamp.stage_name] = stamp.status
+    latest_status = {
+        name: stamp.status
+        for name, stamp in latest_stamps_by_stage(passport.stamps).items()
+    }
 
     completed_count = 0
     failed_count = 0
@@ -1261,8 +1261,6 @@ class LightflowEngine(
         f"Failed: Unknown trigger rule '{rule}'.",
     )
 
-  _evaluate_trigger_rule = evaluate_trigger_rule
-
   def run_rollback_if_defined(
       self,
       stage_name: str,
@@ -1320,13 +1318,11 @@ class LightflowEngine(
             for d in (tentative_stage_output, rollback_payload)
             if isinstance(d, dict)
         )
-        rb_sources = (*extra_rb_sources, payload_dict)
-        note = redact_text_multi(
+        note = self.redact_text(
             note,
-            rb_sources,
-            self.workflow.secret_keys,
+            *extra_rb_sources,
+            payload_dict,
             stage_outputs=extra_outputs,
-            extra_secret_values=self._static_secret_values,
         )
       failed_stamp.message += note
     if pending_notifications is None:
@@ -1351,11 +1347,10 @@ class LightflowEngine(
     outcome_notifications: list[tuple[str, str]] = []
     redaction_sources = (payload_dict, *extra_redaction_payloads)
     merged_extra_secrets = (*self._static_secret_values, *extra_secret_values)
-    redacted_fail_msg = redact_text_multi(
+    redacted_fail_msg = self.redact_text(
         fail_msg,
-        redaction_sources,
-        self.workflow.secret_keys,
-        extra_secret_values=merged_extra_secrets,
+        *redaction_sources,
+        extra_secret_values=extra_secret_values,
     )
     self._announce_failure(
         stage_name,
@@ -1377,12 +1372,11 @@ class LightflowEngine(
       rb_payload, rb_note = None, ""
     if self.workflow.secret_keys or merged_extra_secrets:
       rb_outputs = (rb_payload,) if isinstance(rb_payload, dict) else ()
-      stored_msg = redacted_fail_msg + redact_text_multi(
+      stored_msg = redacted_fail_msg + self.redact_text(
           rb_note,
-          redaction_sources,
-          self.workflow.secret_keys,
+          *redaction_sources,
           stage_outputs=rb_outputs,
-          extra_secret_values=merged_extra_secrets,
+          extra_secret_values=extra_secret_values,
       )
     else:
       stored_msg = fail_msg + rb_note
@@ -1501,14 +1495,13 @@ class LightflowEngine(
         if (
             self.workflow.secret_keys or self._static_secret_values
         ) and message:
-          message = redact_text_multi(
+          message = self.redact_text(
               message,
-              (input_snapshot, *retry_secret_snapshots),
-              self.workflow.secret_keys,
+              input_snapshot,
+              *retry_secret_snapshots,
               stage_outputs=(
                   (new_payload,) if isinstance(new_payload, dict) else ()
               ),
-              extra_secret_values=self._static_secret_values,
           )
         if attempts > 1:
           completed_msg = (
@@ -1553,11 +1546,8 @@ class LightflowEngine(
                   cancel_event=cancel_event,
                   extra_redaction_payloads=tuple(retry_secret_snapshots),
               )
-            shown_timeout = redact_text_multi(
-                str(e),
-                (input_snapshot, *retry_secret_snapshots),
-                self.workflow.secret_keys,
-                extra_secret_values=self._static_secret_values,
+            shown_timeout = self.redact_text(
+                str(e), input_snapshot, *retry_secret_snapshots
             )
             notifications.safe_print(
                 f"  Attempt {attempts} timed out for stage '{stage_name}':"
@@ -1725,6 +1715,64 @@ class LightflowEngine(
         + GATE_FOOTER
     )
 
+  def _eval_loop_until_bool(
+      self,
+      stage_name: str,
+      loop_name: str,
+      raw_until: str,
+      until_expr: str,
+      iteration: int,
+      passport: schema.Passport,
+      payload_dict: dict[str, Any],
+      run_if_view: dict[str, Any],
+      ancestor_statuses: Mapping[str, str],
+      *,
+      clear_protected_snapshot: bool = False,
+      pending_notifications: Optional[list[tuple[str, str]]] = None,
+  ) -> Optional[bool]:
+    """Evaluates loop `until` as bool; stamps FAILED and returns None."""
+    try:
+      until_val = evaluate_cel(
+          until_expr,
+          run_if_view,
+          strict=self._strict_expressions,
+          stage_statuses=ancestor_statuses,
+      )
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      if (
+          clear_protected_snapshot
+          and stage_name in passport.protected_path_snapshots
+      ):
+        del passport.protected_path_snapshots[stage_name]
+      failed_stamp = add_stamp(passport, stage_name, _FAILED)
+      failed_stamp.message = self._redact(
+          f"Loop '{loop_name}' until evaluation failed after iteration"
+          f" {iteration}: {e}\n{traceback.format_exc()}",
+          payload_dict,
+      )
+      self._announce_failure(
+          stage_name, failed_stamp.message, pending_notifications
+      )
+      return None
+    if not isinstance(until_val, bool):
+      if (
+          clear_protected_snapshot
+          and stage_name in passport.protected_path_snapshots
+      ):
+        del passport.protected_path_snapshots[stage_name]
+      failed_stamp = add_stamp(passport, stage_name, _FAILED)
+      failed_stamp.message = self._redact(
+          f"Loop '{loop_name}' until expression '{raw_until}'"
+          f" (after iteration {iteration}) must evaluate to a boolean, got"
+          f" {type(until_val).__name__} ({until_val!r}).",
+          payload_dict,
+      )
+      self._announce_failure(
+          stage_name, failed_stamp.message, pending_notifications
+      )
+      return None
+    return until_val
+
   def _check_loop_until_guard(
       self,
       stage_name: str,
@@ -1752,46 +1800,20 @@ class LightflowEngine(
       return True
     if not any(ancestor_statuses.get(s) == "COMPLETED" for s in prev_stages):
       return True
-    prev_until_expr = guard_spec.until_for_iteration(prev_iter)
-    try:
-      until_val = evaluate_cel(
-          prev_until_expr,
-          run_if_view,
-          strict=self._strict_expressions,
-          stage_statuses=ancestor_statuses,
-      )
-    except Exception as e:  # pylint: disable=broad-exception-caught
-      if stage_name in passport.protected_path_snapshots:
-        del passport.protected_path_snapshots[stage_name]
-      failed_stamp = add_stamp(passport, stage_name, _FAILED)
-      failed_stamp.message = self._redact(
-          f"Loop '{guard_loop_name}' until evaluation failed after iteration"
-          f" {prev_iter}: {e}\n{traceback.format_exc()}",
-          payload_dict,
-      )
-      self._announce_failure(
-          stage_name,
-          failed_stamp.message,
-          pending_notifications,
-      )
-      return False
-    if not isinstance(until_val, bool):
-      if stage_name in passport.protected_path_snapshots:
-        del passport.protected_path_snapshots[stage_name]
-      failed_stamp = add_stamp(passport, stage_name, _FAILED)
-      failed_stamp.message = self._redact(
-          f"Loop '{guard_loop_name}' until expression '{guard_spec.raw_until}'"
-          f" (after iteration {prev_iter}) must evaluate to a boolean, got"
-          f" {type(until_val).__name__} ({until_val!r}).",
-          payload_dict,
-      )
-      self._announce_failure(
-          stage_name,
-          failed_stamp.message,
-          pending_notifications,
-      )
-      return False
-    return True
+    until_val = self._eval_loop_until_bool(
+        stage_name,
+        guard_loop_name,
+        guard_spec.raw_until,
+        guard_spec.until_for_iteration(prev_iter),
+        prev_iter,
+        passport,
+        payload_dict,
+        run_if_view,
+        ancestor_statuses,
+        clear_protected_snapshot=True,
+        pending_notifications=pending_notifications,
+    )
+    return until_val is not None
 
   def _execute_loop_collector_stage(
       self,
@@ -1822,33 +1844,15 @@ class LightflowEngine(
       )
       raise
 
-    latest_stamps: dict[str, schema.Stamp] = {}
-    for st in passport.stamps:
-      if is_program_changed_stamp(st):
-        continue
-      latest_stamps[st.stage_name] = st
-
+    latest_stamps = latest_stamps_by_stage(passport.stamps)
+    completed_stages = {
+        name for name, st in latest_stamps.items() if st.status == _COMPLETED
+    }
     outputs_ns = payload_dict.get(STAGE_OUTPUTS_KEY)
     outputs_map = outputs_ns if isinstance(outputs_ns, dict) else {}
-    executed_iters: list[int] = []
-    iter_snapshots: list[dict[str, Any]] = []
-    for k in range(1, spec.max_iterations + 1):
-      iter_had_completed = False
-      snap: dict[str, Any] = {}
-      for inner_name in spec.body_stage_names:
-        exp_name = spec.expanded_stage_name(k, inner_name)
-        st = latest_stamps.get(exp_name)
-        if st is not None and st.status == _COMPLETED:
-          iter_had_completed = True
-          raw_out = outputs_map.get(exp_name)
-          snap[inner_name] = (
-              copy.deepcopy(raw_out) if isinstance(raw_out, dict) else {}
-          )
-        else:
-          snap[inner_name] = None
-      if iter_had_completed:
-        executed_iters.append(k)
-        iter_snapshots.append(snap)
+    executed_iters, iter_snapshots, _ = collect_loop_iteration_snapshots(
+        spec, completed_stages, outputs_map
+    )
 
     iterations_run = len(executed_iters)
     if iterations_run == 0:
@@ -1857,40 +1861,19 @@ class LightflowEngine(
     else:
       last_k = executed_iters[-1]
       last_snap = iter_snapshots[-1]
-      last_until_expr = spec.until_for_iteration(last_k)
-      try:
-        until_val = evaluate_cel(
-            last_until_expr,
-            run_if_view,
-            strict=self._strict_expressions,
-            stage_statuses=ancestor_statuses,
-        )
-      except Exception as e:  # pylint: disable=broad-exception-caught
-        failed_stamp = add_stamp(passport, stage_name, _FAILED)
-        failed_stamp.message = self._redact(
-            f"Loop '{stage_name}' until evaluation failed after iteration"
-            f" {last_k}: {e}\n{traceback.format_exc()}",
-            payload_dict,
-        )
-        self._announce_failure(
-            stage_name,
-            failed_stamp.message,
-            pending_notifications,
-        )
-        return
-      if not isinstance(until_val, bool):
-        failed_stamp = add_stamp(passport, stage_name, _FAILED)
-        failed_stamp.message = self._redact(
-            f"Loop '{stage_name}' until expression '{spec.raw_until}' (after"
-            f" iteration {last_k}) must evaluate to a boolean, got"
-            f" {type(until_val).__name__} ({until_val!r}).",
-            payload_dict,
-        )
-        self._announce_failure(
-            stage_name,
-            failed_stamp.message,
-            pending_notifications,
-        )
+      until_val = self._eval_loop_until_bool(
+          stage_name,
+          stage_name,
+          spec.raw_until,
+          spec.until_for_iteration(last_k),
+          last_k,
+          passport,
+          payload_dict,
+          run_if_view,
+          ancestor_statuses,
+          pending_notifications=pending_notifications,
+      )
+      if until_val is None:
         return
       converged = until_val
 
@@ -2423,11 +2406,7 @@ class LightflowEngine(
     """Runs stages inline on the calling thread (`max_concurrency == 1`)."""
     dispatch_id = subagent_dispatch.next_dispatch_id(passport)
     waiting_shadow: set[str] = set()
-    latest_stamps = {
-        s.stage_name: s
-        for s in passport.stamps
-        if not is_program_changed_stamp(s)
-    }
+    latest_stamps = latest_stamps_by_stage(passport.stamps)
     for name, stamp in latest_stamps.items():
       if (
           stamp.status == _PAUSED
@@ -2718,11 +2697,10 @@ class LightflowEngine(
     if json_schema:
       briefing += f"\n\nPayload Schema:\n{json_schema}"
     if stage and stage.post_condition:
-      shown_pc = redact_text_multi(
-          stage.post_condition,
-          (payload_dict,) if payload_dict is not None else (),
-          self.workflow.secret_keys,
-          extra_secret_values=self._static_secret_values,
+      shown_pc = (
+          self.redact_text(stage.post_condition, payload_dict)
+          if payload_dict is not None
+          else self.redact_text(stage.post_condition)
       )
       briefing += f"\n\nPost-condition:\n{shown_pc}"
     if resume_command:

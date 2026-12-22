@@ -21,7 +21,7 @@ import copy
 import dataclasses
 import graphlib
 import keyword
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Collection, Mapping, Optional, Sequence
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -44,6 +44,36 @@ _STAGE_STATUS_FUNCTIONS = frozenset(
     {"stage_status", "succeeded", "skipped", "failed"}
 )
 _LOOP_PREV_SENTINEL = "__lf_loop_prev__"
+
+
+def expanded_loop_stage_name(
+    loop_name: str, iteration: int, inner_name: str
+) -> str:
+  """Returns the expanded stage name for a loop iteration and inner stage."""
+  return (
+      f"{loop_name}{_LOOP_STAGE_SEPARATOR}{iteration}"
+      f"{_LOOP_STAGE_SEPARATOR}{inner_name}"
+  )
+
+
+def build_loop_continuation_guard(
+    loop_name: str,
+    prev_iter: int,
+    barrier_names: Sequence[str],
+    body_stage_names: Sequence[str],
+    prev_until: str,
+) -> str:
+  """Builds the canonical loop continuation guard `C_i` for `prev_iter`."""
+  prev_barriers = [
+      expanded_loop_stage_name(loop_name, prev_iter, b) for b in barrier_names
+  ]
+  prev_all = [
+      expanded_loop_stage_name(loop_name, prev_iter, s)
+      for s in body_stage_names
+  ]
+  no_fail = " && ".join(f"!failed({b!r})" for b in prev_barriers)
+  any_ok = " || ".join(f"succeeded({s!r})" for s in prev_all)
+  return f"({no_fail}) && ({any_ok}) && !({prev_until})"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -101,10 +131,46 @@ class LoopCollectorSpec:
 
   def expanded_stage_name(self, iteration: int, inner_name: str) -> str:
     """Returns the expanded stage name for `(iteration, inner_name)`."""
-    return (
-        f"{self.loop_name}{_LOOP_STAGE_SEPARATOR}{iteration}"
-        f"{_LOOP_STAGE_SEPARATOR}{inner_name}"
+    return expanded_loop_stage_name(self.loop_name, iteration, inner_name)
+
+  def continuation_guard(self, prev_iter: int) -> str:
+    """Returns the canonical loop continuation guard `C_i` for `prev_iter`."""
+    return build_loop_continuation_guard(
+        self.loop_name,
+        prev_iter,
+        self.barrier_stage_names,
+        self.body_stage_names,
+        self.until_for_iteration(prev_iter),
     )
+
+
+def collect_loop_iteration_snapshots(
+    spec: LoopCollectorSpec,
+    completed_stages: Collection[str],
+    outputs_map: Mapping[str, Any],
+) -> tuple[list[int], list[dict[str, Any]], list[str]]:
+  """Collects completed loop iterations, inner snapshots, and stage names."""
+  executed_iters: list[int] = []
+  iter_snapshots: list[dict[str, Any]] = []
+  completed_expanded: list[str] = []
+  for k in range(1, spec.max_iterations + 1):
+    iter_had_completed = False
+    snap: dict[str, Any] = {}
+    for inner_name in spec.body_stage_names:
+      exp_name = spec.expanded_stage_name(k, inner_name)
+      if exp_name in completed_stages:
+        iter_had_completed = True
+        completed_expanded.append(exp_name)
+        raw_out = outputs_map.get(exp_name)
+        snap[inner_name] = (
+            copy.deepcopy(raw_out) if isinstance(raw_out, dict) else {}
+        )
+      else:
+        snap[inner_name] = None
+    if iter_had_completed:
+      executed_iters.append(k)
+      iter_snapshots.append(snap)
+  return executed_iters, iter_snapshots, completed_expanded
 
 
 @dataclasses.dataclass(frozen=True)
@@ -587,14 +653,28 @@ def _fold_constant_ast(node: ast.expr) -> ast.expr:
   return node
 
 
+@dataclasses.dataclass(frozen=True)
+class _LoopIterCtx:
+  """Immutable per-iteration context for loop expression/stage rewriting."""
+
+  loop_name: str
+  iteration: int
+  max_iterations: int
+  inner_stage_names: frozenset[str]
+  iter_vars_for_iter: Mapping[str, Any]
+
+  def expand_name(
+      self, inner_name: str, iteration: Optional[int] = None
+  ) -> str:
+    """Returns `{loop_name}__{it}__{inner_name}` (default: `self.iteration`)."""
+    it = self.iteration if iteration is None else iteration
+    return expanded_loop_stage_name(self.loop_name, it, inner_name)
+
+
 def _rewrite_cel_expr(
     expr: str,
+    ctx: _LoopIterCtx,
     *,
-    loop_name: str,
-    iteration: int,
-    max_iterations: int,
-    inner_stage_names: frozenset[str],
-    iter_vars_for_iter: Mapping[str, Any],
     context_label: str,
 ) -> str:
   """Rewrites `loop.*` and intra-loop stage refs for a single iteration."""
@@ -604,18 +684,13 @@ def _rewrite_cel_expr(
     raw_tree = cel_lite.parse_expression(expr)
   except (SyntaxError, TypeError) as exc:
     raise cel_lite.EngineError(
-        f"repeat_until '{loop_name}' ({context_label}): invalid expression"
+        f"repeat_until '{ctx.loop_name}' ({context_label}): invalid expression"
         f" {expr!r}: {exc}"
     ) from exc
   if raw_tree is None:
     return expr
 
   tree = copy.deepcopy(raw_tree)
-
-  def _expand_name(inner: str, it: int) -> str:
-    return (
-        f"{loop_name}{_LOOP_STAGE_SEPARATOR}{it}{_LOOP_STAGE_SEPARATOR}{inner}"
-    )
 
   def _rewrite_node(node: ast.expr) -> ast.expr:
     # 1. Special-case `has(...)` before descending so `has(loop.prev.<s>...)`
@@ -627,7 +702,7 @@ def _rewrite_cel_expr(
         and len(node.args) == 1
     ):
       rewritten_arg = _rewrite_node(node.args[0])
-      if iteration == 1 and _is_rooted_on_loop_prev(node.args[0]):
+      if ctx.iteration == 1 and _is_rooted_on_loop_prev(node.args[0]):
         return ast.Constant(value=False)
       return ast.Call(func=node.func, args=[rewritten_arg], keywords=[])
 
@@ -641,10 +716,10 @@ def _rewrite_cel_expr(
         and isinstance(node.args[0].value, str)
     ):
       target = node.args[0].value
-      if target in inner_stage_names:
+      if target in ctx.inner_stage_names:
         return ast.Call(
             func=node.func,
-            args=[ast.Constant(value=_expand_name(target, iteration))],
+            args=[ast.Constant(value=ctx.expand_name(target))],
             keywords=[],
         )
       return node
@@ -658,16 +733,16 @@ def _rewrite_cel_expr(
         and node.args
         and isinstance(node.args[0], ast.Constant)
         and isinstance(node.args[0].value, str)
-        and node.args[0].value in inner_stage_names
+        and node.args[0].value in ctx.inner_stage_names
     ):
       new_func = ast.Attribute(
           value=_rewrite_node(node.func.value),
           attr=node.func.attr,
           ctx=node.func.ctx,
       )
-      new_args = [
-          ast.Constant(value=_expand_name(node.args[0].value, iteration))
-      ] + [_rewrite_node(a) for a in node.args[1:]]
+      new_args = [ast.Constant(value=ctx.expand_name(node.args[0].value))] + [
+          _rewrite_node(a) for a in node.args[1:]
+      ]
       return ast.Call(func=new_func, args=new_args, keywords=[])
 
     # 4. `'<inner>' in payload.outputs`, `!'<inner>' in payload.outputs`,
@@ -692,32 +767,30 @@ def _rewrite_cel_expr(
             if (
                 isinstance(cur, ast.Constant)
                 and isinstance(cur.value, str)
-                and cur.value in inner_stage_names
+                and cur.value in ctx.inner_stage_names
             ):
-              rebuilt: ast.expr = ast.Constant(
-                  value=_expand_name(cur.value, iteration)
-              )
+              rebuilt: ast.expr = ast.Constant(value=ctx.expand_name(cur.value))
               for _ in range(inverts):
                 rebuilt = ast.UnaryOp(op=ast.Invert(), operand=rebuilt)
               chain[idx] = rebuilt
           elif (
               isinstance(lhs, ast.Constant)
               and isinstance(lhs.value, str)
-              and lhs.value in inner_stage_names
+              and lhs.value in ctx.inner_stage_names
           ):
-            chain[idx] = ast.Constant(value=_expand_name(lhs.value, iteration))
+            chain[idx] = ast.Constant(value=ctx.expand_name(lhs.value))
       return ast.Compare(left=chain[0], ops=node.ops, comparators=chain[1:])
 
     # 5. `loop.vars.<k>` and `loop.vars['k']`
     if isinstance(node, ast.Attribute) and _is_loop_attr(node.value, "vars"):
       var_key = node.attr
-      if var_key not in iter_vars_for_iter:
-        declared = ", ".join(sorted(iter_vars_for_iter)) or "(none)"
+      if var_key not in ctx.iter_vars_for_iter:
+        declared = ", ".join(sorted(ctx.iter_vars_for_iter)) or "(none)"
         raise cel_lite.EngineError(
-            f"repeat_until '{loop_name}' ({context_label}): unknown"
+            f"repeat_until '{ctx.loop_name}' ({context_label}): unknown"
             f" loop.vars.{var_key}. Declared iteration_vars: {declared}."
         )
-      return _value_to_ast(iter_vars_for_iter[var_key])
+      return _value_to_ast(ctx.iter_vars_for_iter[var_key])
 
     if isinstance(node, ast.Subscript) and _is_loop_attr(node.value, "vars"):
       if not (
@@ -725,31 +798,31 @@ def _rewrite_cel_expr(
           and isinstance(node.slice.value, str)
       ):
         raise cel_lite.EngineError(
-            f"repeat_until '{loop_name}' ({context_label}): loop.vars requires"
-            " a literal string key (e.g. loop.vars.focus)."
+            f"repeat_until '{ctx.loop_name}' ({context_label}): loop.vars"
+            " requires a literal string key (e.g. loop.vars.focus)."
         )
       var_key = node.slice.value
-      if var_key not in iter_vars_for_iter:
-        declared = ", ".join(sorted(iter_vars_for_iter)) or "(none)"
+      if var_key not in ctx.iter_vars_for_iter:
+        declared = ", ".join(sorted(ctx.iter_vars_for_iter)) or "(none)"
         raise cel_lite.EngineError(
-            f"repeat_until '{loop_name}' ({context_label}): unknown"
+            f"repeat_until '{ctx.loop_name}' ({context_label}): unknown"
             f" loop.vars['{var_key}']. Declared iteration_vars: {declared}."
         )
-      return _value_to_ast(iter_vars_for_iter[var_key])
+      return _value_to_ast(ctx.iter_vars_for_iter[var_key])
 
     # 6. `loop.prev.<s>` and `loop.prev['s']`
     prev_target = _loop_prev_target_name(node)
     if prev_target is not None:
-      if prev_target not in inner_stage_names:
-        declared = ", ".join(sorted(inner_stage_names))
+      if prev_target not in ctx.inner_stage_names:
+        declared = ", ".join(sorted(ctx.inner_stage_names))
         raise cel_lite.EngineError(
-            f"repeat_until '{loop_name}' ({context_label}): loop.prev"
+            f"repeat_until '{ctx.loop_name}' ({context_label}): loop.prev"
             f" references unknown inner stage '{prev_target}'. Inner stages:"
             f" {declared}."
         )
-      if iteration > 1:
+      if ctx.iteration > 1:
         return _make_outputs_stage_attr(
-            _expand_name(prev_target, iteration - 1)
+            ctx.expand_name(prev_target, ctx.iteration - 1)
         )
       return ast.Attribute(
           value=ast.Name(id=_LOOP_PREV_SENTINEL, ctx=ast.Load()),
@@ -759,8 +832,8 @@ def _rewrite_cel_expr(
 
     if isinstance(node, ast.Subscript) and _is_loop_attr(node.value, "prev"):
       raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}' ({context_label}): loop.prev requires a"
-          " literal inner stage name (e.g. loop.prev.fix)."
+          f"repeat_until '{ctx.loop_name}' ({context_label}): loop.prev"
+          " requires a literal inner stage name (e.g. loop.prev.fix)."
       )
 
     # 7. `loop.index`, `loop.max_iterations`, `loop.is_first`, `loop.is_last`
@@ -777,25 +850,25 @@ def _rewrite_cel_expr(
       loop_key = node.slice.value
     if loop_key is not None:
       if loop_key == "index":
-        return ast.Constant(value=iteration)
+        return ast.Constant(value=ctx.iteration)
       if loop_key == "max_iterations":
-        return ast.Constant(value=max_iterations)
+        return ast.Constant(value=ctx.max_iterations)
       if loop_key == "is_first":
-        return ast.Constant(value=iteration == 1)
+        return ast.Constant(value=ctx.iteration == 1)
       if loop_key == "is_last":
-        return ast.Constant(value=iteration == max_iterations)
+        return ast.Constant(value=ctx.iteration == ctx.max_iterations)
       if loop_key == "vars":
         raise cel_lite.EngineError(
-            f"repeat_until '{loop_name}' ({context_label}): 'loop.vars' must"
-            " select a specific variable (e.g. loop.vars.focus)."
+            f"repeat_until '{ctx.loop_name}' ({context_label}): 'loop.vars'"
+            " must select a specific variable (e.g. loop.vars.focus)."
         )
       if loop_key == "prev":
         raise cel_lite.EngineError(
-            f"repeat_until '{loop_name}' ({context_label}): 'loop.prev' must"
-            " select a specific inner stage (e.g. loop.prev.audit)."
+            f"repeat_until '{ctx.loop_name}' ({context_label}): 'loop.prev'"
+            " must select a specific inner stage (e.g. loop.prev.audit)."
         )
       raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}' ({context_label}): unknown loop"
+          f"repeat_until '{ctx.loop_name}' ({context_label}): unknown loop"
           f" attribute 'loop.{loop_key}'. Supported: loop.index,"
           " loop.max_iterations, loop.is_first, loop.is_last,"
           " loop.vars.<key>, loop.prev.<stage>."
@@ -803,18 +876,18 @@ def _rewrite_cel_expr(
 
     if _is_loop_name(node):
       raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}' ({context_label}): bare 'loop' cannot"
-          " be used as a value; use loop.index, loop.max_iterations,"
+          f"repeat_until '{ctx.loop_name}' ({context_label}): bare 'loop'"
+          " cannot be used as a value; use loop.index, loop.max_iterations,"
           " loop.is_first, loop.is_last, loop.vars.<key>, or loop.prev.<stage>."
       )
 
     # 8. `payload.outputs.<inner>` and `payload.outputs['<inner>']`
     if isinstance(node, ast.Attribute) and _is_payload_outputs_node(node.value):
       rewritten_base = _rewrite_node(node.value)
-      if node.attr in inner_stage_names:
+      if node.attr in ctx.inner_stage_names:
         return ast.Attribute(
             value=rewritten_base,
-            attr=_expand_name(node.attr, iteration),
+            attr=ctx.expand_name(node.attr),
             ctx=node.ctx,
         )
       return ast.Attribute(value=rewritten_base, attr=node.attr, ctx=node.ctx)
@@ -824,11 +897,11 @@ def _rewrite_cel_expr(
         and _is_payload_outputs_node(node.value)
         and isinstance(node.slice, ast.Constant)
         and isinstance(node.slice.value, str)
-        and node.slice.value in inner_stage_names
+        and node.slice.value in ctx.inner_stage_names
     ):
       return ast.Subscript(
           value=_rewrite_node(node.value),
-          slice=ast.Constant(value=_expand_name(node.slice.value, iteration)),
+          slice=ast.Constant(value=ctx.expand_name(node.slice.value)),
           ctx=node.ctx,
       )
 
@@ -893,7 +966,7 @@ def _rewrite_cel_expr(
   rewritten_body = _rewrite_node(tree.body)
   folded_body = _fold_constant_ast(rewritten_body)
 
-  if iteration == 1:
+  if ctx.iteration == 1:
     for sub in ast.walk(folded_body):
       if (
           isinstance(sub, ast.Attribute)
@@ -901,7 +974,7 @@ def _rewrite_cel_expr(
           and sub.value.id == _LOOP_PREV_SENTINEL
       ):
         raise cel_lite.EngineError(
-            f"repeat_until '{loop_name}' ({context_label}) references"
+            f"repeat_until '{ctx.loop_name}' ({context_label}) references"
             f" 'loop.prev.{sub.attr}' unconditionally on iteration 1 (where no"
             " previous iteration exists). Guard it with 'loop.is_first ? ... :"
             f" ...', '!loop.is_first && ...', or 'has(loop.prev.{sub.attr})'."
@@ -912,7 +985,7 @@ def _rewrite_cel_expr(
     cel_lite.parse_expression(result)
   except (ValueError, SyntaxError) as exc:
     raise cel_lite.EngineError(
-        f"repeat_until '{loop_name}' ({context_label}): failed to serialize"
+        f"repeat_until '{ctx.loop_name}' ({context_label}): failed to serialize"
         f" rewritten expression from {expr!r}: {exc}"
     ) from exc
   return result
@@ -920,12 +993,8 @@ def _rewrite_cel_expr(
 
 def _rewrite_template_field(
     template: str,
+    ctx: _LoopIterCtx,
     *,
-    loop_name: str,
-    iteration: int,
-    max_iterations: int,
-    inner_stage_names: frozenset[str],
-    iter_vars_for_iter: Mapping[str, Any],
     context_label: str,
 ) -> str:
   """Rewrites `${...}` holes inside a `*_template` field while re-escaping `$`."""
@@ -935,7 +1004,8 @@ def _rewrite_template_field(
     chunks = cel_lite.scan_template(template)
   except (SyntaxError, TypeError) as exc:
     raise cel_lite.EngineError(
-        f"repeat_until '{loop_name}' ({context_label}): invalid template: {exc}"
+        f"repeat_until '{ctx.loop_name}' ({context_label}): invalid template:"
+        f" {exc}"
     ) from exc
   parts: list[str] = []
   for kind, content in chunks:
@@ -944,27 +1014,15 @@ def _rewrite_template_field(
       # `"$$${loop.index}"`) round-trips cleanly through `scan_template`.
       parts.append(content.replace("$", "$$"))
     else:
-      rewritten = _rewrite_cel_expr(
-          content,
-          loop_name=loop_name,
-          iteration=iteration,
-          max_iterations=max_iterations,
-          inner_stage_names=inner_stage_names,
-          iter_vars_for_iter=iter_vars_for_iter,
-          context_label=context_label,
-      )
+      rewritten = _rewrite_cel_expr(content, ctx, context_label=context_label)
       parts.append(f"${{{rewritten}}}")
   return "".join(parts)
 
 
 def _eval_static_loop_expr(
     expr: str,
+    ctx: _LoopIterCtx,
     *,
-    loop_name: str,
-    iteration: int,
-    max_iterations: int,
-    inner_stage_names: frozenset[str],
-    iter_vars_for_iter: Mapping[str, Any],
     context_label: str,
 ) -> Any:
   """Evaluates a compile-time-only `loop.*` expression for `static_kwargs`."""
@@ -972,7 +1030,7 @@ def _eval_static_loop_expr(
     raw_tree = cel_lite.parse_expression(expr)
   except (SyntaxError, TypeError) as exc:
     raise cel_lite.EngineError(
-        f"repeat_until '{loop_name}' ({context_label}): invalid expression"
+        f"repeat_until '{ctx.loop_name}' ({context_label}): invalid expression"
         f" {expr!r}: {exc}"
     ) from exc
   if raw_tree is None:
@@ -980,14 +1038,14 @@ def _eval_static_loop_expr(
   for sub in ast.walk(raw_tree):
     if _is_payload_node(sub):
       raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}' ({context_label}): runtime 'payload.*'"
-          " cannot be interpolated into compile-time static_kwargs /"
-          " dry_run_output; read runtime values from the action's `payload`"
+          f"repeat_until '{ctx.loop_name}' ({context_label}): runtime"
+          " 'payload.*' cannot be interpolated into compile-time static_kwargs"
+          " / dry_run_output; read runtime values from the action's `payload`"
           " argument instead."
       )
     if _is_loop_attr(sub, "prev"):
       raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}' ({context_label}): runtime"
+          f"repeat_until '{ctx.loop_name}' ({context_label}): runtime"
           " 'loop.prev.*' cannot be interpolated into compile-time"
           " static_kwargs / dry_run_output; read prior outputs from `payload`"
           " instead."
@@ -998,63 +1056,38 @@ def _eval_static_loop_expr(
         and sub.func.id in _STAGE_STATUS_FUNCTIONS
     ):
       raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}' ({context_label}): runtime"
+          f"repeat_until '{ctx.loop_name}' ({context_label}): runtime"
           f" '{sub.func.id}()' cannot be used inside compile-time"
           " static_kwargs / dry_run_output."
       )
-  rewritten = _rewrite_cel_expr(
-      expr,
-      loop_name=loop_name,
-      iteration=iteration,
-      max_iterations=max_iterations,
-      inner_stage_names=inner_stage_names,
-      iter_vars_for_iter=iter_vars_for_iter,
-      context_label=context_label,
-  )
+  rewritten = _rewrite_cel_expr(expr, ctx, context_label=context_label)
   rewritten_tree = cel_lite.parse_expression(rewritten)
   undef = cel_lite.extract_undefined_identifiers(rewritten_tree)
   if undef:
     raise cel_lite.EngineError(
-        f"repeat_until '{loop_name}' ({context_label}): undefined identifier"
-        f" '{undef[0]}' in static_kwargs / dry_run_output expression {expr!r}."
+        f"repeat_until '{ctx.loop_name}' ({context_label}): undefined"
+        f" identifier '{undef[0]}' in static_kwargs / dry_run_output expression"
+        f" {expr!r}."
     )
   return cel_lite.evaluate_cel(rewritten, {}, strict=True)
 
 
 def _rewrite_static_value(
     value: Any,
+    ctx: _LoopIterCtx,
     *,
-    loop_name: str,
-    iteration: int,
-    max_iterations: int,
-    inner_stage_names: frozenset[str],
-    iter_vars_for_iter: Mapping[str, Any],
     context_label: str,
 ) -> Any:
   """Recursively substitutes `${loop.*}` in `static_kwargs`/`dry_run_output`."""
   if isinstance(value, dict):
     return {
-        k: _rewrite_static_value(
-            v,
-            loop_name=loop_name,
-            iteration=iteration,
-            max_iterations=max_iterations,
-            inner_stage_names=inner_stage_names,
-            iter_vars_for_iter=iter_vars_for_iter,
-            context_label=f"{context_label}.{k}",
-        )
+        k: _rewrite_static_value(v, ctx, context_label=f"{context_label}.{k}")
         for k, v in value.items()
     }
   if isinstance(value, list):
     return [
         _rewrite_static_value(
-            item,
-            loop_name=loop_name,
-            iteration=iteration,
-            max_iterations=max_iterations,
-            inner_stage_names=inner_stage_names,
-            iter_vars_for_iter=iter_vars_for_iter,
-            context_label=f"{context_label}[{idx}]",
+            item, ctx, context_label=f"{context_label}[{idx}]"
         )
         for idx, item in enumerate(value)
     ]
@@ -1063,7 +1096,7 @@ def _rewrite_static_value(
       chunks = cel_lite.scan_template(value)
     except (SyntaxError, TypeError) as exc:
       raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}' ({context_label}): invalid template"
+          f"repeat_until '{ctx.loop_name}' ({context_label}): invalid template"
           f" {value!r}: {exc}"
       ) from exc
     if not chunks:
@@ -1072,28 +1105,14 @@ def _rewrite_static_value(
       return chunks[0][1]
     if len(chunks) == 1 and chunks[0][0] == "expr":
       return _eval_static_loop_expr(
-          chunks[0][1],
-          loop_name=loop_name,
-          iteration=iteration,
-          max_iterations=max_iterations,
-          inner_stage_names=inner_stage_names,
-          iter_vars_for_iter=iter_vars_for_iter,
-          context_label=context_label,
+          chunks[0][1], ctx, context_label=context_label
       )
     parts: list[str] = []
     for kind, content in chunks:
       if kind == "text":
         parts.append(content)
       else:
-        val = _eval_static_loop_expr(
-            content,
-            loop_name=loop_name,
-            iteration=iteration,
-            max_iterations=max_iterations,
-            inner_stage_names=inner_stage_names,
-            iter_vars_for_iter=iter_vars_for_iter,
-            context_label=context_label,
-        )
+        val = _eval_static_loop_expr(content, ctx, context_label=context_label)
         parts.append(cel_lite.format_cel_string(val))
     return "".join(parts)
   return value
@@ -1101,50 +1120,34 @@ def _rewrite_static_value(
 
 def _rewrite_python_action_structs(
     action: schema.PythonAction,
+    ctx: _LoopIterCtx,
     *,
-    loop_name: str,
-    iteration: int,
-    max_iterations: int,
-    inner_stage_names: frozenset[str],
-    iter_vars_for_iter: Mapping[str, Any],
     context_prefix: str,
 ) -> None:
   """Rewrites `${loop.*}` in `static_kwargs` and optional `dry_run_output`."""
   sk = payload_lib.static_kwargs_dict(action)
   if sk:
     rewritten_sk = _rewrite_static_value(
-        sk,
-        loop_name=loop_name,
-        iteration=iteration,
-        max_iterations=max_iterations,
-        inner_stage_names=inner_stage_names,
-        iter_vars_for_iter=iter_vars_for_iter,
-        context_label=f"{context_prefix}.static_kwargs",
+        sk, ctx, context_label=f"{context_prefix}.static_kwargs"
     )
     try:
       payload_lib.validate_payload_serializable(rewritten_sk)
     except Exception as exc:
       raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}' ({context_prefix}.static_kwargs)"
+          f"repeat_until '{ctx.loop_name}' ({context_prefix}.static_kwargs)"
           f" produced non-JSON-serializable value: {exc}"
       ) from exc
     payload_lib.set_action_static_kwargs(action, rewritten_sk)
   dro = payload_lib.dry_run_output_dict(action)
   if dro is not None:
     rewritten_dro = _rewrite_static_value(
-        dro,
-        loop_name=loop_name,
-        iteration=iteration,
-        max_iterations=max_iterations,
-        inner_stage_names=inner_stage_names,
-        iter_vars_for_iter=iter_vars_for_iter,
-        context_label=f"{context_prefix}.dry_run_output",
+        dro, ctx, context_label=f"{context_prefix}.dry_run_output"
     )
     try:
       payload_lib.validate_payload_serializable(rewritten_dro)
     except Exception as exc:
       raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}' ({context_prefix}.dry_run_output)"
+          f"repeat_until '{ctx.loop_name}' ({context_prefix}.dry_run_output)"
           f" produced non-JSON-serializable value: {exc}"
       ) from exc
     payload_lib.set_action_dry_run_output(action, rewritten_dro)
@@ -1494,61 +1497,32 @@ def _outer_trigger_guard(
 
 def _rewrite_expanded_inner_stage(
     inner: schema.Stage,
-    *,
-    loop_name: str,
-    iteration: int,
-    max_iterations: int,
-    inner_stage_names: frozenset[str],
-    iter_vars_for_iter: Mapping[str, Any],
+    ctx: _LoopIterCtx,
 ) -> schema.Stage:
   """Clones and rewrites all expressions/templates/structs on one inner stage."""
   cloned = payload_lib.clone_stage(inner)
-  expanded_name = (
-      f"{loop_name}{_LOOP_STAGE_SEPARATOR}{iteration}"
-      f"{_LOOP_STAGE_SEPARATOR}{inner.name}"
-  )
-  cloned.name = expanded_name
-  ctx_base = f"stage '{inner.name}' iter {iteration}"
+  cloned.name = ctx.expand_name(inner.name)
+  ctx_base = f"stage '{inner.name}' iter {ctx.iteration}"
 
   if cloned.run_if:
     cloned.run_if = _rewrite_cel_expr(
-        cloned.run_if,
-        loop_name=loop_name,
-        iteration=iteration,
-        max_iterations=max_iterations,
-        inner_stage_names=inner_stage_names,
-        iter_vars_for_iter=iter_vars_for_iter,
-        context_label=f"{ctx_base}.run_if",
+        cloned.run_if, ctx, context_label=f"{ctx_base}.run_if"
     )
   if cloned.post_condition:
     cloned.post_condition = _rewrite_cel_expr(
-        cloned.post_condition,
-        loop_name=loop_name,
-        iteration=iteration,
-        max_iterations=max_iterations,
-        inner_stage_names=inner_stage_names,
-        iter_vars_for_iter=iter_vars_for_iter,
-        context_label=f"{ctx_base}.post_condition",
+        cloned.post_condition, ctx, context_label=f"{ctx_base}.post_condition"
     )
 
   if cloned.HasField("python_action") and cloned.python_action:
     _rewrite_python_action_structs(
         cloned.python_action,
-        loop_name=loop_name,
-        iteration=iteration,
-        max_iterations=max_iterations,
-        inner_stage_names=inner_stage_names,
-        iter_vars_for_iter=iter_vars_for_iter,
+        ctx,
         context_prefix=f"{ctx_base}.python_action",
     )
   if cloned.HasField("rollback_action") and cloned.rollback_action:
     _rewrite_python_action_structs(
         cloned.rollback_action,
-        loop_name=loop_name,
-        iteration=iteration,
-        max_iterations=max_iterations,
-        inner_stage_names=inner_stage_names,
-        iter_vars_for_iter=iter_vars_for_iter,
+        ctx,
         context_prefix=f"{ctx_base}.rollback_action",
     )
 
@@ -1557,21 +1531,13 @@ def _rewrite_expanded_inner_stage(
     if op.instructions:
       op.instructions = _rewrite_cel_expr(
           op.instructions,
-          loop_name=loop_name,
-          iteration=iteration,
-          max_iterations=max_iterations,
-          inner_stage_names=inner_stage_names,
-          iter_vars_for_iter=iter_vars_for_iter,
+          ctx,
           context_label=f"{ctx_base}.operator_action.instructions",
       )
     if op.instructions_template:
       op.instructions_template = _rewrite_template_field(
           op.instructions_template,
-          loop_name=loop_name,
-          iteration=iteration,
-          max_iterations=max_iterations,
-          inner_stage_names=inner_stage_names,
-          iter_vars_for_iter=iter_vars_for_iter,
+          ctx,
           context_label=f"{ctx_base}.operator_action.instructions_template",
       )
 
@@ -1580,42 +1546,26 @@ def _rewrite_expanded_inner_stage(
     if sub.prompt:
       sub.prompt = _rewrite_cel_expr(
           sub.prompt,
-          loop_name=loop_name,
-          iteration=iteration,
-          max_iterations=max_iterations,
-          inner_stage_names=inner_stage_names,
-          iter_vars_for_iter=iter_vars_for_iter,
+          ctx,
           context_label=f"{ctx_base}.subagent_action.prompt",
       )
     if sub.prompt_template:
       sub.prompt_template = _rewrite_template_field(
           sub.prompt_template,
-          loop_name=loop_name,
-          iteration=iteration,
-          max_iterations=max_iterations,
-          inner_stage_names=inner_stage_names,
-          iter_vars_for_iter=iter_vars_for_iter,
+          ctx,
           context_label=f"{ctx_base}.subagent_action.prompt_template",
       )
     if sub.role_template:
       sub.role_template = _rewrite_template_field(
           sub.role_template,
-          loop_name=loop_name,
-          iteration=iteration,
-          max_iterations=max_iterations,
-          inner_stage_names=inner_stage_names,
-          iter_vars_for_iter=iter_vars_for_iter,
+          ctx,
           context_label=f"{ctx_base}.subagent_action.role_template",
       )
     if sub.context_files:
       rewritten_files = [
           _rewrite_cel_expr(
               cf,
-              loop_name=loop_name,
-              iteration=iteration,
-              max_iterations=max_iterations,
-              inner_stage_names=inner_stage_names,
-              iter_vars_for_iter=iter_vars_for_iter,
+              ctx,
               context_label=f"{ctx_base}.subagent_action.context_files[{idx}]",
           )
           for idx, cf in enumerate(sub.context_files)
@@ -1628,31 +1578,19 @@ def _rewrite_expanded_inner_stage(
     if poll.condition:
       poll.condition = _rewrite_cel_expr(
           poll.condition,
-          loop_name=loop_name,
-          iteration=iteration,
-          max_iterations=max_iterations,
-          inner_stage_names=inner_stage_names,
-          iter_vars_for_iter=iter_vars_for_iter,
+          ctx,
           context_label=f"{ctx_base}.polling_policy.condition",
       )
     if poll.waiting_instructions:
       poll.waiting_instructions = _rewrite_cel_expr(
           poll.waiting_instructions,
-          loop_name=loop_name,
-          iteration=iteration,
-          max_iterations=max_iterations,
-          inner_stage_names=inner_stage_names,
-          iter_vars_for_iter=iter_vars_for_iter,
+          ctx,
           context_label=f"{ctx_base}.polling_policy.waiting_instructions",
       )
     if poll.waiting_instructions_template:
       poll.waiting_instructions_template = _rewrite_template_field(
           poll.waiting_instructions_template,
-          loop_name=loop_name,
-          iteration=iteration,
-          max_iterations=max_iterations,
-          inner_stage_names=inner_stage_names,
-          iter_vars_for_iter=iter_vars_for_iter,
+          ctx,
           context_label=(
               f"{ctx_base}.polling_policy.waiting_instructions_template"
           ),
@@ -1660,11 +1598,7 @@ def _rewrite_expanded_inner_stage(
     if poll.HasField("poll_tick_action") and poll.poll_tick_action:
       _rewrite_python_action_structs(
           poll.poll_tick_action,
-          loop_name=loop_name,
-          iteration=iteration,
-          max_iterations=max_iterations,
-          inner_stage_names=inner_stage_names,
-          iter_vars_for_iter=iter_vars_for_iter,
+          ctx,
           context_prefix=f"{ctx_base}.polling_policy.poll_tick_action",
       )
 
@@ -1779,15 +1713,17 @@ def expand_loops(
     iter_stage_names_list: list[tuple[int, tuple[str, ...]]] = []
 
     for iteration in range(1, max_iterations + 1):
-      iter_vars_for_iter = {k: v[iteration - 1] for k, v in iter_vars.items()}
-      rewritten_until = _rewrite_cel_expr(
-          raw_until,
+      iter_ctx = _LoopIterCtx(
           loop_name=loop_name,
           iteration=iteration,
           max_iterations=max_iterations,
           inner_stage_names=inner_name_set,
-          iter_vars_for_iter=iter_vars_for_iter,
-          context_label=f"until[iter={iteration}]",
+          iter_vars_for_iter={
+              k: v[iteration - 1] for k, v in iter_vars.items()
+          },
+      )
+      rewritten_until = _rewrite_cel_expr(
+          raw_until, iter_ctx, context_label=f"until[iter={iteration}]"
       )
       until_by_iter_list.append((iteration, rewritten_until))
 
@@ -1796,30 +1732,20 @@ def expand_loops(
       if iteration > 1:
         prev_it = iteration - 1
         prev_barriers = [
-            f"{loop_name}{_LOOP_STAGE_SEPARATOR}{prev_it}"
-            f"{_LOOP_STAGE_SEPARATOR}{b}"
+            expanded_loop_stage_name(loop_name, prev_it, b)
             for b in barrier_names
         ]
-        prev_all = [
-            f"{loop_name}{_LOOP_STAGE_SEPARATOR}{prev_it}"
-            f"{_LOOP_STAGE_SEPARATOR}{s}"
-            for s in body_stage_names
-        ]
-        no_fail = " && ".join(f"!failed({b!r})" for b in prev_barriers)
-        any_ok = " || ".join(f"succeeded({s!r})" for s in prev_all)
-        prev_until = until_by_iter_list[prev_it - 1][1]
-        cont_guard = f"({no_fail}) && ({any_ok}) && !({prev_until})"
+        cont_guard = build_loop_continuation_guard(
+            loop_name,
+            prev_it,
+            barrier_names,
+            body_stage_names,
+            until_by_iter_list[prev_it - 1][1],
+        )
 
       expanded_this_iter: list[str] = []
       for inner in inner_stages:
-        expanded_inner = _rewrite_expanded_inner_stage(
-            inner,
-            loop_name=loop_name,
-            iteration=iteration,
-            max_iterations=max_iterations,
-            inner_stage_names=inner_name_set,
-            iter_vars_for_iter=iter_vars_for_iter,
-        )
+        expanded_inner = _rewrite_expanded_inner_stage(inner, iter_ctx)
         is_entry = inner.name in entry_name_set
         is_non_all_success = (
             expanded_inner.trigger_rule != schema.TriggerRule.ALL_SUCCESS
@@ -1835,14 +1761,12 @@ def expand_loops(
               )
           else:
             expanded_inner.run_after.extend(
-                f"{loop_name}{_LOOP_STAGE_SEPARATOR}1"
-                f"{_LOOP_STAGE_SEPARATOR}{dep}"
+                expanded_loop_stage_name(loop_name, 1, dep)
                 for dep in inner.run_after
             )
             if is_non_all_success and outer_full_guard:
               anc_names = [
-                  f"{loop_name}{_LOOP_STAGE_SEPARATOR}1"
-                  f"{_LOOP_STAGE_SEPARATOR}{a}"
+                  expanded_loop_stage_name(loop_name, 1, a)
                   for a in inner_ancestors[inner.name]
               ]
               anc_ok = " || ".join(f"succeeded({a!r})" for a in anc_names)
@@ -1865,14 +1789,12 @@ def expand_loops(
             )
           else:
             expanded_inner.run_after.extend(
-                f"{loop_name}{_LOOP_STAGE_SEPARATOR}{iteration}"
-                f"{_LOOP_STAGE_SEPARATOR}{dep}"
+                expanded_loop_stage_name(loop_name, iteration, dep)
                 for dep in inner.run_after
             )
             if is_non_all_success:
               anc_names = [
-                  f"{loop_name}{_LOOP_STAGE_SEPARATOR}{iteration}"
-                  f"{_LOOP_STAGE_SEPARATOR}{a}"
+                  expanded_loop_stage_name(loop_name, iteration, a)
                   for a in inner_ancestors[inner.name]
               ]
               anc_ok = " || ".join(f"succeeded({a!r})" for a in anc_names)
@@ -1908,14 +1830,12 @@ def expand_loops(
         post_condition=stage.post_condition,
     )
     collector.run_after.extend(
-        f"{loop_name}{_LOOP_STAGE_SEPARATOR}{max_iterations}"
-        f"{_LOOP_STAGE_SEPARATOR}{b}"
+        expanded_loop_stage_name(loop_name, max_iterations, b)
         for b in barrier_names
     )
     if outer_full_guard:
       iter1_all = [
-          f"{loop_name}{_LOOP_STAGE_SEPARATOR}1{_LOOP_STAGE_SEPARATOR}{s}"
-          for s in body_stage_names
+          expanded_loop_stage_name(loop_name, 1, s) for s in body_stage_names
       ]
       iter1_any_ok = " || ".join(f"succeeded({s!r})" for s in iter1_all)
       collector.run_if = f"({iter1_any_ok}) || ({outer_full_guard})"

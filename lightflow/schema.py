@@ -34,7 +34,7 @@ import enum
 import json
 import os
 import re
-from typing import Any, Optional
+from typing import Any, Optional, TypeVar
 
 try:
   import yaml
@@ -152,12 +152,15 @@ def _str_or_empty(raw: Any) -> str:
   return str(raw)
 
 
-class TriggerRule(enum.IntEnum):
-  """Stage trigger rule evaluating upstream dependencies."""
+_EnumT = TypeVar("_EnumT", bound="_ProtoIntEnum")
 
-  ALL_SUCCESS = 0
-  ALL_DONE = 1
-  NONE_FAILED = 2
+
+class _ProtoIntEnum(enum.IntEnum):
+  """IntEnum base with Protobuf-compatible `Name` and `from_value` helpers.
+
+  Subclasses configure parsing via `@classmethod` hooks rather than plain class
+  attributes so `EnumMeta` does not turn them into enum members on Python 3.10+.
+  """
 
   @classmethod
   def Name(cls, val: int | str) -> str:  # pylint: disable=invalid-name
@@ -166,26 +169,75 @@ class TriggerRule(enum.IntEnum):
     return cls(val).name
 
   @classmethod
-  def from_value(cls, val: Any) -> TriggerRule:
-    if isinstance(val, TriggerRule):
+  def _error_label(cls) -> Optional[str]:
+    """Error label for strict parsing, or None to fall back to `cls(0)`."""
+    return None
+
+  @classmethod
+  def _hide_zero_in_error(cls) -> bool:
+    return False
+
+  @classmethod
+  def _strict_int(cls) -> bool:
+    return False
+
+  @classmethod
+  def _unknown_value_error(cls, val: Any, label: str) -> ValueError:
+    zero_name = cls(0).name if cls._hide_zero_in_error() else None
+    allowed = ", ".join(m for m in cls.__members__ if m != zero_name)
+    return ValueError(f"Unknown {label} {val!r}; expected one of {allowed}.")
+
+  @classmethod
+  def from_value(cls: type[_EnumT], val: Any) -> _EnumT:
+    if isinstance(val, cls):
       return val
     if val is None or (isinstance(val, str) and not val.strip()):
-      return cls.ALL_SUCCESS
+      return cls(0)
+    label = cls._error_label()
+    int_val: Optional[int] = None
     if isinstance(val, int) and not isinstance(val, bool):
-      return cls(val)
-    if isinstance(val, str):
+      int_val = val
+    elif isinstance(val, str):
       norm = val.strip().upper()
       if norm in cls.__members__:
         return cls[norm]
       if norm.isdigit():
-        return cls(int(norm))
-    raise ValueError(
-        f"Unknown trigger_rule {val!r}; expected one of"
-        f" {', '.join(cls.__members__)}."
-    )
+        try:
+          int_val = int(norm)
+        except ValueError:
+          if cls._strict_int():
+            raise
+    if int_val is not None:
+      try:
+        return cls(int_val)
+      except ValueError as e:
+        if cls._strict_int():
+          raise
+        if label is None:
+          return cls(0)
+        raise cls._unknown_value_error(val, label) from e
+    if label is None:
+      return cls(0)
+    raise cls._unknown_value_error(val, label)
 
 
-class StampStatus(enum.IntEnum):
+class TriggerRule(_ProtoIntEnum):
+  """Stage trigger rule evaluating upstream dependencies."""
+
+  ALL_SUCCESS = 0
+  ALL_DONE = 1
+  NONE_FAILED = 2
+
+  @classmethod
+  def _error_label(cls) -> Optional[str]:
+    return "trigger_rule"
+
+  @classmethod
+  def _strict_int(cls) -> bool:
+    return True
+
+
+class StampStatus(_ProtoIntEnum):
   """Execution status recorded on a Passport Stamp."""
 
   STATUS_UNSPECIFIED = 0
@@ -196,27 +248,11 @@ class StampStatus(enum.IntEnum):
   PAUSED = 5
 
   @classmethod
-  def Name(cls, val: int | str) -> str:  # pylint: disable=invalid-name
-    if isinstance(val, str):
-      return val.upper()
-    return cls(val).name
-
-  @classmethod
-  def from_value(cls, val: Any) -> StampStatus:
-    if isinstance(val, StampStatus):
-      return val
-    if isinstance(val, int) and not isinstance(val, bool):
-      return cls(val)
-    if isinstance(val, str):
-      norm = val.strip().upper()
-      if norm in cls.__members__:
-        return cls[norm]
-      if norm.isdigit():
-        return cls(int(norm))
-    return cls.STATUS_UNSPECIFIED
+  def _strict_int(cls) -> bool:
+    return True
 
 
-class SubagentToolset(enum.IntEnum):
+class SubagentToolset(_ProtoIntEnum):
   """Capability boundary for a subagent_action's toolset."""
 
   TOOLSET_UNSPECIFIED = 0
@@ -225,38 +261,15 @@ class SubagentToolset(enum.IntEnum):
   NONE = 3
 
   @classmethod
-  def Name(cls, val: int | str) -> str:  # pylint: disable=invalid-name
-    if isinstance(val, str):
-      return val.upper()
-    return cls(val).name
+  def _error_label(cls) -> Optional[str]:
+    return "subagent_action.toolset"
 
   @classmethod
-  def from_value(cls, val: Any) -> SubagentToolset:
-    if isinstance(val, SubagentToolset):
-      return val
-    if val is None or (isinstance(val, str) and not val.strip()):
-      return cls.TOOLSET_UNSPECIFIED
-    if isinstance(val, int) and not isinstance(val, bool):
-      try:
-        return cls(val)
-      except ValueError as e:
-        raise ValueError(
-            f"Unknown subagent_action.toolset {val!r}; expected one of"
-            f" {', '.join(m for m in cls.__members__ if m != 'TOOLSET_UNSPECIFIED')}."
-        ) from e
-    if isinstance(val, str):
-      norm = val.strip().upper()
-      if norm in cls.__members__:
-        return cls[norm]
-      if norm.isdigit():
-        return cls.from_value(int(norm))
-    raise ValueError(
-        f"Unknown subagent_action.toolset {val!r}; expected one of"
-        f" {', '.join(m for m in cls.__members__ if m != 'TOOLSET_UNSPECIFIED')}."
-    )
+  def _hide_zero_in_error(cls) -> bool:
+    return True
 
 
-class SubagentWorkspace(enum.IntEnum):
+class SubagentWorkspace(_ProtoIntEnum):
   """Workspace isolation mode for a subagent_action."""
 
   WORKSPACE_MODE_UNSPECIFIED = 0
@@ -265,38 +278,15 @@ class SubagentWorkspace(enum.IntEnum):
   SHARE = 3
 
   @classmethod
-  def Name(cls, val: int | str) -> str:  # pylint: disable=invalid-name
-    if isinstance(val, str):
-      return val.upper()
-    return cls(val).name
+  def _error_label(cls) -> Optional[str]:
+    return "subagent_action.workspace"
 
   @classmethod
-  def from_value(cls, val: Any) -> SubagentWorkspace:
-    if isinstance(val, SubagentWorkspace):
-      return val
-    if val is None or (isinstance(val, str) and not val.strip()):
-      return cls.WORKSPACE_MODE_UNSPECIFIED
-    if isinstance(val, int) and not isinstance(val, bool):
-      try:
-        return cls(val)
-      except ValueError as e:
-        raise ValueError(
-            f"Unknown subagent_action.workspace {val!r}; expected one of"
-            f" {', '.join(m for m in cls.__members__ if m != 'WORKSPACE_MODE_UNSPECIFIED')}."
-        ) from e
-    if isinstance(val, str):
-      norm = val.strip().upper()
-      if norm in cls.__members__:
-        return cls[norm]
-      if norm.isdigit():
-        return cls.from_value(int(norm))
-    raise ValueError(
-        f"Unknown subagent_action.workspace {val!r}; expected one of"
-        f" {', '.join(m for m in cls.__members__ if m != 'WORKSPACE_MODE_UNSPECIFIED')}."
-    )
+  def _hide_zero_in_error(cls) -> bool:
+    return True
 
 
-class StampReason(enum.IntEnum):
+class StampReason(_ProtoIntEnum):
   """Why a stamp was written when it represents a control-flow transition.
 
   Valid StampStatus pairings: REJECTED/UPSTREAM_FAILED/POLL_YIELD pair with
@@ -321,34 +311,8 @@ class StampReason(enum.IntEnum):
       8  # STATUS_UNSPECIFIED: manifest or action code changed mid-run
   )
 
-  @classmethod
-  def Name(cls, val: int | str) -> str:  # pylint: disable=invalid-name
-    if isinstance(val, str):
-      return val.upper()
-    return cls(val).name
 
-  @classmethod
-  def from_value(cls, val: Any) -> StampReason:
-    if isinstance(val, StampReason):
-      return val
-    if isinstance(val, int) and not isinstance(val, bool):
-      try:
-        return cls(val)
-      except ValueError:
-        return cls.REASON_UNSPECIFIED
-    if isinstance(val, str):
-      norm = val.strip().upper()
-      if norm in cls.__members__:
-        return cls[norm]
-      if norm.isdigit():
-        try:
-          return cls(int(norm))
-        except ValueError:
-          return cls.REASON_UNSPECIFIED
-    return cls.REASON_UNSPECIFIED
-
-
-class Resolution(enum.IntEnum):
+class Resolution(_ProtoIntEnum):
   """Operator action resolution outcome."""
 
   RESOLUTION_UNSPECIFIED = 0
@@ -356,29 +320,12 @@ class Resolution(enum.IntEnum):
   REJECT = 2
 
   @classmethod
-  def Name(cls, val: int | str) -> str:  # pylint: disable=invalid-name
-    if isinstance(val, str):
-      return val.upper()
-    return cls(val).name
+  def _error_label(cls) -> Optional[str]:
+    return "resolution"
 
   @classmethod
-  def from_value(cls, val: Any) -> Resolution:
-    if isinstance(val, Resolution):
-      return val
-    if val is None or (isinstance(val, str) and not val.strip()):
-      return cls.RESOLUTION_UNSPECIFIED
-    if isinstance(val, int) and not isinstance(val, bool):
-      return cls(val)
-    if isinstance(val, str):
-      norm = val.strip().upper()
-      if norm in cls.__members__:
-        return cls[norm]
-      if norm.isdigit():
-        return cls(int(norm))
-    raise ValueError(
-        f"Unknown resolution {val!r}; expected one of"
-        f" {', '.join(cls.__members__)}."
-    )
+  def _strict_int(cls) -> bool:
+    return True
 
 
 class TimestampValue:
@@ -411,13 +358,6 @@ class TimestampValue:
 
 class StructDict(dict):
   """Dictionary wrapper with Protobuf Struct compatibility shims."""
-
-  @property
-  def fields(self) -> dict[str, Any]:
-    return self
-
-  def Clear(self) -> None:  # pylint: disable=invalid-name
-    self.clear()
 
   def CopyFrom(self, other: dict[str, Any]) -> None:  # pylint: disable=invalid-name
     copied = copy.deepcopy(dict(other))
@@ -805,7 +745,7 @@ class PollingPolicy:
     )
 
 
-class MaxIterationsPolicy(enum.IntEnum):
+class MaxIterationsPolicy(_ProtoIntEnum):
   """Behavior when `repeat_until` finishes `max_iterations` without `until`."""
 
   MAX_ITERATIONS_POLICY_UNSPECIFIED = 0
@@ -813,35 +753,12 @@ class MaxIterationsPolicy(enum.IntEnum):
   FAIL = 2
 
   @classmethod
-  def Name(cls, val: int | str) -> str:  # pylint: disable=invalid-name
-    if isinstance(val, str):
-      return val.upper()
-    return cls(val).name
+  def _error_label(cls) -> Optional[str]:
+    return "on_max_iterations policy"
 
   @classmethod
-  def from_value(cls, val: Any) -> MaxIterationsPolicy:
-    if isinstance(val, MaxIterationsPolicy):
-      return val
-    if val is None or (isinstance(val, str) and not val.strip()):
-      return cls.MAX_ITERATIONS_POLICY_UNSPECIFIED
-    if isinstance(val, int) and not isinstance(val, bool):
-      try:
-        return cls(val)
-      except ValueError:
-        pass
-    if isinstance(val, str):
-      norm = val.strip().upper()
-      if norm in cls.__members__:
-        return cls[norm]
-      if norm.isdigit():
-        try:
-          return cls(int(norm))
-        except ValueError:
-          pass
-    raise ValueError(
-        f"Unknown on_max_iterations policy {val!r}; expected one of"
-        " COMPLETE, FAIL."
-    )
+  def _hide_zero_in_error(cls) -> bool:
+    return True
 
 
 @dataclass
@@ -1519,19 +1436,6 @@ class Passport:
     )
 
 
-@dataclass
-class ResumeLightflowRequest:
-  """Request contract for resuming a paused operator action via CLI or API."""
-
-  Resolution = Resolution
-
-  stage_name: str = ""
-  resolution: Resolution = Resolution.APPROVE
-  payload: StructDict = field(default_factory=StructDict)
-  comment: str = ""
-  operator: str = ""
-
-
 # ------------------- TEXTPROTO & STRUCT HELPERS -------------------
 
 
@@ -1542,21 +1446,10 @@ except ImportError:
   from lightflow import parsers  # pyrefly: ignore[missing-import]
 
 _unwrap_proto_struct_fields = parsers._unwrap_proto_struct_fields
-_unwrap_proto_value = parsers._unwrap_proto_value
-_TOKEN_RE = parsers._TOKEN_RE
-_tokenize_textproto = parsers._tokenize_textproto
-_UNESCAPE_MAP = parsers._UNESCAPE_MAP
 _unescape_proto_string = parsers._unescape_proto_string
-_REPEATED_KEYS = parsers._REPEATED_KEYS
 parse_textproto_to_dict = parsers.parse_textproto_to_dict
-_strip_yaml_comment_outside_quotes = parsers._strip_yaml_comment_outside_quotes
-_parse_yaml_scalar = parsers._parse_yaml_scalar
 _parse_simple_yaml = parsers._parse_simple_yaml
-_STDLIB_JSON_SCHEMA_KEYWORDS = parsers._STDLIB_JSON_SCHEMA_KEYWORDS
-_STDLIB_JSON_SCHEMA_TYPES = parsers._STDLIB_JSON_SCHEMA_TYPES
-_check_json_schema_stdlib = parsers._check_json_schema_stdlib
 check_json_schema = parsers.check_json_schema
-_matches_json_type = parsers._matches_json_type
 _validate_json_schema_stdlib = parsers._validate_json_schema_stdlib
 validate_json_schema = parsers.validate_json_schema
 

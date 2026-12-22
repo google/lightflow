@@ -58,7 +58,7 @@ payload_to_dict = payload_lib.payload_to_dict
 set_payload = payload_lib.set_payload
 redact_payload = payload_lib.redact_payload
 redact_text_multi = payload_lib.redact_text_multi
-is_program_changed_stamp = payload_lib.is_program_changed_stamp
+latest_stamps_by_stage = payload_lib.latest_stamps_by_stage
 is_subagent_dispatch_stamp = payload_lib.is_subagent_dispatch_stamp
 is_subagent_repair_stamp = payload_lib.is_subagent_repair_stamp
 is_protected_path_failure_stamp = payload_lib.is_protected_path_failure_stamp
@@ -167,7 +167,13 @@ class SubagentLifecycleMixin:
     ) -> dict[str, Any]:
       ...
 
-    def _redact(self, text: str, payload_dict: dict[str, Any]) -> str:
+    def redact_text(
+        self,
+        text: str,
+        *payload_dicts: dict[str, Any],
+        stage_outputs: Sequence[dict[str, Any]] = (),
+        extra_secret_values: Collection[str] = (),
+    ) -> str:
       ...
 
     def _emit_notification(
@@ -298,17 +304,6 @@ class SubagentLifecycleMixin:
     ) -> dict[str, str]:
       ...
 
-    def evaluate_stage_post_condition(
-        self,
-        stage_name: str,
-        payload_view: dict[str, Any],
-        *,
-        extra_redaction_payloads: Sequence[dict[str, Any]] = (),
-        extra_secret_values: Collection[str] = (),
-        stage_statuses: Optional[Mapping[str, str]] = None,
-    ) -> None:
-      ...
-
     def check_stage_post_condition(
         self,
         stage_name: str,
@@ -317,11 +312,156 @@ class SubagentLifecycleMixin:
         *,
         outputs_only: Optional[bool] = None,
         redact_base: bool = False,
+        extra_secret_values: Collection[str] = (),
         stage_statuses: Optional[Mapping[str, str]] = None,
     ) -> None:
       ...
 
     # pylint: enable=unused-argument,missing-function-docstring
+
+  def record_subagent_failure(
+      self,
+      stage_name: str,
+      stage: Optional[schema.Stage],
+      passport: schema.Passport,
+      payload_dict: dict[str, Any],
+      raw_msg: str,
+      *,
+      run_rollback: bool = True,
+      tentative_stage_output: Optional[dict[str, Any]] = None,
+      redaction_stage_outputs: Sequence[dict[str, Any]] = (),
+      pending_notifications: Optional[list[tuple[str, str]]] = None,
+      announce: bool = True,
+      clear_pending: bool = False,
+      clear_deferred: bool = False,
+  ) -> str:
+    """Clears baseline, stamps FAILED, optionally rolls back and announces.
+
+    Args:
+      stage_name: Stage name to mark FAILED.
+      stage: Stage definition (when present) for optional rollback execution.
+      passport: Run Passport mutated in place.
+      payload_dict: Current payload dict used for redaction and rollback.
+      raw_msg: Unredacted failure message.
+      run_rollback: Whether to execute `rollback_action` when defined.
+      tentative_stage_output: Optional post-condition output for rollback.
+      redaction_stage_outputs: Extra stage output dicts scrubbed from `raw_msg`.
+      pending_notifications: Optional buffer collecting emitted notifications.
+      announce: Whether to print/notify failure via `_announce_failure`.
+      clear_pending: Whether to discard any buffered pending subagent request.
+      clear_deferred: Whether to discard any deferred subagent dispatch entry.
+
+    Returns:
+      The redacted pre-rollback failure message stamped on the stage.
+    """
+    if stage_name in passport.protected_path_snapshots:
+      del passport.protected_path_snapshots[stage_name]
+    if clear_deferred:
+      self._deferred_subagent_dispatches.pop(stage_name, None)
+    if clear_pending:
+      self._pending_subagent_requests.pop(stage_name, None)
+    err_msg = self.redact_text(
+        raw_msg, payload_dict, stage_outputs=redaction_stage_outputs
+    )
+    failed_stamp = add_stamp(passport, stage_name, _FAILED, err_msg)
+    if run_rollback and stage is not None:
+      self.run_rollback_if_defined(
+          stage_name,
+          stage,
+          passport,
+          payload_dict,
+          failed_stamp,
+          pending_notifications=pending_notifications,
+          tentative_stage_output=tentative_stage_output,
+      )
+    if (
+        (self.workflow.secret_keys or self._static_secret_values)
+        and failed_stamp.message
+        and failed_stamp.message != err_msg
+    ):
+      failed_stamp.message = self.redact_text(
+          failed_stamp.message,
+          payload_dict,
+          stage_outputs=redaction_stage_outputs,
+      )
+    if announce:
+      self._announce_failure(
+          stage_name, failed_stamp.message, pending_notifications
+      )
+    return err_msg
+
+  def _validate_subagent_output(
+      self,
+      stage_name: str,
+      stage: schema.Stage,
+      output: Any,
+      schema_dict: dict[str, Any],
+      base_payload: dict[str, Any],
+      *,
+      redact_base: bool,
+      stage_statuses: Optional[Mapping[str, str]] = None,
+      extra_secret_values: Collection[str] = (),
+  ) -> tuple[str, bool]:
+    """Validates subagent output against schema, JSON, and post-condition."""
+    if not isinstance(output, dict):
+      return (
+          (
+              "Subagent action output must be a JSON object (dict), got"
+              f" {type(output).__name__}."
+          ),
+          False,
+      )
+    if STAGE_OUTPUTS_KEY in output:
+      return (
+          (
+              "Subagent action output cannot use reserved key"
+              f" '{STAGE_OUTPUTS_KEY}'."
+          ),
+          False,
+      )
+
+    def _redact_err(text: str) -> str:
+      return self.redact_text(
+          text,
+          base_payload,
+          stage_outputs=(output,),
+          extra_secret_values=extra_secret_values,
+      )
+
+    try:
+      validate_json_schema(output, schema_dict)
+    except ValueError as e:
+      return (
+          (
+              "Subagent action output failed JSON schema validation:"
+              f" {_redact_err(str(e))}"
+          ),
+          False,
+      )
+    try:
+      payload_lib.validate_payload_serializable(output)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      return (
+          (
+              "Subagent action output is not serializable in Passport:"
+              f" {_redact_err(str(e))}"
+          ),
+          False,
+      )
+    if stage.post_condition:
+      try:
+        self.check_stage_post_condition(
+            stage_name,
+            base_payload,
+            output,
+            outputs_only=True,
+            redact_base=redact_base,
+            extra_secret_values=extra_secret_values,
+            stage_statuses=stage_statuses,
+        )
+      except ValueError as e:
+        return _redact_err(str(e)), True
+    return "", False
 
   def subagent_stage_names(self) -> frozenset[str]:
     """Returns names of all `subagent_action` stages (always outputs-only)."""
@@ -385,19 +525,18 @@ class SubagentLifecycleMixin:
           "Subagent action prompt evaluated to an empty or whitespace-only"
           " string."
       )
-    redaction_sources = (payload_dict, *extra_redaction_payloads)
-    prompt_text = redact_text_multi(
+    prompt_text = self.redact_text(
         raw_prompt,
-        redaction_sources,
-        secret_keys,
-        extra_secret_values=merged_extra_secrets,
+        payload_dict,
+        *extra_redaction_payloads,
+        extra_secret_values=extra_secret_values,
     )
     if repair_feedback:
-      safe_feedback = redact_text_multi(
+      safe_feedback = self.redact_text(
           repair_feedback,
-          redaction_sources,
-          secret_keys,
-          extra_secret_values=merged_extra_secrets,
+          payload_dict,
+          *extra_redaction_payloads,
+          extra_secret_values=extra_secret_values,
       )
       attempt_label = (
           f"repair attempt {repair_attempt} of {repair_max}"
@@ -453,11 +592,11 @@ class SubagentLifecycleMixin:
         raise ValueError(
             "Subagent action role_template must evaluate to a non-empty string."
         )
-      role_text = redact_text_multi(
+      role_text = self.redact_text(
           raw_role,
-          redaction_sources,
-          secret_keys,
-          extra_secret_values=merged_extra_secrets,
+          payload_dict,
+          *extra_redaction_payloads,
+          extra_secret_values=extra_secret_values,
       ).strip()
       if not role_text or "\n" in role_text or "\r" in role_text:
         raise ValueError(
@@ -512,45 +651,27 @@ class SubagentLifecycleMixin:
     action = stage.subagent_action
     assert action is not None
     payload_dict = payload_to_dict(passport.payload)
-    secret_keys = self.workflow.secret_keys
-
-    def _clear_protected_baseline() -> None:
-      if stage_name in passport.protected_path_snapshots:
-        del passport.protected_path_snapshots[stage_name]
+    out_tuple: tuple[dict[str, Any], ...] = (
+        (output,) if isinstance(output, dict) else ()
+    )
 
     def _redact_msg(text: str) -> str:
-      return redact_text_multi(
-          text,
-          (payload_dict,),
-          secret_keys,
-          stage_outputs=(output,) if isinstance(output, dict) else (),
-          extra_secret_values=self._static_secret_values,
-      )
+      return self.redact_text(text, payload_dict, stage_outputs=out_tuple)
 
     def _fail_subagent(
         raw_msg: str, *, include_tentative: bool = False
     ) -> bool:
-      _clear_protected_baseline()
-      failed_stamp = add_stamp(
-          passport, stage_name, _FAILED, _redact_msg(raw_msg)
-      )
-      self.run_rollback_if_defined(
+      self.record_subagent_failure(
           stage_name,
           stage,
           passport,
           payload_dict,
-          failed_stamp,
-          pending_notifications=pending_notifications,
+          raw_msg,
           tentative_stage_output=(
               output if include_tentative and isinstance(output, dict) else None
           ),
-      )
-      if secret_keys and failed_stamp.message:
-        failed_stamp.message = _redact_msg(failed_stamp.message)
-      self._announce_failure(
-          stage_name,
-          _redact_msg(failed_stamp.message),
-          pending_notifications,
+          redaction_stage_outputs=out_tuple,
+          pending_notifications=pending_notifications,
       )
       return False
 
@@ -633,50 +754,20 @@ class SubagentLifecycleMixin:
           f"Protected path(s) modified during subagent stage '{stage_name}':"
           f" {'; '.join(protected_changes)}."
       )
-    repairable_error = ""
-    post_cond_failed = False
-    if not isinstance(output, dict):
-      repairable_error = (
-          "Subagent action output must be a JSON object (dict), got"
-          f" {type(output).__name__}."
-      )
-    elif STAGE_OUTPUTS_KEY in output:
-      repairable_error = (
-          "Subagent action output cannot use reserved key"
-          f" '{STAGE_OUTPUTS_KEY}'."
-      )
-    else:
-      schema_dict = (
-          json.loads(action.json_schema)
-          if action.json_schema and action.json_schema.strip()
-          else subagent_dispatch.default_json_schema()
-      )
-      try:
-        validate_json_schema(output, schema_dict)
-      except ValueError as e:
-        repairable_error = (
-            f"Subagent action output failed JSON schema validation: {e}"
-        )
-      if not repairable_error:
-        try:
-          payload_lib.validate_payload_serializable(output)
-        except Exception as e:  # pylint: disable=broad-exception-caught
-          repairable_error = (
-              f"Subagent action output is not serializable in Passport: {e}"
-          )
-      if not repairable_error and stage.post_condition:
-        try:
-          self.check_stage_post_condition(
-              stage_name,
-              payload_dict,
-              output,
-              outputs_only=True,
-              redact_base=effective_subagent_max_repairs(action) > 0,
-              stage_statuses=self.ancestor_stage_statuses(passport, stage_name),
-          )
-        except ValueError as e:
-          repairable_error = str(e)
-          post_cond_failed = True
+    schema_dict = (
+        json.loads(action.json_schema)
+        if action.json_schema and action.json_schema.strip()
+        else subagent_dispatch.default_json_schema()
+    )
+    repairable_error, post_cond_failed = self._validate_subagent_output(
+        stage_name,
+        stage,
+        output,
+        schema_dict,
+        payload_dict,
+        redact_base=effective_subagent_max_repairs(action) > 0,
+        stage_statuses=self.ancestor_stage_statuses(passport, stage_name),
+    )
 
     if repairable_error:
       max_repairs = effective_subagent_max_repairs(action)
@@ -710,7 +801,8 @@ class SubagentLifecycleMixin:
           repairable_error + suffix, include_tentative=post_cond_failed
       )
 
-    _clear_protected_baseline()
+    if stage_name in passport.protected_path_snapshots:
+      del passport.protected_path_snapshots[stage_name]
     repairs_used = subagent_repair_attempts_used(passport, stage_name)
     raw_outputs = payload_dict.get(STAGE_OUTPUTS_KEY)
     prev_stage_out = (
@@ -1012,81 +1104,23 @@ class SubagentLifecycleMixin:
             )
         )
 
-      repairable_error = ""
-      post_cond_failed = False
-      if not isinstance(result, dict):
-        repairable_error = (
-            "Subagent action output must be a JSON object (dict), got"
-            f" {type(result).__name__}."
-        )
-      elif STAGE_OUTPUTS_KEY in result:
-        repairable_error = (
-            "Subagent action output cannot use reserved key"
-            f" '{STAGE_OUTPUTS_KEY}'."
-        )
-      else:
-        try:
-          validate_json_schema(result, current_request.json_schema)
-        except ValueError as e:
-          detail = redact_text_multi(
-              str(e),
-              (input_snapshot,),
-              self.workflow.secret_keys,
-              stage_outputs=(result,),
-              extra_secret_values=extra_secrets,
-          )
-          repairable_error = (
-              f"Subagent action output failed JSON schema validation: {detail}"
-          )
-        if not repairable_error:
-          try:
-            payload_lib.validate_payload_serializable(result)
-          except Exception as e:  # pylint: disable=broad-exception-caught
-            detail = redact_text_multi(
-                str(e),
-                (input_snapshot,),
-                self.workflow.secret_keys,
-                stage_outputs=(result,),
-                extra_secret_values=extra_secrets,
-            )
-            repairable_error = (
-                "Subagent action output is not serializable in Passport:"
-                f" {detail}"
-            )
-        if not repairable_error and stage.post_condition:
-          _, post_view = self._build_post_condition_view(
-              stage_name,
-              input_snapshot,
-              result,
-              outputs_only=True,
-              redact_base=max_repairs > 0,
-              extra_secret_values=extra_secrets,
-          )
-          try:
-            self.evaluate_stage_post_condition(
-                stage_name,
-                post_view,
-                extra_redaction_payloads=(input_snapshot,),
-                extra_secret_values=extra_secrets,
-                stage_statuses=ancestor_statuses,
-            )
-          except ValueError as e:
-            repairable_error = redact_text_multi(
-                str(e),
-                (input_snapshot,),
-                self.workflow.secret_keys,
-                stage_outputs=(result,),
-                extra_secret_values=extra_secrets,
-            )
-            post_cond_failed = True
+      repairable_error, post_cond_failed = self._validate_subagent_output(
+          stage_name,
+          stage,
+          result,
+          current_request.json_schema,
+          input_snapshot,
+          redact_base=max_repairs > 0,
+          stage_statuses=ancestor_statuses,
+          extra_secret_values=extra_secrets,
+      )
 
       if repairable_error:
         if attempt < max_repairs:
           next_attempt = attempt + 1
-          feedback = redact_text_multi(
+          feedback = self.redact_text(
               repairable_error,
-              (input_snapshot,),
-              self.workflow.secret_keys,
+              input_snapshot,
               stage_outputs=(result,) if isinstance(result, dict) else (),
               extra_secret_values=extra_secrets,
           )
@@ -1194,11 +1228,7 @@ class SubagentLifecycleMixin:
       True if any `REPAIR` stage failed baseline verification.
     """
     self._verified_repair_baselines.clear()
-    latest_by_stage: dict[str, schema.Stamp] = {}
-    for st in passport.stamps:
-      if is_program_changed_stamp(st):
-        continue
-      latest_by_stage[st.stage_name] = st
+    latest_by_stage = latest_stamps_by_stage(passport.stamps)
     payload_dict: Optional[dict[str, Any]] = None
     fail_notifs: list[tuple[str, str]] = []
     # Pass 1: verify all REPAIR baselines on disk before any rollback runs so
@@ -1234,26 +1264,17 @@ class SubagentLifecycleMixin:
     # Pass 2: record failures and run rollbacks deterministically.
     failed_any = bool(failures)
     for stage_name, stage, repair_base_err in failures:
-      if stage_name in passport.protected_path_snapshots:
-        del passport.protected_path_snapshots[stage_name]
-      self._deferred_subagent_dispatches.pop(stage_name, None)
-      self._pending_subagent_requests.pop(stage_name, None)
       if payload_dict is None:
         payload_dict = payload_to_dict(passport.payload)
-      err_msg = self._redact(repair_base_err, payload_dict)
-      failed_stamp = add_stamp(passport, stage_name, _FAILED, err_msg)
-      self.run_rollback_if_defined(
+      self.record_subagent_failure(
           stage_name,
           stage,
           passport,
           payload_dict,
-          failed_stamp,
+          repair_base_err,
           pending_notifications=fail_notifs,
-      )
-      self._announce_failure(
-          stage_name,
-          self._redact(failed_stamp.message, payload_dict),
-          fail_notifs,
+          clear_pending=True,
+          clear_deferred=True,
       )
     if failed_any:
       if save_callback:
@@ -1289,32 +1310,21 @@ class SubagentLifecycleMixin:
             stage_name, passport, expected_protected
         )
       except EngineError as e:
-        if stage_name in passport.protected_path_snapshots:
-          del passport.protected_path_snapshots[stage_name]
         repair_base_err = f"Protected path verification failed: {e}"
       else:
         prot_msg, _ = self._verify_protected_baseline_error(
             stage_name, persisted, stage_label="subagent stage"
         )
         if prot_msg:
-          if stage_name in passport.protected_path_snapshots:
-            del passport.protected_path_snapshots[stage_name]
           repair_base_err = prot_msg
       if repair_base_err:
-        err_msg = self._redact(repair_base_err, payload_dict)
-        failed_stamp = add_stamp(passport, stage_name, _FAILED, err_msg)
-        self.run_rollback_if_defined(
+        self.record_subagent_failure(
             stage_name,
             stage,
             passport,
             payload_dict,
-            failed_stamp,
+            repair_base_err,
             pending_notifications=pending_notifications,
-        )
-        self._announce_failure(
-            stage_name,
-            self._redact(failed_stamp.message, payload_dict),
-            pending_notifications,
         )
         return _PrepKind.TERMINAL, None
     ancestor_statuses = self.ancestor_stage_statuses(passport, stage_name)
@@ -1328,26 +1338,14 @@ class SubagentLifecycleMixin:
           stage_statuses=ancestor_statuses,
       )
     except Exception as e:  # pylint: disable=broad-exception-caught
-      err_msg = self._redact(
-          f"Subagent action preparation failed: {e}\n{traceback.format_exc()}",
-          payload_dict,
-      )
-      if stage_name in passport.protected_path_snapshots:
-        del passport.protected_path_snapshots[stage_name]
-      failed_stamp = add_stamp(passport, stage_name, _FAILED, err_msg)
-      if repair_attempt > 0:
-        self.run_rollback_if_defined(
-            stage_name,
-            stage,
-            passport,
-            payload_dict,
-            failed_stamp,
-            pending_notifications=pending_notifications,
-        )
-      self._announce_failure(
+      self.record_subagent_failure(
           stage_name,
-          self._redact(failed_stamp.message, payload_dict),
-          pending_notifications,
+          stage,
+          passport,
+          payload_dict,
+          f"Subagent action preparation failed: {e}\n{traceback.format_exc()}",
+          run_rollback=repair_attempt > 0,
+          pending_notifications=pending_notifications,
       )
       return _PrepKind.TERMINAL, None
     effective_did = dispatch_id or subagent_dispatch.next_dispatch_id(passport)
@@ -1400,25 +1398,14 @@ class SubagentLifecycleMixin:
             stage_name, passport, expected_protected
         )
       except EngineError as e:
-        err_msg = self._redact(
-            f"Protected path verification failed: {e}", payload_dict
-        )
-        if stage_name in passport.protected_path_snapshots:
-          del passport.protected_path_snapshots[stage_name]
-        failed_stamp = add_stamp(passport, stage_name, _FAILED, err_msg)
-        if in_proc_repair_attempt > 0:
-          self.run_rollback_if_defined(
-              stage_name,
-              stage,
-              passport,
-              payload_dict,
-              failed_stamp,
-              pending_notifications=pending_notifications,
-          )
-        self._announce_failure(
+        self.record_subagent_failure(
             stage_name,
-            self._redact(failed_stamp.message, payload_dict),
-            pending_notifications,
+            stage,
+            passport,
+            payload_dict,
+            f"Protected path verification failed: {e}",
+            run_rollback=in_proc_repair_attempt > 0,
+            pending_notifications=pending_notifications,
         )
         return _PrepKind.TERMINAL, None
     ancestor_statuses = self.ancestor_stage_statuses(passport, stage_name)
@@ -1432,26 +1419,14 @@ class SubagentLifecycleMixin:
           stage_statuses=ancestor_statuses,
       )
     except Exception as e:  # pylint: disable=broad-exception-caught
-      err_msg = self._redact(
-          f"Subagent action preparation failed: {e}\n{traceback.format_exc()}",
-          payload_dict,
-      )
-      if stage_name in passport.protected_path_snapshots:
-        del passport.protected_path_snapshots[stage_name]
-      failed_stamp = add_stamp(passport, stage_name, _FAILED, err_msg)
-      if in_proc_repair_attempt > 0:
-        self.run_rollback_if_defined(
-            stage_name,
-            stage,
-            passport,
-            payload_dict,
-            failed_stamp,
-            pending_notifications=pending_notifications,
-        )
-      self._announce_failure(
+      self.record_subagent_failure(
           stage_name,
-          self._redact(failed_stamp.message, payload_dict),
-          pending_notifications,
+          stage,
+          passport,
+          payload_dict,
+          f"Subagent action preparation failed: {e}\n{traceback.format_exc()}",
+          run_rollback=in_proc_repair_attempt > 0,
+          pending_notifications=pending_notifications,
       )
       return _PrepKind.TERMINAL, None
     secret_redaction_values: tuple[str, ...] = ()
@@ -1500,11 +1475,7 @@ class SubagentLifecycleMixin:
       Mapping of stage names to `EngineError` for any stage that failed
       snapshotting or failed closed on a missing baseline.
     """
-    latest_by_stage: dict[str, schema.Stamp] = {}
-    for st in passport.stamps:
-      if is_program_changed_stamp(st):
-        continue
-      latest_by_stage[st.stage_name] = st
+    latest_by_stage = latest_stamps_by_stage(passport.stamps)
     payload_dict: Optional[dict[str, Any]] = None
     errors: dict[str, EngineError] = {}
     fail_notifs: list[tuple[str, str]] = []
@@ -1526,27 +1497,16 @@ class SubagentLifecycleMixin:
             stage_name, passport, expected_protected
         )
       except EngineError as err:
-        if stage_name in passport.protected_path_snapshots:
-          del passport.protected_path_snapshots[stage_name]
         if payload_dict is None:
           payload_dict = payload_to_dict(passport.payload)
-        err_msg = self._redact(
-            f"Protected path verification failed: {err}", payload_dict
-        )
-        failed_stamp = add_stamp(passport, stage_name, _FAILED, err_msg)
-        self.run_rollback_if_defined(
+        self.record_subagent_failure(
             stage_name,
             stage,
             passport,
             payload_dict,
-            failed_stamp,
+            f"Protected path verification failed: {err}",
             pending_notifications=fail_notifs,
-        )
-        self._pending_subagent_requests.pop(stage_name, None)
-        self._announce_failure(
-            stage_name,
-            self._redact(failed_stamp.message, payload_dict),
-            fail_notifs,
+            clear_pending=True,
         )
         errors[stage_name] = err
         changed = True
@@ -1572,28 +1532,17 @@ class SubagentLifecycleMixin:
         snap = self.snapshot_stage_protected_paths(stage_name)
       except EngineError as e:
         item = self._deferred_subagent_dispatches.pop(stage_name, None)
-        self._pending_subagent_requests.pop(stage_name, None)
-        if stage_name in passport.protected_path_snapshots:
-          del passport.protected_path_snapshots[stage_name]
         if payload_dict is None:
           payload_dict = payload_to_dict(passport.payload)
-        err_msg = self._redact(
-            f"Protected path snapshot failed: {e}", payload_dict
-        )
-        failed_stamp = add_stamp(passport, stage_name, _FAILED, err_msg)
-        if item is not None and item.is_repair:
-          self.run_rollback_if_defined(
-              stage_name,
-              stage,
-              passport,
-              payload_dict,
-              failed_stamp,
-              pending_notifications=fail_notifs,
-          )
-        self._announce_failure(
+        self.record_subagent_failure(
             stage_name,
-            self._redact(failed_stamp.message, payload_dict),
-            fail_notifs,
+            stage,
+            passport,
+            payload_dict,
+            f"Protected path snapshot failed: {e}",
+            run_rollback=item is not None and item.is_repair,
+            pending_notifications=fail_notifs,
+            clear_pending=True,
         )
         errors[stage_name] = e
         changed = True

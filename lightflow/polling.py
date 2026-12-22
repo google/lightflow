@@ -51,7 +51,6 @@ effective_waiting_instructions_expr = (
 add_stamp = payload_lib.add_stamp
 payload_to_dict = payload_lib.payload_to_dict
 set_payload = payload_lib.set_payload
-redact_text_multi = payload_lib.redact_text_multi
 _COMPLETED = payload_lib._COMPLETED
 _FAILED = payload_lib._FAILED
 _RunCancelledError = executor_lib._RunCancelledError
@@ -112,6 +111,15 @@ class PollingMixin:
     workflow: schema.Lightflow
     _strict_expressions: bool
     _static_secret_values: tuple[str, ...]
+
+    def redact_text(
+        self,
+        text: str,
+        *payload_dicts: dict[str, Any],
+        stage_outputs: Sequence[dict[str, Any]] = (),
+        extra_secret_values: Collection[str] = (),
+    ) -> str:
+      ...
 
     def _redact(self, text: str, payload_dict: dict[str, Any]) -> str:
       ...
@@ -343,6 +351,98 @@ class PollingMixin:
     last_progress_msg = ""
     last_waiting_instr = ""
 
+    def _flush_suppressed_ticks(elapsed: float) -> None:
+      nonlocal suppressed_ticks
+      if suppressed_ticks > 0 and (
+          cancel_event is None or not cancel_event.is_set()
+      ):
+        notifications.safe_print(
+            f"  ⏳ [{stage_name}] ({suppressed_ticks} identical tick(s)"
+            f" suppressed, {_format_poll_elapsed(elapsed)} elapsed)",
+            flush=True,
+        )
+        suppressed_ticks = 0
+
+    def _commit_poll_tick(
+        new_payload: dict[str, Any], redacted_tick_msg: str
+    ) -> None:
+      nonlocal last_progress_msg
+      on_poll_tick(stage_name, new_payload, redacted_tick_msg)
+      self.apply_stage_result(
+          local_payload,
+          stage_name,
+          new_payload,
+          replace=False,
+      )
+      if redacted_tick_msg:
+        last_progress_msg = redacted_tick_msg
+
+    def _build_poll_yield_outcome(
+        elapsed: float,
+        *,
+        in_flight: bool = False,
+        waiting_instr: str = "",
+    ) -> _StageOutcome:
+      """Builds a redacted POLL_YIELD `_StageOutcome` after flushing ticks."""
+      _flush_suppressed_ticks(elapsed)
+      progress_note = (
+          f" (last progress: {last_progress_msg})" if last_progress_msg else ""
+      )
+      if in_flight:
+        if wait_cap_active:
+          reason_text = (
+              f"reached --max_poll_wait_seconds={max_poll_wait_seconds} after"
+              f" {elapsed:.1f}s"
+          )
+        else:
+          reason_text = f"polling timed out after {elapsed:.1f}s"
+        err_msg = (
+            f"Stage '{stage_name}' {reason_text} while a poll tick was still"
+            f" running{progress_note}. Yielding control back to"
+            " operator/agent. State is preserved; the tick's worker thread ends"
+            " with this process."
+        )
+        instr = last_waiting_instr
+      else:
+        if yield_after_first_tick:
+          err_msg = (
+              f"Stage '{stage_name}' reached --max_poll_wait_seconds=0 after 1"
+              f" probe{progress_note}. Yielding control back to"
+              " operator/agent. State is preserved."
+          )
+        elif timeout > 0 and elapsed >= timeout:
+          if wait_cap_active:
+            err_msg = (
+                f"Stage '{stage_name}' reached"
+                f" --max_poll_wait_seconds={max_poll_wait_seconds} after"
+                f" {elapsed:.1f}s{progress_note}. Yielding control back to"
+                " operator/agent. State is preserved."
+            )
+          else:
+            err_msg = (
+                f"Stage '{stage_name}' polling timed out after {elapsed:.1f}s"
+                f" waiting for external condition{progress_note}. Yielding"
+                " control back to operator/agent. State is preserved."
+            )
+        else:
+          err_msg = (
+              f"Stage '{stage_name}' polling exceeded max attempts"
+              f" ({max_attempts}){progress_note}. Yielding control back to"
+              " operator/agent. State is preserved."
+          )
+        instr = waiting_instr
+      if self.workflow.secret_keys or self._static_secret_values:
+        err_msg = self.redact_text(err_msg, local_payload, *secret_snapshots)
+        if instr:
+          instr = self.redact_text(instr, local_payload, *secret_snapshots)
+      return _StageOutcome(
+          stage_name=stage_name,
+          status=_FAILED,
+          message=err_msg,
+          instructions=instr,
+          is_poll_yield=True,
+      )
+
     def _check_poll_protected(
         prefix: str = "",
         *,
@@ -392,39 +492,8 @@ class PollingMixin:
             return tamper_outcome
           # The polling budget ran out while a tick was in flight: yield rather
           # than fail (and never roll back).
-          elapsed = time.monotonic() - start_time
-          if suppressed_ticks > 0 and (
-              cancel_event is None or not cancel_event.is_set()
-          ):
-            notifications.safe_print(
-                f"  ⏳ [{stage_name}] ({suppressed_ticks} identical tick(s)"
-                f" suppressed, {_format_poll_elapsed(elapsed)} elapsed)",
-                flush=True,
-            )
-            suppressed_ticks = 0
-          progress_note = (
-              f" (last progress: {last_progress_msg})"
-              if last_progress_msg
-              else ""
-          )
-          if wait_cap_active:
-            reason_text = (
-                f"reached --max_poll_wait_seconds={max_poll_wait_seconds} after"
-                f" {elapsed:.1f}s"
-            )
-          else:
-            reason_text = f"polling timed out after {elapsed:.1f}s"
-          return _StageOutcome(
-              stage_name=stage_name,
-              status=_FAILED,
-              message=(
-                  f"Stage '{stage_name}' {reason_text}"
-                  f" while a poll tick was still running{progress_note}."
-                  " Yielding control back to operator/agent. State is"
-                  " preserved; the tick's worker thread ends with this process."
-              ),
-              instructions=last_waiting_instr,
-              is_poll_yield=True,
+          return _build_poll_yield_outcome(
+              time.monotonic() - start_time, in_flight=True
           )
         tamper_outcome = _check_poll_protected(
             f"Polling tick failed: {e}. ", live_workers=tick_workers
@@ -456,14 +525,13 @@ class PollingMixin:
         return tamper_outcome
 
       if (self.workflow.secret_keys or self._static_secret_values) and message:
-        redacted_tick_msg = redact_text_multi(
+        redacted_tick_msg = self.redact_text(
             message,
-            (local_payload, *secret_snapshots),
-            self.workflow.secret_keys,
+            local_payload,
+            *secret_snapshots,
             stage_outputs=(
                 (new_payload,) if isinstance(new_payload, dict) else ()
             ),
-            extra_secret_values=self._static_secret_values,
         )
       else:
         redacted_tick_msg = message
@@ -486,13 +554,7 @@ class PollingMixin:
             stage_statuses=ancestor_statuses,
         )
       except Exception as e:  # pylint: disable=broad-exception-caught
-        on_poll_tick(stage_name, new_payload, redacted_tick_msg)
-        self.apply_stage_result(
-            local_payload,
-            stage_name,
-            new_payload,
-            replace=False,
-        )
+        _commit_poll_tick(new_payload, redacted_tick_msg)
         return self._fail_outcome(
             stage_name,
             stage,
@@ -520,15 +582,7 @@ class PollingMixin:
                 cancel_event=cancel_event,
                 extra_redaction_payloads=(local_payload, *secret_snapshots),
             )
-        on_poll_tick(stage_name, new_payload, redacted_tick_msg)
-        self.apply_stage_result(
-            local_payload,
-            stage_name,
-            new_payload,
-            replace=False,
-        )
-        if redacted_tick_msg:
-          last_progress_msg = redacted_tick_msg
+        _commit_poll_tick(new_payload, redacted_tick_msg)
         if redacted_tick_msg:
           completed_msg = (
               f"Polling condition met after {attempts} attempts:"
@@ -543,15 +597,7 @@ class PollingMixin:
             info_message=redacted_tick_msg,
         )
 
-      on_poll_tick(stage_name, new_payload, redacted_tick_msg)
-      self.apply_stage_result(
-          local_payload,
-          stage_name,
-          new_payload,
-          replace=False,
-      )
-      if redacted_tick_msg:
-        last_progress_msg = redacted_tick_msg
+      _commit_poll_tick(new_payload, redacted_tick_msg)
 
       # Evaluate optional waiting guidance so `status` and `POLL_YIELD` surface
       # exact links/actions needed to unblock this poll.
@@ -581,11 +627,8 @@ class PollingMixin:
         if waiting_instr and (
             self.workflow.secret_keys or self._static_secret_values
         ):
-          waiting_instr = redact_text_multi(
-              waiting_instr,
-              (local_payload, *secret_snapshots),
-              self.workflow.secret_keys,
-              extra_secret_values=self._static_secret_values,
+          waiting_instr = self.redact_text(
+              waiting_instr, local_payload, *secret_snapshots
           )
         if waiting_instr != last_waiting_instr:
           last_waiting_instr = waiting_instr
@@ -601,13 +644,7 @@ class PollingMixin:
       ):
         redacted_msg = redacted_tick_msg
         if attempts == 1 or redacted_msg != last_printed_msg:
-          if suppressed_ticks > 0:
-            notifications.safe_print(
-                f"  ⏳ [{stage_name}] ({suppressed_ticks} identical tick(s)"
-                f" suppressed, {_format_poll_elapsed(elapsed)} elapsed)",
-                flush=True,
-            )
-            suppressed_ticks = 0
+          _flush_suppressed_ticks(elapsed)
           notifications.safe_print(
               f"  ⏳ [{stage_name}] {redacted_msg}", flush=True
           )
@@ -630,69 +667,7 @@ class PollingMixin:
           or (timeout > 0 and elapsed >= timeout)
           or (max_attempts > 0 and attempts >= max_attempts)
       ):
-        if suppressed_ticks > 0 and (
-            cancel_event is None or not cancel_event.is_set()
-        ):
-          notifications.safe_print(
-              f"  ⏳ [{stage_name}] ({suppressed_ticks} identical tick(s)"
-              f" suppressed, {_format_poll_elapsed(elapsed)} elapsed)",
-              flush=True,
-          )
-          suppressed_ticks = 0
-        progress_note = (
-            f" (last progress: {last_progress_msg})"
-            if last_progress_msg
-            else ""
-        )
-        if yield_after_first_tick:
-          err_msg = (
-              f"Stage '{stage_name}' reached --max_poll_wait_seconds=0 after 1"
-              f" probe{progress_note}. Yielding control back to"
-              " operator/agent. State is preserved."
-          )
-        elif timeout > 0 and elapsed >= timeout:
-          if wait_cap_active:
-            err_msg = (
-                f"Stage '{stage_name}' reached"
-                f" --max_poll_wait_seconds={max_poll_wait_seconds} after"
-                f" {elapsed:.1f}s{progress_note}. Yielding control back to"
-                " operator/agent. State is preserved."
-            )
-          else:
-            err_msg = (
-                f"Stage '{stage_name}' polling timed out after {elapsed:.1f}s"
-                f" waiting for external condition{progress_note}. Yielding"
-                " control back to operator/agent. State is preserved."
-            )
-        else:
-          err_msg = (
-              f"Stage '{stage_name}' polling exceeded max attempts"
-              f" ({max_attempts}){progress_note}. Yielding control back to"
-              " operator/agent. State is preserved."
-          )
-
-        if self.workflow.secret_keys or self._static_secret_values:
-          yield_sources = (local_payload, *secret_snapshots)
-          err_msg = redact_text_multi(
-              err_msg,
-              yield_sources,
-              self.workflow.secret_keys,
-              extra_secret_values=self._static_secret_values,
-          )
-          if waiting_instr:
-            waiting_instr = redact_text_multi(
-                waiting_instr,
-                yield_sources,
-                self.workflow.secret_keys,
-                extra_secret_values=self._static_secret_values,
-            )
-        return _StageOutcome(
-            stage_name=stage_name,
-            status=_FAILED,
-            message=err_msg,
-            instructions=waiting_instr,
-            is_poll_yield=True,
-        )
+        return _build_poll_yield_outcome(elapsed, waiting_instr=waiting_instr)
 
       sleep_for = (
           min(interval, max(0.0, timeout - elapsed))

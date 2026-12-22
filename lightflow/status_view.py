@@ -41,7 +41,6 @@ except ImportError:
 
 # pylint: disable=protected-access
 LightflowRunningError = state_lib.LightflowRunningError
-LightflowStateNotFoundError = state_lib.LightflowStateNotFoundError
 PassportManager = state_lib.PassportManager
 _LAST_PROGRESS_RE = state_lib._LAST_PROGRESS_RE
 _STAMP_ICONS = state_lib._STAMP_ICONS
@@ -57,7 +56,6 @@ _raise_for_run_state = state_lib._raise_for_run_state
 _record_manifest_path = state_lib._record_manifest_path
 _stamp_epoch = state_lib._stamp_epoch
 collect_runs = state_lib.collect_runs
-effective_status_name = state_lib.effective_status_name
 generate_status_mermaid = dry_run_lib.generate_status_mermaid
 run_state = state_lib.run_state
 
@@ -354,10 +352,6 @@ def _print_dispatched_subagents_status(
       if payload_dict is not None
       else engine.payload_to_dict(passport.payload)
   )
-  secret_keys = lightflow_proto.secret_keys
-  static_secrets = state_lib.collect_static_secret_values(
-      lightflow_proto.stages, secret_keys
-  )
   explicit_sd = bool(getattr(runner, "cli_state_dir", None))
   by_did: dict[str, list[str]] = {}
   for s_name in dispatched:
@@ -371,37 +365,23 @@ def _print_dispatched_subagents_status(
     ready_all: list[str] = []
     receipt_statuses: dict[str, tuple[str, str]] = {}
     for s_name in s_names:
-      seen_dids: list[str] = []
-      for hist in reversed(list(passport.stamps)):
-        if hist.stage_name != s_name:
-          continue
-        if not engine.is_subagent_dispatch_stamp(hist):
-          break
-        h_did = getattr(hist, "dispatch_id", "") or ""
-        if h_did and h_did not in seen_dids:
-          seen_dids.append(h_did)
-      for h_did in seen_dids:
-        inspected = subagent_dispatch.inspect_receipt_details(
-            dispatch_dir, h_did, [s_name]
-        )
-        if s_name in inspected:
-          ready_all.append(s_name)
-          rec_status, rec_detail, rec_output = inspected[s_name]
-          if rec_detail:
-            rec_detail = engine.summarise(
-                engine.redact_text_multi(
-                    rec_detail,
-                    (resolved_payload,),
-                    secret_keys,
-                    stage_outputs=(rec_output,)
-                    if rec_output is not None
-                    else (),
-                    extra_secret_values=static_secrets,
-                )
-            )
-          receipt_statuses[s_name] = (rec_status, rec_detail)
-          all_receipt_statuses[s_name] = (rec_status, rec_detail)
-          break
+      seen_dids = engine.trailing_dispatch_ids(passport.stamps, s_name)
+      found = subagent_dispatch.find_latest_receipt_detail(
+          dispatch_dir, seen_dids, s_name
+      )
+      if found is not None:
+        _, rec_status, rec_detail, rec_output = found
+        ready_all.append(s_name)
+        if rec_detail:
+          rec_detail = engine.summarise(
+              runner.redact_text(
+                  rec_detail,
+                  resolved_payload,
+                  stage_outputs=(rec_output,) if rec_output is not None else (),
+              )
+          )
+        receipt_statuses[s_name] = (rec_status, rec_detail)
+        all_receipt_statuses[s_name] = (rec_status, rec_detail)
     print(
         f"\nDispatched subagent stage(s) [dispatch_id={did}]:"
         f" {', '.join(s_names)}"
@@ -425,6 +405,19 @@ def _print_dispatched_subagents_status(
           f" receipt(s) without re-running failed stage(s): {ingest_cmds}"
       )
   return primary_did, all_receipt_statuses
+
+
+def _format_indented_instruction(
+    runner: engine.LightflowEngine,
+    text: str,
+    payload_dict: dict[str, Any],
+) -> str:
+  """Redacts and indents multi-line stamp instructions for `status` output."""
+  return (
+      runner.redact_text(text, payload_dict)
+      .replace("\r\n", "\n")
+      .replace("\n", "\n    ")
+  )
 
 
 def _env_preservation_note(*, explicit_state_dir: bool = False) -> str:
@@ -671,28 +664,10 @@ class StatusViewMixin:
             "error": init_msg,
         }
         raise LightflowRunningError(init_msg)
-      state_root = os.path.dirname(pm.resolved_path)
-      where = (
-          f"under {state_root}"
-          if os.path.isdir(state_root)
-          else f"under {state_root} (that directory does not exist)"
+      self._last_json_result, err = state_lib.build_not_found_error(
+          pm, log_id, norm_state_dir, context="status"
       )
-      self._last_json_result = {
-          "lightflow": None,
-          "log_id": pm.workflow_id,
-          "state_dir": norm_state_dir,
-          "state": "NOT_FOUND",
-      }
-      if norm_state_dir:
-        raise LightflowStateNotFoundError(
-            f"No execution state found for log ID '{log_id}' {where}."
-            " Check --state_dir, or run"
-            f" 'list --state_dir={shlex.quote(norm_state_dir)}'."
-        )
-      raise LightflowStateNotFoundError(
-          f"No execution state found for log ID '{log_id}' {where}."
-          " Check LIGHTFLOW_STATE_DIR, or run 'list'."
-      )
+      raise err
     lightflow_path = _manifest_for_run(
         lightflow or workflow, passport, log_id, engine.resolve_lightflow_path
     )
@@ -745,11 +720,7 @@ class StatusViewMixin:
         loop_compat_error = str(oe)
         print(f"⚠️ {loop_compat_error}", file=sys.stderr)
 
-    latest: dict[str, schema.Stamp] = {}
-    for stamp in passport.stamps:
-      if engine.is_program_changed_stamp(stamp):
-        continue
-      latest[stamp.stage_name] = stamp
+    latest = engine.latest_stamps_by_stage(passport.stamps)
 
     # Effective status per stage. A rejected gate is stamped FAILED, and so is
     # every stage the engine never ran because an upstream stage failed; tell
@@ -760,33 +731,27 @@ class StatusViewMixin:
     else:
       active_workflow = lightflow_proto
     stages_by_name = {s.name: s for s in active_workflow.stages}
-    effective: dict[str, str] = {}
-    for stage_name in ordered_stages:
-      stamp = latest.get(stage_name)
-      if stamp is None:
-        effective[stage_name] = ""
-        continue
-      effective[stage_name] = effective_status_name(stamp)
-
-    dispatched = [s for s in ordered_stages if effective[s] == "DISPATCHED"]
-    repairing = [s for s in ordered_stages if effective[s] == "REPAIR"]
-    paused = [s for s in ordered_stages if effective[s] == "PAUSED"]
-    failed = [s for s in ordered_stages if effective[s] == "FAILED"]
-    rejected = [s for s in ordered_stages if effective[s] == "REJECTED"]
-    waiting = [s for s in ordered_stages if effective[s] == "WAITING"]
-    unfinished = [
-        s
-        for s in ordered_stages
-        if effective[s] not in ("COMPLETED", "SKIPPED")
-    ]
+    part = state_lib.partition_stages_by_status(ordered_stages, latest)
+    effective = part.effective
+    dispatched = part.dispatched
+    repairing = part.repairing
+    paused = part.paused
+    failed = part.failed
+    rejected = part.rejected
+    waiting = part.waiting
+    unfinished = part.unfinished
     # Same precedence as the run footer: a decided failure outranks an open
     # gate, and an open gate outranks a polling yield.
     state = run_state(ordered_stages, passport.stamps, running=running)
     payload_dict = engine.payload_to_dict(passport.payload)
     secret_keys = active_workflow.secret_keys
-    static_secrets = state_lib.collect_static_secret_values(
-        active_workflow.stages, secret_keys
-    )
+    raw_static = getattr(runner, "_static_secret_values", None)
+    if isinstance(raw_static, (list, tuple)):
+      static_secrets = raw_static
+    else:
+      static_secrets = engine.collect_static_secret_values(
+          active_workflow.stages, secret_keys
+      )
 
     shown_id = pm.workflow_id
     if not os.path.isabs(os.path.expanduser(shown_id)):
@@ -885,26 +850,14 @@ class StatusViewMixin:
       json_schema = action.json_schema if action else ""
       print(f"\nPaused at operator action '{stage_name}':")
       if stamp.instructions:
-        shown_instr = (
-            engine.redact_text_multi(
-                stamp.instructions,
-                (payload_dict,),
-                secret_keys,
-                extra_secret_values=static_secrets,
-            )
-            .replace("\r\n", "\n")
-            .replace("\n", "\n    ")
+        shown_instr = _format_indented_instruction(
+            runner, stamp.instructions, payload_dict
         )
         print(f"  Instructions: {shown_instr}")
       if json_schema:
         print(f"  Payload Schema: {json_schema}")
       if paused_stage is not None and paused_stage.post_condition:
-        shown_pc = engine.redact_text_multi(
-            paused_stage.post_condition,
-            (payload_dict,),
-            secret_keys,
-            extra_secret_values=static_secrets,
-        )
+        shown_pc = runner.redact_text(paused_stage.post_condition, payload_dict)
         print(f"  Post-condition: {shown_pc}")
       if stamp.resume_command and not loop_compat_error:
         shown_resume = state_lib._resume_cmd_with_state_dir(
@@ -917,30 +870,16 @@ class StatusViewMixin:
       stamp = latest[stage_name]
       print(f"\nQueued for repair at subagent stage '{stage_name}':")
       if stamp.instructions:
-        shown_instr = (
-            engine.redact_text_multi(
-                stamp.instructions,
-                (payload_dict,),
-                secret_keys,
-                extra_secret_values=static_secrets,
-            )
-            .replace("\r\n", "\n")
-            .replace("\n", "\n    ")
+        shown_instr = _format_indented_instruction(
+            runner, stamp.instructions, payload_dict
         )
         print(f"  Repair Feedback: {shown_instr}")
 
     for stage_name in waiting:
       stamp = latest[stage_name]
       if stamp.instructions:
-        shown_instr = (
-            engine.redact_text_multi(
-                stamp.instructions,
-                (payload_dict,),
-                secret_keys,
-                extra_secret_values=static_secrets,
-            )
-            .replace("\r\n", "\n")
-            .replace("\n", "\n    ")
+        shown_instr = _format_indented_instruction(
+            runner, stamp.instructions, payload_dict
         )
         print(f"\nWaiting on polling stage '{stage_name}':")
         print(f"  Instructions: {shown_instr}")
@@ -950,15 +889,8 @@ class StatusViewMixin:
         if effective[stage_name] == "PENDING":
           stamp = latest[stage_name]
           if stamp.instructions:
-            shown_instr = (
-                engine.redact_text_multi(
-                    stamp.instructions,
-                    (payload_dict,),
-                    secret_keys,
-                    extra_secret_values=static_secrets,
-                )
-                .replace("\r\n", "\n")
-                .replace("\n", "\n    ")
+            shown_instr = _format_indented_instruction(
+                runner, stamp.instructions, payload_dict
             )
             print(f"\nPolling stage '{stage_name}' (in progress):")
             print(f"  Instructions: {shown_instr}")
@@ -1028,6 +960,7 @@ class StatusViewMixin:
         stages_by_name=stages_by_name,
         payload_dict=payload_dict,
         secret_keys=secret_keys,
+        static_secret_values=static_secrets,
         resume_command=(
             resume_hint
             if state != "COMPLETED" and not loop_compat_error

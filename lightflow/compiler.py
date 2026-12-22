@@ -54,74 +54,176 @@ extract_payload_key_refs = cel_lite.extract_payload_key_refs
 has_opaque_payload_access = cel_lite.has_opaque_payload_access
 
 
+def _effective_expr_or_template(
+    owner: str,
+    expr_field: str,
+    expr_val: str,
+    tmpl_field: str,
+    tmpl_val: str,
+    *,
+    empty_template_msg: str,
+    return_expr_fallback: bool = True,
+) -> str:
+  """Resolves mutually exclusive expression vs `*_template` fields to CEL."""
+  if expr_val and tmpl_val:
+    raise EngineError(
+        f"{owner} cannot set both '{expr_field}' and '{tmpl_field}'; choose"
+        " one."
+    )
+  if tmpl_val:
+    if not tmpl_val.strip():
+      raise EngineError(f"{owner}.{tmpl_field} {empty_template_msg}")
+    return template_to_cel(tmpl_val)
+  return expr_val if return_expr_fallback else ""
+
+
 def effective_operator_instructions_expr(
     action: schema.OperatorAction,
 ) -> str:
   """Returns the CEL expression for an `operator_action`'s instructions."""
-  if action.instructions and action.instructions_template:
-    raise EngineError(
-        "operator_action cannot set both 'instructions' and"
-        " 'instructions_template'; choose one."
-    )
-  if action.instructions_template:
-    if not action.instructions_template.strip():
-      raise EngineError(
-          "operator_action.instructions_template must be a non-empty template."
-      )
-    return template_to_cel(action.instructions_template)
-  return action.instructions
+  return _effective_expr_or_template(
+      "operator_action",
+      "instructions",
+      action.instructions,
+      "instructions_template",
+      action.instructions_template,
+      empty_template_msg="must be a non-empty template.",
+  )
 
 
 def effective_waiting_instructions_expr(
     policy: schema.PollingPolicy,
 ) -> str:
   """Returns the CEL expression for a `polling_policy`'s waiting guidance."""
-  if policy.waiting_instructions and policy.waiting_instructions_template:
-    raise EngineError(
-        "polling_policy cannot set both 'waiting_instructions' and"
-        " 'waiting_instructions_template'; choose one."
-    )
-  if policy.waiting_instructions_template:
-    if not policy.waiting_instructions_template.strip():
-      raise EngineError(
-          "polling_policy.waiting_instructions_template cannot be an empty or"
-          " whitespace-only template."
-      )
-    return template_to_cel(policy.waiting_instructions_template)
-  return policy.waiting_instructions
+  return _effective_expr_or_template(
+      "polling_policy",
+      "waiting_instructions",
+      policy.waiting_instructions,
+      "waiting_instructions_template",
+      policy.waiting_instructions_template,
+      empty_template_msg="cannot be an empty or whitespace-only template.",
+  )
 
 
 def effective_subagent_prompt_expr(action: schema.SubagentAction) -> str:
   """Returns the CEL expression for a `subagent_action`'s prompt."""
-  if action.prompt and action.prompt_template:
-    raise EngineError(
-        "subagent_action cannot set both 'prompt' and 'prompt_template';"
-        " choose one."
-    )
-  if action.prompt_template:
-    if not action.prompt_template.strip():
-      raise EngineError(
-          "subagent_action.prompt_template must be a non-empty template."
-      )
-    return template_to_cel(action.prompt_template)
-  return action.prompt
+  return _effective_expr_or_template(
+      "subagent_action",
+      "prompt",
+      action.prompt,
+      "prompt_template",
+      action.prompt_template,
+      empty_template_msg="must be a non-empty template.",
+  )
 
 
 def effective_subagent_role_expr(action: schema.SubagentAction) -> str:
   """Returns the CEL expression for `role_template`, or '' when static."""
-  if action.role and action.role_template:
+  return _effective_expr_or_template(
+      "subagent_action",
+      "role",
+      action.role,
+      "role_template",
+      action.role_template,
+      empty_template_msg="cannot be an empty or whitespace-only template.",
+      return_expr_fallback=False,
+  )
+
+
+def _check_range(
+    stage_name: str,
+    obj: Any,
+    field_name: str,
+    label: str,
+    lo: float,
+    hi: float,
+) -> None:
+  """Validates an optional numeric field against `[lo, hi]`."""
+  if not obj.HasField(field_name):
+    return
+  val = getattr(obj, field_name)
+  if val is not None and (val < lo or val > hi):
     raise EngineError(
-        "subagent_action cannot set both 'role' and 'role_template';"
-        " choose one."
+        f"Stage '{stage_name}': {label} must be between {lo} and {hi},"
+        f" got {val}."
     )
-  if action.role_template:
-    if not action.role_template.strip():
-      raise EngineError(
-          "subagent_action.role_template cannot be an empty or"
-          " whitespace-only template."
+
+
+def _parse_expr_or_template(
+    stage_name: str,
+    owner: str,
+    expr_field: str,
+    expr_val: str,
+    tmpl_field: str,
+    tmpl_val: str,
+    *,
+    required: bool,
+) -> Optional[tuple[str, Optional[ast.Expression]]]:
+  """Validates and parses an expression or `*_template` field pair.
+
+  Args:
+    stage_name: Owning stage name for error context.
+    owner: Policy/action field owner name (e.g. `"operator_action"`).
+    expr_field: Expression field name.
+    expr_val: Raw expression string.
+    tmpl_field: Template field name.
+    tmpl_val: Raw template string.
+    required: When False and both fields are empty, returns None.
+
+  Returns:
+    `(qualified_field_label, parsed_ast)`, or None when optional and unset.
+  """
+  if expr_val and tmpl_val:
+    raise EngineError(
+        f"Stage '{stage_name}': {owner} cannot set both '{expr_field}' and"
+        f" '{tmpl_field}'; choose one."
+    )
+  if tmpl_val:
+    if not tmpl_val.strip():
+      suffix = (
+          "must be a non-empty template."
+          if required
+          else "cannot be an empty or whitespace-only template."
       )
-    return template_to_cel(action.role_template)
-  return ""
+      raise EngineError(f"Stage '{stage_name}': {owner}.{tmpl_field} {suffix}")
+    try:
+      tree = parse_expression(template_to_cel(tmpl_val))
+    except (SyntaxError, ValueError) as e:
+      raise EngineError(
+          f"Stage '{stage_name}': {owner}.{tmpl_field} is not a valid"
+          f" template: {e}"
+      ) from e
+    return f"{owner}.{tmpl_field}", tree
+  if not expr_val:
+    if not required:
+      return None
+    raise EngineError(
+        f"Stage '{stage_name}': {owner}.{expr_field} must be a non-empty"
+        f" expression (or set {tmpl_field})."
+    )
+  if not expr_val.strip():
+    suffix = (
+        f"must be a non-empty expression (or set {tmpl_field})."
+        if required
+        else "cannot be an empty or whitespace-only expression."
+    )
+    raise EngineError(f"Stage '{stage_name}': {owner}.{expr_field} {suffix}")
+  try:
+    tree = parse_expression(expr_val)
+  except (SyntaxError, ValueError) as e:
+    hint = ""
+    if "exceeds maximum" not in str(e):
+      hint = (
+          ". It is evaluated, not emitted verbatim, so a constant has to be"
+          " quoted inside the string -- \"'some text'\" rather than"
+          f' "some text" (or use {tmpl_field} for plain text with'
+          " ${...} interpolation)."
+      )
+    raise EngineError(
+        f"Stage '{stage_name}': {owner}.{expr_field} is not a parseable"
+        f" expression: {e}{hint}"
+    ) from e
+  return f"{owner}.{expr_field}", tree
 
 
 def effective_subagent_toolset(action: schema.SubagentAction) -> str:
@@ -691,6 +793,19 @@ class CompilerMixin:
           f" JSON-serializable: {e}"
       ) from e
 
+  def _check_registered_action(
+      self, stage_name: str, action_id: str, *, role_prefix: str = ""
+  ) -> None:
+    """Raises `EngineError` if `action_id` is not registered in the manifest."""
+    if action_id not in self._action_imports:
+      prefix = f" {role_prefix}" if role_prefix else ""
+      raise EngineError(
+          f"Stage '{stage_name}'{prefix} references unregistered action ID"
+          f" '{action_id}'."
+          + _did_you_mean(action_id, self._action_imports)
+          + f" Defined actions: {list(self._action_imports.keys())}"
+      )
+
   def _validate_stage(
       self,
       stage: schema.Stage,
@@ -704,14 +819,7 @@ class CompilerMixin:
             + _did_you_mean(dep, self._stages_by_name)
         )
     if stage.HasField("python_action") and stage.python_action:
-      action_id = stage.python_action.action_id
-      if action_id not in self._action_imports:
-        raise EngineError(
-            f"Stage '{stage.name}' references unregistered action ID"
-            f" '{action_id}'."
-            + _did_you_mean(action_id, self._action_imports)
-            + f" Defined actions: {list(self._action_imports.keys())}"
-        )
+      self._check_registered_action(stage.name, stage.python_action.action_id)
       self._validate_dry_run_output(
           stage.name, "python_action", stage.python_action
       )
@@ -721,26 +829,22 @@ class CompilerMixin:
         and stage.polling_policy.HasField("poll_tick_action")
         and stage.polling_policy.poll_tick_action
     ):
-      action_id = stage.polling_policy.poll_tick_action.action_id
-      if action_id not in self._action_imports:
-        raise EngineError(
-            f"Stage '{stage.name}' polling tick references unregistered"
-            f" action ID '{action_id}'. Defined actions:"
-            f" {list(self._action_imports.keys())}"
-        )
+      self._check_registered_action(
+          stage.name,
+          stage.polling_policy.poll_tick_action.action_id,
+          role_prefix="polling tick",
+      )
       self._validate_dry_run_output(
           stage.name,
           "polling_policy.poll_tick_action",
           stage.polling_policy.poll_tick_action,
       )
     if stage.HasField("rollback_action") and stage.rollback_action:
-      action_id = stage.rollback_action.action_id
-      if action_id not in self._action_imports:
-        raise EngineError(
-            f"Stage '{stage.name}' rollback references unregistered action ID"
-            f" '{action_id}'. Defined actions:"
-            f" {list(self._action_imports.keys())}"
-        )
+      self._check_registered_action(
+          stage.name,
+          stage.rollback_action.action_id,
+          role_prefix="rollback",
+      )
       if stage.rollback_action.HasField("dry_run_output"):
         raise EngineError(
             f"Stage '{stage.name}': rollback_action cannot set dry_run_output."
@@ -799,62 +903,52 @@ class CompilerMixin:
         )
     if stage.HasField("retry_policy") and stage.retry_policy:
       policy = stage.retry_policy
-      if policy.HasField("max_attempts") and policy.max_attempts is not None:
-        if policy.max_attempts < 1 or policy.max_attempts > 20:
-          raise EngineError(
-              f"Stage '{stage.name}': retry_policy.max_attempts must be"
-              f" between 1 and 20, got {policy.max_attempts}."
-          )
-      if (
-          policy.HasField("initial_backoff_seconds")
-          and policy.initial_backoff_seconds is not None
-      ):
-        if (
-            policy.initial_backoff_seconds < 1
-            or policy.initial_backoff_seconds > 3600
-        ):
-          raise EngineError(
-              f"Stage '{stage.name}': retry_policy.initial_backoff_seconds"
-              " must be between 1 and 3600, got"
-              f" {policy.initial_backoff_seconds}."
-          )
-      if (
-          policy.HasField("backoff_multiplier")
-          and policy.backoff_multiplier is not None
-      ):
-        if policy.backoff_multiplier < 1.0 or policy.backoff_multiplier > 10.0:
-          raise EngineError(
-              f"Stage '{stage.name}': retry_policy.backoff_multiplier"
-              " must be between 1.0 and 10.0, got"
-              f" {policy.backoff_multiplier}."
-          )
+      _check_range(
+          stage.name, policy, "max_attempts", "retry_policy.max_attempts", 1, 20
+      )
+      _check_range(
+          stage.name,
+          policy,
+          "initial_backoff_seconds",
+          "retry_policy.initial_backoff_seconds",
+          1,
+          3600,
+      )
+      _check_range(
+          stage.name,
+          policy,
+          "backoff_multiplier",
+          "retry_policy.backoff_multiplier",
+          1.0,
+          10.0,
+      )
 
     if stage.HasField("polling_policy") and stage.polling_policy:
       policy = stage.polling_policy
-      if (
-          policy.HasField("interval_seconds")
-          and policy.interval_seconds is not None
-      ):
-        if policy.interval_seconds < 1 or policy.interval_seconds > 3600:
-          raise EngineError(
-              f"Stage '{stage.name}': polling_policy.interval_seconds must"
-              f" be between 1 and 3600, got {policy.interval_seconds}."
-          )
-      if (
-          policy.HasField("timeout_seconds")
-          and policy.timeout_seconds is not None
-      ):
-        if policy.timeout_seconds < 0 or policy.timeout_seconds > 86400:
-          raise EngineError(
-              f"Stage '{stage.name}': polling_policy.timeout_seconds must"
-              f" be between 0 and 86400, got {policy.timeout_seconds}."
-          )
-      if policy.HasField("max_attempts") and policy.max_attempts is not None:
-        if policy.max_attempts < 0 or policy.max_attempts > 1000:
-          raise EngineError(
-              f"Stage '{stage.name}': polling_policy.max_attempts must"
-              f" be between 0 and 1000, got {policy.max_attempts}."
-          )
+      _check_range(
+          stage.name,
+          policy,
+          "interval_seconds",
+          "polling_policy.interval_seconds",
+          1,
+          3600,
+      )
+      _check_range(
+          stage.name,
+          policy,
+          "timeout_seconds",
+          "polling_policy.timeout_seconds",
+          0,
+          86400,
+      )
+      _check_range(
+          stage.name,
+          policy,
+          "max_attempts",
+          "polling_policy.max_attempts",
+          0,
+          1000,
+      )
       if (
           policy.HasField("timeout_seconds")
           and policy.timeout_seconds == 0
@@ -880,55 +974,17 @@ class CompilerMixin:
       parsed_expressions.setdefault(stage.name, []).append(
           ("polling_policy.condition", cond_tree)
       )
-      if policy.waiting_instructions and policy.waiting_instructions_template:
-        raise EngineError(
-            f"Stage '{stage.name}': polling_policy cannot set both"
-            " 'waiting_instructions' and 'waiting_instructions_template';"
-            " choose one."
-        )
-      if policy.waiting_instructions_template:
-        if not policy.waiting_instructions_template.strip():
-          raise EngineError(
-              f"Stage '{stage.name}':"
-              " polling_policy.waiting_instructions_template cannot be an"
-              " empty or whitespace-only template."
-          )
-        try:
-          wait_expr = template_to_cel(policy.waiting_instructions_template)
-          wait_instr_tree = parse_expression(wait_expr)
-        except (SyntaxError, ValueError) as e:
-          raise EngineError(
-              f"Stage '{stage.name}':"
-              " polling_policy.waiting_instructions_template is not a valid"
-              f" template: {e}"
-          ) from e
-        parsed_expressions.setdefault(stage.name, []).append(
-            ("polling_policy.waiting_instructions_template", wait_instr_tree)
-        )
-      elif policy.waiting_instructions:
-        if not policy.waiting_instructions.strip():
-          raise EngineError(
-              f"Stage '{stage.name}': polling_policy.waiting_instructions"
-              " cannot be an empty or whitespace-only expression."
-          )
-        try:
-          wait_instr_tree = parse_expression(policy.waiting_instructions)
-        except (SyntaxError, ValueError) as e:
-          hint = ""
-          if "exceeds maximum" not in str(e):
-            hint = (
-                ". It is evaluated, not emitted verbatim, so a constant has"
-                " to be quoted inside the string -- \"'some text'\" rather"
-                ' than "some text" (or use waiting_instructions_template for'
-                " plain text with ${...} interpolation)."
-            )
-          raise EngineError(
-              f"Stage '{stage.name}': polling_policy.waiting_instructions is"
-              f" not a parseable expression: {e}{hint}"
-          ) from e
-        parsed_expressions.setdefault(stage.name, []).append(
-            ("polling_policy.waiting_instructions", wait_instr_tree)
-        )
+      wait_parsed = _parse_expr_or_template(
+          stage.name,
+          "polling_policy",
+          "waiting_instructions",
+          policy.waiting_instructions,
+          "waiting_instructions_template",
+          policy.waiting_instructions_template,
+          required=False,
+      )
+      if wait_parsed is not None:
+        parsed_expressions.setdefault(stage.name, []).append(wait_parsed)
     if stage.run_if:
       if not stage.run_if.strip():
         raise EngineError(
@@ -962,53 +1018,17 @@ class CompilerMixin:
             " stages."
         )
       op_action = stage.operator_action
-      if op_action.instructions and op_action.instructions_template:
-        raise EngineError(
-            f"Stage '{stage.name}': operator_action cannot set both"
-            " 'instructions' and 'instructions_template'; choose one."
-        )
-      if op_action.instructions_template:
-        if not op_action.instructions_template.strip():
-          raise EngineError(
-              f"Stage '{stage.name}': operator_action.instructions_template"
-              " must be a non-empty template."
-          )
-        try:
-          instr_expr = template_to_cel(op_action.instructions_template)
-          instr_tree = parse_expression(instr_expr)
-        except (SyntaxError, ValueError) as e:
-          raise EngineError(
-              f"Stage '{stage.name}': operator_action.instructions_template is"
-              f" not a valid template: {e}"
-          ) from e
-        parsed_expressions.setdefault(stage.name, []).append(
-            ("operator_action.instructions_template", instr_tree)
-        )
-      else:
-        expression = op_action.instructions
-        if not expression or not expression.strip():
-          raise EngineError(
-              f"Stage '{stage.name}': operator_action.instructions must be a"
-              " non-empty expression (or set instructions_template)."
-          )
-        try:
-          instr_tree = parse_expression(expression)
-        except (SyntaxError, ValueError) as e:
-          hint = ""
-          if "exceeds maximum" not in str(e):
-            hint = (
-                ". It is evaluated, not emitted verbatim, so a constant has to"
-                " be quoted inside the string -- \"'some text'\" rather than"
-                ' "some text" (or use instructions_template for plain text'
-                " with ${...} interpolation)."
-            )
-          raise EngineError(
-              f"Stage '{stage.name}': operator_action.instructions is not a"
-              f" parseable expression: {e}{hint}"
-          ) from e
-        parsed_expressions.setdefault(stage.name, []).append(
-            ("operator_action.instructions", instr_tree)
-        )
+      instr_parsed = _parse_expr_or_template(
+          stage.name,
+          "operator_action",
+          "instructions",
+          op_action.instructions,
+          "instructions_template",
+          op_action.instructions_template,
+          required=True,
+      )
+      assert instr_parsed is not None
+      parsed_expressions.setdefault(stage.name, []).append(instr_parsed)
 
     if (
         stage.HasField("operator_action")
@@ -1036,12 +1056,9 @@ class CompilerMixin:
         )
     if stage.HasField("subagent_action") and stage.subagent_action:
       self._validate_subagent_action(stage, parsed_expressions)
-    if stage.HasField("timeout_seconds") and stage.timeout_seconds is not None:
-      if stage.timeout_seconds < 0 or stage.timeout_seconds > 86400:
-        raise EngineError(
-            f"Stage '{stage.name}': timeout_seconds must be between 0 and"
-            f" 86400, got {stage.timeout_seconds}."
-        )
+    _check_range(
+        stage.name, stage, "timeout_seconds", "timeout_seconds", 0, 86400
+    )
     for idx, p_path in enumerate(stage.protected_paths):
       if not isinstance(p_path, str) or not p_path.strip() or "\x00" in p_path:
         raise EngineError(
@@ -1140,27 +1157,22 @@ class CompilerMixin:
       )
     action = stage.subagent_action
     assert action is not None
-    if action.prompt and action.prompt_template:
-      raise EngineError(
-          f"Stage '{stage.name}': subagent_action cannot set both 'prompt' and"
-          " 'prompt_template'; choose one."
-      )
     if action.role and action.role_template:
       raise EngineError(
           f"Stage '{stage.name}': subagent_action cannot set both 'role' and"
           " 'role_template'; choose one."
       )
-    if action.prompt_template:
-      if not action.prompt_template.strip():
-        raise EngineError(
-            f"Stage '{stage.name}': subagent_action.prompt_template must be a"
-            " non-empty template."
-        )
-    elif not action.prompt or not action.prompt.strip():
-      raise EngineError(
-          f"Stage '{stage.name}': subagent_action.prompt must be a non-empty"
-          " expression (or set prompt_template)."
-      )
+    prompt_parsed = _parse_expr_or_template(
+        stage.name,
+        "subagent_action",
+        "prompt",
+        action.prompt,
+        "prompt_template",
+        action.prompt_template,
+        required=True,
+    )
+    assert prompt_parsed is not None
+    prompt_label, prompt_tree = prompt_parsed
     if action.json_schema and action.json_schema.strip():
       try:
         schema_dict = json.loads(action.json_schema)
@@ -1190,33 +1202,6 @@ class CompilerMixin:
     effective_subagent_toolset(action)
     effective_subagent_workspace(action)
     effective_subagent_max_repairs(action)
-    if action.prompt_template:
-      try:
-        prompt_expr = template_to_cel(action.prompt_template)
-        prompt_tree = parse_expression(prompt_expr)
-      except (SyntaxError, ValueError) as e:
-        raise EngineError(
-            f"Stage '{stage.name}': subagent_action.prompt_template is not a"
-            f" valid template: {e}"
-        ) from e
-      prompt_label = "subagent_action.prompt_template"
-    else:
-      try:
-        prompt_tree = parse_expression(action.prompt)
-      except (SyntaxError, ValueError) as e:
-        hint = ""
-        if "exceeds maximum" not in str(e):
-          hint = (
-              ". It is evaluated, not emitted verbatim, so a constant has to"
-              " be quoted inside the string -- \"'some text'\" rather than"
-              ' "some text" (or use prompt_template for plain text with'
-              " ${...} interpolation)."
-          )
-        raise EngineError(
-            f"Stage '{stage.name}': subagent_action.prompt is not a parseable"
-            f" expression: {e}{hint}"
-        ) from e
-      prompt_label = "subagent_action.prompt"
     parsed_expressions.setdefault(stage.name, []).append(
         (prompt_label, prompt_tree)
     )

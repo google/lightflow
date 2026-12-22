@@ -10985,6 +10985,53 @@ stages:
     self.assertIn("Skipping untrusted or corrupt", cl_err.getvalue())
     self.assertFalse(os.path.exists(ml_pm.resolved_path))
 
+  def test_subagent_resume_non_serializable_error_redacts_static_secrets(self):
+    secret_val = "STATIC_SUBAGENT_SECRET_99182"
+    manifest = os.path.join(self.temp_dir, "static_secret_resume.yaml")
+    with open(manifest, "w", encoding="utf-8") as f:
+      f.write(
+          "name: static_secret_resume\n"
+          "secret_keys:\n"
+          "  - api_key\n"
+          "actions:\n"
+          "  - id: noop\n"
+          f"    python_import: {__name__}.act_step_1\n"
+          "stages:\n"
+          "  - name: review\n"
+          "    subagent_action:\n"
+          "      prompt: \"'Review'\"\n"
+          "  - name: finish\n"
+          "    run_after: [review]\n"
+          "    python_action:\n"
+          "      action_id: noop\n"
+          "      static_kwargs:\n"
+          f"        api_key: {secret_val}\n"
+      )
+    sd = os.path.join(self.temp_dir, "secret_resume_state")
+    cli = lib.LightflowRunnerCLI()
+    with (
+        contextlib.redirect_stdout(io.StringIO()),
+        self.assertRaises(lib.LightflowSubagentDispatchedError),
+    ):
+      cli.start(lightflow=manifest, log_id="sec_sub_run", state_dir=sd)
+    with mock.patch.object(
+        engine.payload_lib,
+        "validate_payload_serializable",
+        autospec=True,
+        side_effect=ValueError(f"cannot encode {secret_val}"),
+    ):
+      with self.assertRaises(ValueError) as ctx:
+        cli.resume(
+            log_id="sec_sub_run",
+            stage="review",
+            payload='{"ok": true}',
+            state_dir=sd,
+        )
+    self.assertIn("not serializable", str(ctx.exception))
+    self.assertIn("<redacted>", str(ctx.exception))
+    self.assertNotIn(secret_val, str(ctx.exception))
+    self.assertIsNone(ctx.exception.__cause__)
+
 
 if __name__ == "__main__":
   unittest.main()

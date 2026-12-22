@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-import copy
 import json
 import os
 import sys
@@ -63,14 +62,10 @@ EXIT_NO_STATE = state_lib.EXIT_NO_STATE
 EXIT_RUNNING = state_lib.EXIT_RUNNING
 EXIT_WAITING = state_lib.EXIT_WAITING
 EXIT_DISPATCHED = state_lib.EXIT_DISPATCHED
-_STAMP_ICONS = state_lib._STAMP_ICONS
-_REJECTED_PREFIX = state_lib._REJECTED_PREFIX
 _current_operator = state_lib._current_operator
 PassportManager = state_lib.PassportManager
 resolve_lightflow_path = state_lib.resolve_lightflow_path
 _parse_bounded_int_flag = state_lib._parse_bounded_int_flag
-_latest_stamp_is_poll_yield = state_lib._latest_stamp_is_poll_yield
-_rearm_yielded_polls = state_lib._rearm_yielded_polls
 _ROLLBACK_FAILED_RE = state_lib._ROLLBACK_FAILED_RE
 _LAST_PROGRESS_RE = state_lib._LAST_PROGRESS_RE
 effective_status_name = state_lib.effective_status_name
@@ -82,7 +77,6 @@ _missing_top_level_keys_from_failures = (
     state_lib._missing_top_level_keys_from_failures
 )
 _continue_command = state_lib._continue_command
-_raise_for_run_state = state_lib._raise_for_run_state
 _parse_payload_arg = state_lib._parse_payload_arg
 _resolve_payload_input = state_lib._resolve_payload_input
 RunSummary = state_lib.RunSummary
@@ -90,40 +84,18 @@ default_state_root = state_lib.default_state_root
 normalize_state_dir = state_lib.normalize_state_dir
 validate_log_id_with_state_dir = state_lib.validate_log_id_with_state_dir
 collect_runs = state_lib.collect_runs
-_STATE_ICONS = state_lib._STATE_ICONS
 _require_manifest = state_lib._require_manifest
 _manifest_for_run = state_lib._manifest_for_run
 _check_same_lightflow = state_lib._check_same_lightflow
-_record_manifest_path = state_lib._record_manifest_path
 _describe_discarded_state = state_lib._describe_discarded_state
 _collect_cascaded_dependents = state_lib._collect_cascaded_dependents
-_stamp_epoch = state_lib._stamp_epoch
-_manifest_cell = state_lib._manifest_cell
-_format_duration = state_lib._format_duration
-_format_age = state_lib._format_age
 generate_status_mermaid = dry_run_lib.generate_status_mermaid
 _concurrency_note = status_view_lib._concurrency_note
-_bundle_exists_on_disk = dispatch_handoff_lib._bundle_exists_on_disk
-_requests_from_manifest = dispatch_handoff_lib._requests_from_manifest
 _record_program_digests = status_view_lib._record_program_digests
 _audit_program_drift = status_view_lib._audit_program_drift
-_ResumeOptions = resume_handlers_lib._ResumeOptions
-_ResumeContext = resume_handlers_lib._ResumeContext
 _print_declared_effects_banner = status_view_lib._print_declared_effects_banner
-_parse_resume_options = resume_handlers_lib._parse_resume_options
-_validate_operator_approval_payload = (
-    resume_handlers_lib._validate_operator_approval_payload
-)
-_validate_subagent_resume_payload = (
-    resume_handlers_lib._validate_subagent_resume_payload
-)
-_format_stage_status_line = status_view_lib._format_stage_status_line
-_print_dispatched_subagents_status = (
-    status_view_lib._print_dispatched_subagents_status
-)
 _env_preservation_note = status_view_lib._env_preservation_note
 _print_failed_subagents_status = status_view_lib._print_failed_subagents_status
-_print_verbose_status = status_view_lib._print_verbose_status
 StatusViewMixin = status_view_lib.StatusViewMixin
 DispatchHandoffMixin = dispatch_handoff_lib.DispatchHandoffMixin
 ResumeHandlersMixin = resume_handlers_lib.ResumeHandlersMixin
@@ -226,24 +198,18 @@ class LightflowRunnerCLI(
       resume_command: Optional[str] = None,
   ) -> None:
     """Captures redacted structured run output for `--json` CLI mode."""
-    latest = {
-        st.stage_name: st
-        for st in passport.stamps
-        if not engine.is_program_changed_stamp(st)
-    }
-    effective = {
-        s: effective_status_name(latest[s]) if s in latest else ""
-        for s in ordered_stages
-    }
+    latest = engine.latest_stamps_by_stage(passport.stamps)
+    part = state_lib.partition_stages_by_status(ordered_stages, latest)
+    effective = part.effective
     stages_by_name = {s.name: s for s in runner.workflow.stages}
     payload_dict = engine.payload_to_dict(passport.payload)
     cli_sd = getattr(runner, "cli_state_dir", None)
-    dispatched = [s for s in ordered_stages if effective[s] == "DISPATCHED"]
-    repairing = [s for s in ordered_stages if effective[s] == "REPAIR"]
-    paused = [s for s in ordered_stages if effective[s] == "PAUSED"]
-    failed = [s for s in ordered_stages if effective[s] == "FAILED"]
-    rejected = [s for s in ordered_stages if effective[s] == "REJECTED"]
-    waiting = [s for s in ordered_stages if effective[s] == "WAITING"]
+    dispatched = part.dispatched
+    repairing = part.repairing
+    paused = part.paused
+    failed = part.failed
+    rejected = part.rejected
+    waiting = part.waiting
     dispatched_did = ""
     dispatch_dir = ""
     if dispatched and bundle is None:
@@ -281,6 +247,7 @@ class LightflowRunnerCLI(
         stages_by_name=stages_by_name,
         payload_dict=payload_dict,
         secret_keys=runner.workflow.secret_keys,
+        static_secret_values=runner._static_secret_values,
         resume_command=rcmd,
         env_note=eff_env_note,
         cli_state_dir=cli_sd,
@@ -485,29 +452,19 @@ class LightflowRunnerCLI(
             pm,
             on_before_ingest=_on_before_start_ingest,
         )
-        latest_status = {}
-        latest_stamp_by_stage = {}
-        for stamp in passport.stamps:
-          if engine.is_program_changed_stamp(stamp):
-            continue
-          latest_status[stamp.stage_name] = stamp.status
-          latest_stamp_by_stage[stamp.stage_name] = stamp
+        latest_stamp_by_stage = engine.latest_stamps_by_stage(passport.stamps)
+        latest_status = {
+            name: stamp.status for name, stamp in latest_stamp_by_stage.items()
+        }
 
         has_dispatched = any(
             engine.is_subagent_dispatch_stamp(st)
             or engine.is_subagent_repair_stamp(st)
             for st in latest_stamp_by_stage.values()
         )
-        blocked_by_waiters: set[str] = set()
-        for name, st in latest_stamp_by_stage.items():
-          if effective_status_name(st) in (
-              "PAUSED",
-              "WAITING",
-              "DISPATCHED",
-              "FAILED",
-              "REJECTED",
-          ):
-            blocked_by_waiters.update(runner.get_downstream_dependents(name))
+        blocked_by_waiters = state_lib.compute_blocked_by_waiters(
+            runner, latest_stamp_by_stage
+        )
         # 4a. Check if currently paused at operator action (unless a subagent
         # dispatch outranks it or subagent receipts were just ingested and may
         # unblock downstream stages on another branch).
@@ -588,17 +545,9 @@ class LightflowRunnerCLI(
         )
         payload_updated = False
         if initial_payload:
-          payload_dict = engine.payload_to_dict(passport.payload)
-          pre_payload = (
-              copy.deepcopy(payload_dict)
-              if workflow_proto.secret_keys
-              else None
+          state_lib.merge_payload_with_secret_scrub(
+              runner, passport, initial_payload
           )
-          runner.scrub_passport_stamps(passport, payload_dict)
-          payload_dict.update(initial_payload)
-          if pre_payload is not None:
-            runner.scrub_lost_secrets(passport, pre_payload, payload_dict)
-          engine.set_payload(passport.payload, payload_dict)
           payload_updated = True
         if audit_dirty or rearmed or payload_updated:
           pm.save_passport(passport)
@@ -782,16 +731,10 @@ class LightflowRunnerCLI(
             engine.resolve_lightflow_path,
         )
       elif not resolved_lightflow:
-        self._last_json_result = {
-            "lightflow": None,
-            "log_id": pm.workflow_id,
-            "state_dir": norm_state_dir,
-            "state": "NOT_FOUND",
-        }
-        raise LightflowStateNotFoundError(
-            f"No workflow state found for log ID '{log_id}' in"
-            f" {os.path.dirname(pm.resolved_path)} (cannot infer --lightflow)."
+        self._last_json_result, err = state_lib.build_not_found_error(
+            pm, log_id, norm_state_dir, context="visualize"
         )
+        raise err
       else:
         workflow_path = _require_manifest(
             resolved_lightflow, engine.resolve_lightflow_path
@@ -907,11 +850,7 @@ class LightflowRunnerCLI(
       raise
 
     # After iterating through all stages, check if there are any failures.
-    latest_stamp_by_stage = {
-        stamp.stage_name: stamp
-        for stamp in passport.stamps
-        if not engine.is_program_changed_stamp(stamp)
-    }
+    latest_stamp_by_stage = engine.latest_stamps_by_stage(passport.stamps)
     latest_status = {
         name: stamp.status for name, stamp in latest_stamp_by_stage.items()
     }
@@ -946,15 +885,9 @@ class LightflowRunnerCLI(
         if paused or failed_stages or dispatched
         else {}
     )
-    secret_keys = runner.workflow.secret_keys
 
     def _redact(text: str) -> str:
-      return engine.redact_text_multi(
-          text,
-          (payload_dict,),
-          secret_keys,
-          extra_secret_values=runner._static_secret_values,
-      )
+      return runner.redact_text(text, payload_dict)
 
     materialized: Optional[
         tuple[
@@ -973,11 +906,7 @@ class LightflowRunnerCLI(
           max_concurrency=max_concurrency,
           fail_immediately=not (roots or rejected),
       )
-      latest_stamp_by_stage = {
-          stamp.stage_name: stamp
-          for stamp in passport.stamps
-          if not engine.is_program_changed_stamp(stamp)
-      }
+      latest_stamp_by_stage = engine.latest_stamps_by_stage(passport.stamps)
       latest_status = {
           name: stamp.status for name, stamp in latest_stamp_by_stage.items()
       }

@@ -885,6 +885,35 @@ def is_program_changed_stamp(
   return reason in (schema.Stamp.PROGRAM_CHANGED, "PROGRAM_CHANGED")
 
 
+def latest_stamps_by_stage(stamps: Sequence[Any]) -> dict[str, Any]:
+  """Returns the latest non-audit stamp per stage name."""
+  latest: dict[str, Any] = {}
+  for stamp in stamps:
+    if is_program_changed_stamp(stamp):
+      continue
+    name = (
+        stamp.get("stage_name", "")
+        if isinstance(stamp, dict)
+        else stamp.stage_name
+    )
+    latest[name] = stamp
+  return latest
+
+
+def trailing_dispatch_ids(stamps: Sequence[Any], stage_name: str) -> list[str]:
+  """Returns newest-first trailing `SUBAGENT_DISPATCH` IDs for `stage_name`."""
+  seen_dids: list[str] = []
+  for hist in reversed(list(stamps)):
+    if hist.stage_name != stage_name:
+      continue
+    if not is_subagent_dispatch_stamp(hist):
+      break
+    did = getattr(hist, "dispatch_id", "") or ""
+    if did and did not in seen_dids:
+      seen_dids.append(did)
+  return seen_dids
+
+
 _REDISPATCH_STAMP_PREFIX = "Re-dispatched "
 _REPAIR_EXHAUSTED_RE = re.compile(r"\(exhausted \d+/\d+ repair attempt\(s\)\)")
 

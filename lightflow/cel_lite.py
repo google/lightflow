@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable
 import difflib
 import functools
 import json
@@ -24,6 +25,7 @@ import math
 import operator
 import re
 import threading
+import types
 from typing import Any, Collection, Mapping, Optional
 
 # Top-level payload key under which each stage's action result is mirrored.
@@ -1421,395 +1423,393 @@ class SafeCelEvaluator:
       return False
     return False
 
-  def _eval(self, node: ast.AST) -> Any:
-    """Evaluates an AST node recursively."""
-    if isinstance(node, ast.Constant):
-      return node.value
-
-    elif isinstance(node, ast.Name):
-      name = node.id
-      if name == "true":
-        return True
-      if name == "false":
-        return False
-      if name in ("null", "None"):
-        return None
-      if name in self.context:
-        return self.context[name]
-      raise NameError(
-          f"Name '{name}' is not defined in context. Did you forget inner"
-          " quotes for a literal string (e.g. \"'...'\" or '\"...\"')?"
+  @staticmethod
+  def _require_arity(
+      name: str, count: int, expected: int, *, is_method: bool = False
+  ) -> None:
+    """Raises TypeError if a built-in/method call has the wrong arity."""
+    if count == expected:
+      return
+    kind = " method" if is_method else ""
+    if expected == 0:
+      raise TypeError(f"{name}(){kind} takes 0 arguments ({count} given)")
+    if expected == 1:
+      raise TypeError(
+          f"{name}(){kind} takes exactly 1 argument ({count} given)"
       )
+    raise TypeError(
+        f"{name}(){kind} takes exactly {expected} arguments ({count} given)"
+    )
 
-    elif isinstance(node, ast.Attribute):
-      value = self._eval(node.value)
-      attr = node.attr
-      if attr.startswith("_"):
-        raise TypeError(f"Access to private attribute '{attr}' is blocked.")
+  def _eval_constant(self, node: ast.Constant) -> Any:
+    return node.value
 
-      # Prioritize dictionary key lookups to avoid shadowing built-in dict
-      # attributes (e.g. keys, values, items)
-      if isinstance(value, dict):
-        if self.strict and attr not in value:
+  def _eval_name(self, node: ast.Name) -> Any:
+    """Resolves a CEL identifier (`true`, `false`, `null`, or context key)."""
+    name = node.id
+    if name == "true":
+      return True
+    if name == "false":
+      return False
+    if name in ("null", "None"):
+      return None
+    if name in self.context:
+      return self.context[name]
+    raise NameError(
+        f"Name '{name}' is not defined in context. Did you forget inner"
+        " quotes for a literal string (e.g. \"'...'\" or '\"...\"')?"
+    )
+
+  def _eval_attribute(self, node: ast.Attribute) -> Any:
+    """Evaluates attribute/dict-key selection with strict-mode checks."""
+    value = self._eval(node.value)
+    attr = node.attr
+    if attr.startswith("_"):
+      raise TypeError(f"Access to private attribute '{attr}' is blocked.")
+
+    # Prioritize dictionary key lookups to avoid shadowing built-in dict
+    # attributes (e.g. keys, values, items)
+    if isinstance(value, dict):
+      if self.strict and attr not in value:
+        out_hint = (
+            _suggest_output_location(value, attr)
+            if value is self.context.get("payload")
+            else ""
+        )
+        hint = out_hint or _suggest_key(attr, value)
+        raise MissingFieldError(
+            f"no such key '{attr}'{hint}"
+            " (strict_expressions is on; guard optional keys with has(...))"
+        )
+      return value.get(attr)
+
+    if self.strict and value is None:
+      raise MissingFieldError(
+          f"cannot select '{attr}' from null (strict_expressions is on;"
+          " guard optional keys with has(...))"
+      )
+    try:
+      resolved = getattr(value, attr)
+    except AttributeError:
+      if self.strict:
+        raise MissingFieldError(
+            f"no such field '{attr}' on {type(value).__name__}"
+            " (strict_expressions is on; guard optional keys with has(...))"
+        ) from None
+      return None
+    if callable(resolved):
+      raise TypeError(
+          f"Access to callable attribute '{attr}' outside method call is"
+          " blocked."
+      )
+    return resolved
+
+  def _eval_subscript(self, node: ast.Subscript) -> Any:
+    """Evaluates subscript indexing with private-key and strict-mode checks."""
+    value = self._eval(node.value)
+    slice_val = self._eval(node.slice)
+    if isinstance(slice_val, str) and slice_val.startswith("_"):
+      raise TypeError(
+          f"Access to private subscript key '{slice_val}' is blocked."
+      )
+    if isinstance(value, (list, tuple)) and isinstance(slice_val, bool):
+      raise TypeError("List index must be an integer, not bool.")
+    try:
+      return value[slice_val]
+    except (KeyError, IndexError, TypeError) as e:
+      if self.strict:
+        hint = ""
+        if isinstance(value, dict) and isinstance(slice_val, str):
           out_hint = (
-              _suggest_output_location(value, attr)
+              _suggest_output_location(value, slice_val)
               if value is self.context.get("payload")
               else ""
           )
-          hint = out_hint or _suggest_key(attr, value)
-          raise MissingFieldError(
-              f"no such key '{attr}'{hint}"
-              " (strict_expressions is on; guard optional keys with has(...))"
-          )
-        return value.get(attr)
-
-      if self.strict and value is None:
+          hint = out_hint or _suggest_key(slice_val, value)
         raise MissingFieldError(
-            f"cannot select '{attr}' from null (strict_expressions is on;"
-            " guard optional keys with has(...))"
-        )
-      try:
-        resolved = getattr(value, attr)
-      except AttributeError:
-        if self.strict:
-          raise MissingFieldError(
-              f"no such field '{attr}' on {type(value).__name__}"
-              " (strict_expressions is on; guard optional keys with has(...))"
-          ) from None
-        return None
-      if callable(resolved):
-        raise TypeError(
-            f"Access to callable attribute '{attr}' outside method call is"
-            " blocked."
-        )
-      return resolved
+            f"no such key/index {slice_val!r}{hint} (strict_expressions is"
+            " on; guard optional keys with has(...))"
+        ) from e
+      return None
 
-    elif isinstance(node, ast.Subscript):
-      value = self._eval(node.value)
-      slice_val = self._eval(node.slice)
-      if isinstance(slice_val, str) and slice_val.startswith("_"):
-        raise TypeError(
-            f"Access to private subscript key '{slice_val}' is blocked."
-        )
-      if isinstance(value, (list, tuple)) and isinstance(slice_val, bool):
-        raise TypeError("List index must be an integer, not bool.")
-      try:
-        return value[slice_val]
-      except (KeyError, IndexError, TypeError) as e:
-        if self.strict:
-          hint = ""
-          if isinstance(value, dict) and isinstance(slice_val, str):
-            out_hint = (
-                _suggest_output_location(value, slice_val)
-                if value is self.context.get("payload")
-                else ""
-            )
-            hint = out_hint or _suggest_key(slice_val, value)
-          raise MissingFieldError(
-              f"no such key/index {slice_val!r}{hint} (strict_expressions is"
-              " on; guard optional keys with has(...))"
-          ) from e
-        return None
+  def _eval_ifexp(self, node: ast.IfExp) -> Any:
+    return (
+        self._eval(node.body)
+        if self._eval(node.test)
+        else self._eval(node.orelse)
+    )
 
-    elif isinstance(node, ast.IfExp):
-      return (
-          self._eval(node.body)
-          if self._eval(node.test)
-          else self._eval(node.orelse)
+  def _eval_binop(self, node: ast.BinOp) -> Any:
+    """Evaluates a binary operator, unrolling `ast.Add` chains iteratively."""
+    op_type = type(node.op)
+    if op_type not in self.OPERATOR_MAP:
+      raise TypeError(f"Unsupported binary operator: {op_type.__name__}")
+    if op_type is ast.Add:
+      terms: list[ast.AST] = []
+      cur: ast.AST = node
+      while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Add):
+        terms.append(cur.right)
+        cur = cur.left
+      acc = self._eval(cur)
+      add_op = self.OPERATOR_MAP[ast.Add]
+      for term in reversed(terms):
+        acc = add_op(acc, self._eval(term))
+      return acc
+    left = self._eval(node.left)
+    right = self._eval(node.right)
+    return self.OPERATOR_MAP[op_type](left, right)
+
+  def _eval_unaryop(self, node: ast.UnaryOp) -> Any:
+    operand = self._eval(node.operand)
+    op_type = type(node.op)
+    if op_type in self.UNARY_OP_MAP:
+      return self.UNARY_OP_MAP[op_type](operand)
+    raise TypeError(f"Unsupported unary operator: {op_type.__name__}")
+
+  def _eval_boolop(self, node: ast.BoolOp) -> Any:
+    """Evaluates short-circuiting boolean `and` / `or` operators."""
+    op_type = type(node.op)
+    if op_type == ast.And:
+      for val in node.values:
+        if not self._eval(val):
+          return False
+      return True
+    if op_type == ast.Or:
+      for val in node.values:
+        if self._eval(val):
+          return True
+      return False
+    raise TypeError(f"Unsupported boolean operator: {op_type.__name__}")
+
+  def _eval_compare(self, node: ast.Compare) -> Any:
+    """Evaluates chained comparisons and negated `in`/`not in` checks."""
+    negate_membership = False
+    left_node = node.left
+    if len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+      while isinstance(left_node, ast.UnaryOp) and isinstance(
+          left_node.op, ast.Invert
+      ):
+        negate_membership = not negate_membership
+        left_node = left_node.operand
+    left = self._eval(left_node)
+    res = True
+    current_left = left
+    for op, comparator in zip(node.ops, node.comparators):
+      right = self._eval(comparator)
+      op_type = type(op)
+      if op_type not in self.OPERATOR_MAP:
+        raise TypeError(f"Unsupported comparison operator: {op_type.__name__}")
+      comparison_result = self.OPERATOR_MAP[op_type](current_left, right)
+      res = res and comparison_result
+      if not res:
+        break
+      current_left = right
+    return (not res) if negate_membership else res
+
+  def _eval_call_builtin(self, node: ast.Call, func_name: str) -> Any:
+    """Evaluates an allowlisted direct built-in function call."""
+    if func_name in ("size", "len"):
+      self._require_arity(func_name, len(node.args), 1)
+      obj = self._eval(node.args[0])
+      if obj is None:
+        return 0
+      if hasattr(obj, "__len__"):
+        return len(obj)
+      raise TypeError(f"Object of type '{type(obj).__name__}' has no len()")
+
+    if func_name == "has":
+      self._require_arity(func_name, len(node.args), 1)
+      return self._eval_has(node.args[0])
+
+    if func_name in ("string", "str"):
+      self._require_arity(func_name, len(node.args), 1)
+      try:
+        val = self._eval(node.args[0])
+        return "" if val is None else _cap_result(_cel_str(val))
+      except Exception:
+        if (
+            id(node) in self._template_string_ids
+            and self._failed_template_subexpr is None
+        ):
+          try:
+            self._failed_template_subexpr = unparse_cel(node.args[0])
+          except ValueError:
+            self._failed_template_subexpr = ast.unparse(node.args[0])
+        raise
+
+    if func_name == "int":
+      self._require_arity(func_name, len(node.args), 1)
+      val = self._eval(node.args[0])
+      return 0 if val is None else int(val)
+
+    if func_name in ("double", "float"):
+      self._require_arity(func_name, len(node.args), 1)
+      val = self._eval(node.args[0])
+      return 0.0 if val is None else float(val)
+
+    if func_name == "bool":
+      self._require_arity(func_name, len(node.args), 1)
+      return bool(self._eval(node.args[0]))
+
+    if func_name in _STAGE_STATUS_FUNCTIONS:
+      if len(node.args) != 1 or not (
+          isinstance(node.args[0], ast.Constant)
+          and isinstance(node.args[0].value, str)
+      ):
+        raise TypeError(f"{func_name}() requires a literal stage name string.")
+      target_stage = node.args[0].value
+      raw_status = str(
+          self._stage_statuses.get(target_stage, "PENDING") or "PENDING"
+      ).upper()
+      if func_name == "stage_status":
+        return raw_status
+      if func_name == "succeeded":
+        return raw_status == "COMPLETED"
+      if func_name == "skipped":
+        return raw_status == "SKIPPED"
+      return raw_status == "FAILED"
+
+    raise TypeError(f"Direct function call '{func_name}()' is not supported.")
+
+  def _eval_call_method(self, node: ast.Call, func_attr: ast.Attribute) -> Any:
+    """Evaluates an allowlisted method call on a CEL value."""
+    method_name = func_attr.attr
+    if method_name.startswith("_"):
+      raise TypeError(f"Access to private method '{method_name}' is blocked.")
+    obj = self._eval(func_attr.value)
+    args = [self._eval(arg) for arg in node.args]
+
+    if method_name == "size":
+      self._require_arity(method_name, len(args), 0, is_method=True)
+      if obj is None:
+        return 0
+      if hasattr(obj, "__len__"):
+        return len(obj)
+      raise TypeError(f"Object of type '{type(obj).__name__}' has no size()")
+
+    if method_name == "has":
+      self._require_arity(method_name, len(args), 1, is_method=True)
+      if obj is None:
+        return False
+      attr_name = str(args[0])
+      if attr_name.startswith("_"):
+        return False
+      if isinstance(obj, dict):
+        return args[0] in obj and obj[args[0]] is not None
+      return hasattr(obj, attr_name) and getattr(obj, attr_name) is not None
+
+    if method_name == "get":
+      if len(args) not in (1, 2):
+        raise TypeError(
+            f"get() method takes 1 or 2 arguments ({len(args)} given)"
+        )
+      default_val = args[1] if len(args) == 2 else None
+      if obj is None:
+        return default_val
+      if isinstance(obj, dict):
+        key_arg = args[0]
+        if isinstance(key_arg, str) and key_arg.startswith("_"):
+          raise TypeError(f"Access to private key '{key_arg}' is blocked.")
+        val = obj.get(key_arg, default_val)
+        return default_val if val is None and key_arg not in obj else val
+      raise TypeError(
+          "Method 'get' call not allowed or not supported on"
+          f" {type(obj).__name__}"
       )
 
-    elif isinstance(node, ast.BinOp):
-      op_type = type(node.op)
-      if op_type not in self.OPERATOR_MAP:
-        raise TypeError(f"Unsupported binary operator: {op_type.__name__}")
-      if op_type is ast.Add:
-        terms: list[ast.AST] = []
-        cur: ast.AST = node
-        while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Add):
-          terms.append(cur.right)
-          cur = cur.left
-        acc = self._eval(cur)
-        add_op = self.OPERATOR_MAP[ast.Add]
-        for term in reversed(terms):
-          acc = add_op(acc, self._eval(term))
-        return acc
-      left = self._eval(node.left)
-      right = self._eval(node.right)
-      return self.OPERATOR_MAP[op_type](left, right)
-
-    elif isinstance(node, ast.UnaryOp):
-      operand = self._eval(node.operand)
-      op_type = type(node.op)
-      if op_type in self.UNARY_OP_MAP:
-        return self.UNARY_OP_MAP[op_type](operand)
-      raise TypeError(f"Unsupported unary operator: {op_type.__name__}")
-
-    elif isinstance(node, ast.BoolOp):
-      op_type = type(node.op)
-      if op_type == ast.And:
-        for val in node.values:
-          if not self._eval(val):
-            return False
-        return True
-      elif op_type == ast.Or:
-        for val in node.values:
-          if self._eval(val):
-            return True
+    unary_methods = (
+        "contains",
+        "startsWith",
+        "endsWith",
+        "startswith",
+        "endswith",
+    )
+    if method_name in unary_methods:
+      self._require_arity(method_name, len(args), 1, is_method=True)
+      if obj is None:
         return False
-      raise TypeError(f"Unsupported boolean operator: {op_type.__name__}")
 
-    elif isinstance(node, ast.Compare):
-      negate_membership = False
-      left_node = node.left
-      if len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)):
-        while isinstance(left_node, ast.UnaryOp) and isinstance(
-            left_node.op, ast.Invert
-        ):
-          negate_membership = not negate_membership
-          left_node = left_node.operand
-      left = self._eval(left_node)
-      res = True
-      current_left = left
-      for op, comparator in zip(node.ops, node.comparators):
-        right = self._eval(comparator)
-        op_type = type(op)
-        if op_type in self.OPERATOR_MAP:
-          comparison_result = self.OPERATOR_MAP[op_type](current_left, right)
-          res = res and comparison_result
-          if not res:
-            break
-          current_left = right
-        else:
-          raise TypeError(
-              f"Unsupported comparison operator: {op_type.__name__}"
-          )
-      return (not res) if negate_membership else res
+    if obj is None:
+      raise TypeError(
+          f"Method '{method_name}' call not allowed or not supported on"
+          " NoneType"
+      )
 
-    elif isinstance(node, ast.Call):
-      if node.keywords:
-        raise TypeError(
-            "Keyword arguments are not supported in CEL expressions"
-        )
-      if isinstance(node.func, ast.Name):
-        func_name = node.func.id
-        if func_name in ("size", "len"):
-          if len(node.args) != 1:
-            raise TypeError(
-                f"{func_name}() takes exactly 1 argument ({len(node.args)}"
-                " given)"
-            )
-          obj = self._eval(node.args[0])
-          if obj is None:
-            return 0
-          if hasattr(obj, "__len__"):
-            return len(obj)
-          raise TypeError(f"Object of type '{type(obj).__name__}' has no len()")
+    if method_name == "contains":
+      if isinstance(obj, (str, list, tuple, dict, set)):
+        return args[0] in obj
+      raise TypeError(
+          f"Method 'contains' not supported on {type(obj).__name__}"
+      )
 
-        elif func_name == "has":
-          if len(node.args) != 1:
-            raise TypeError(
-                f"has() takes exactly 1 argument ({len(node.args)} given)"
-            )
-          return self._eval_has(node.args[0])
+    if isinstance(obj, str):
+      if method_name in ("startsWith", "startswith"):
+        return obj.startswith(args[0])
+      if method_name in ("endsWith", "endswith"):
+        return obj.endswith(args[0])
+      if hasattr(obj, method_name):
+        method = getattr(obj, method_name)
+        if method_name == "replace":
+          return _safe_replace(obj, args)
+        if method_name in ("split", "strip", "lower", "upper"):
+          return _cap_result(method(*args))
 
-        elif func_name in ("string", "str"):
-          if len(node.args) != 1:
-            raise TypeError(
-                f"{func_name}() takes exactly 1 argument ({len(node.args)}"
-                " given)"
-            )
-          try:
-            val = self._eval(node.args[0])
-            return "" if val is None else _cap_result(_cel_str(val))
-          except Exception:
-            if (
-                id(node) in self._template_string_ids
-                and self._failed_template_subexpr is None
-            ):
-              try:
-                self._failed_template_subexpr = unparse_cel(node.args[0])
-              except ValueError:
-                self._failed_template_subexpr = ast.unparse(node.args[0])
-            raise
+    raise TypeError(
+        f"Method '{method_name}' call not allowed or not supported on"
+        f" {type(obj).__name__}"
+    )
 
-        elif func_name == "int":
-          if len(node.args) != 1:
-            raise TypeError(
-                f"int() takes exactly 1 argument ({len(node.args)} given)"
-            )
-          val = self._eval(node.args[0])
-          return 0 if val is None else int(val)
+  def _eval_call(self, node: ast.Call) -> Any:
+    """Dispatches a direct built-in or method call AST node."""
+    if node.keywords:
+      raise TypeError("Keyword arguments are not supported in CEL expressions")
+    if isinstance(node.func, ast.Name):
+      return self._eval_call_builtin(node, node.func.id)
+    if isinstance(node.func, ast.Attribute):
+      return self._eval_call_method(node, node.func)
+    raise TypeError("Direct function calls are not supported.")
 
-        elif func_name in ("double", "float"):
-          if len(node.args) != 1:
-            raise TypeError(
-                f"{func_name}() takes exactly 1 argument ({len(node.args)}"
-                " given)"
-            )
-          val = self._eval(node.args[0])
-          return 0.0 if val is None else float(val)
+  def _eval_list(self, node: ast.List) -> list[Any]:
+    return [self._eval(elt) for elt in node.elts]
 
-        elif func_name == "bool":
-          if len(node.args) != 1:
-            raise TypeError(
-                f"bool() takes exactly 1 argument ({len(node.args)} given)"
-            )
-          return bool(self._eval(node.args[0]))
+  def _eval_tuple(self, node: ast.Tuple) -> tuple[Any, ...]:
+    return tuple(self._eval(elt) for elt in node.elts)
 
-        elif func_name in _STAGE_STATUS_FUNCTIONS:
-          if len(node.args) != 1 or not (
-              isinstance(node.args[0], ast.Constant)
-              and isinstance(node.args[0].value, str)
-          ):
-            raise TypeError(
-                f"{func_name}() requires a literal stage name string."
-            )
-          target_stage = node.args[0].value
-          raw_status = str(
-              self._stage_statuses.get(target_stage, "PENDING") or "PENDING"
-          ).upper()
-          if func_name == "stage_status":
-            return raw_status
-          if func_name == "succeeded":
-            return raw_status == "COMPLETED"
-          if func_name == "skipped":
-            return raw_status == "SKIPPED"
-          return raw_status == "FAILED"
+  def _eval_dict(self, node: ast.Dict) -> dict[Any, Any]:
+    res_dict = {}
+    for k, v in zip(node.keys, node.values):
+      if k is not None:
+        res_dict[self._eval(k)] = self._eval(v)
+    return res_dict
 
-        raise TypeError(
-            f"Direct function call '{func_name}()' is not supported."
-        )
+  def _eval_set(self, node: ast.Set) -> set[Any]:
+    return {self._eval(elt) for elt in node.elts}
 
-      elif isinstance(node.func, ast.Attribute):
-        method_name = node.func.attr
-        if method_name.startswith("_"):
-          raise TypeError(
-              f"Access to private method '{method_name}' is blocked."
-          )
-        obj = self._eval(node.func.value)
-        args = [self._eval(arg) for arg in node.args]
+  _EVAL_HANDLERS: Mapping[type[ast.AST], Callable[..., Any]] = (
+      types.MappingProxyType({
+          ast.Constant: _eval_constant,
+          ast.Name: _eval_name,
+          ast.Attribute: _eval_attribute,
+          ast.Subscript: _eval_subscript,
+          ast.IfExp: _eval_ifexp,
+          ast.BinOp: _eval_binop,
+          ast.UnaryOp: _eval_unaryop,
+          ast.BoolOp: _eval_boolop,
+          ast.Compare: _eval_compare,
+          ast.Call: _eval_call,
+          ast.List: _eval_list,
+          ast.Tuple: _eval_tuple,
+          ast.Dict: _eval_dict,
+          ast.Set: _eval_set,
+      })
+  )
 
-        if method_name == "size":
-          if args:
-            raise TypeError(
-                f"size() method takes 0 arguments ({len(args)} given)"
-            )
-          if obj is None:
-            return 0
-          if hasattr(obj, "__len__"):
-            return len(obj)
-          raise TypeError(
-              f"Object of type '{type(obj).__name__}' has no size()"
-          )
-
-        if method_name == "has":
-          if len(args) != 1:
-            raise TypeError(
-                f"has() method takes exactly 1 argument ({len(args)} given)"
-            )
-          if obj is None:
-            return False
-          attr_name = str(args[0])
-          if attr_name.startswith("_"):
-            return False
-          if isinstance(obj, dict):
-            return args[0] in obj and obj[args[0]] is not None
-          return hasattr(obj, attr_name) and getattr(obj, attr_name) is not None
-
-        if method_name == "get":
-          if len(args) not in (1, 2):
-            raise TypeError(
-                f"get() method takes 1 or 2 arguments ({len(args)} given)"
-            )
-          default_val = args[1] if len(args) == 2 else None
-          if obj is None:
-            return default_val
-          if isinstance(obj, dict):
-            key_arg = args[0]
-            if isinstance(key_arg, str) and key_arg.startswith("_"):
-              raise TypeError(f"Access to private key '{key_arg}' is blocked.")
-            val = obj.get(key_arg, default_val)
-            return default_val if val is None and key_arg not in obj else val
-          raise TypeError(
-              "Method 'get' call not allowed or not supported on"
-              f" {type(obj).__name__}"
-          )
-
-        if method_name in (
-            "contains",
-            "startsWith",
-            "endsWith",
-            "startswith",
-            "endswith",
-        ):
-          if len(args) != 1:
-            raise TypeError(
-                f"{method_name}() method takes exactly 1 argument"
-                f" ({len(args)} given)"
-            )
-
-        if obj is None:
-          if method_name in (
-              "contains",
-              "startsWith",
-              "endsWith",
-              "startswith",
-              "endswith",
-          ):
-            return False
-          raise TypeError(
-              f"Method '{method_name}' call not allowed or not supported on"
-              " NoneType"
-          )
-
-        if method_name == "contains":
-          if isinstance(obj, (str, list, tuple, dict, set)):
-            return args[0] in obj
-          raise TypeError(
-              f"Method 'contains' not supported on {type(obj).__name__}"
-          )
-
-        if isinstance(obj, str):
-          if method_name in ("startsWith", "startswith"):
-            return obj.startswith(args[0])
-          if method_name in ("endsWith", "endswith"):
-            return obj.endswith(args[0])
-          if hasattr(obj, method_name):
-            method = getattr(obj, method_name)
-            if method_name == "replace":
-              return _safe_replace(obj, args)
-            if method_name in (
-                "split",
-                "strip",
-                "lower",
-                "upper",
-            ):
-              return _cap_result(method(*args))
-
-        raise TypeError(
-            f"Method '{method_name}' call not allowed or not supported on"
-            f" {type(obj).__name__}"
-        )
-
-      raise TypeError("Direct function calls are not supported.")
-
-    elif isinstance(node, ast.List):
-      return [self._eval(elt) for elt in node.elts]
-
-    elif isinstance(node, ast.Tuple):
-      return tuple(self._eval(elt) for elt in node.elts)
-
-    elif isinstance(node, ast.Dict):
-      res_dict = {}
-      for k, v in zip(node.keys, node.values):
-        if k is not None:
-          res_dict[self._eval(k)] = self._eval(v)
-      return res_dict
-
-    elif isinstance(node, ast.Set):
-      return {self._eval(elt) for elt in node.elts}
-
-    raise TypeError(f"Unsupported AST node type: {type(node).__name__}")
+  def _eval(self, node: ast.AST) -> Any:
+    """Evaluates an AST node recursively."""
+    handler = self._EVAL_HANDLERS.get(type(node))
+    if handler is None:
+      raise TypeError(f"Unsupported AST node type: {type(node).__name__}")
+    return handler(self, node)
 
 
 def evaluate_cel(

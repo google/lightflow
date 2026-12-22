@@ -99,11 +99,7 @@ class DispatchHandoffMixin:
       is_failed: bool = False,
   ) -> None:
     """Sends a concise status notification to the active conversation."""
-    latest_stamp = {
-        st.stage_name: st
-        for st in passport.stamps
-        if not engine.is_program_changed_stamp(st)
-    }
+    latest_stamp = engine.latest_stamps_by_stage(passport.stamps)
     latest_status = {name: st.status for name, st in latest_stamp.items()}
     if is_failed:
       title = "Lightflow Failed"
@@ -136,14 +132,8 @@ class DispatchHandoffMixin:
       exc: Exception,
   ) -> None:
     """Notifies and logs an unexpected engine failure (already persisted)."""
-    static_secrets = state_lib.collect_static_secret_values(
-        runner.workflow.stages, runner.workflow.secret_keys
-    )
-    redacted_err = engine.redact_text_multi(
-        str(exc),
-        (engine.payload_to_dict(passport.payload),),
-        runner.workflow.secret_keys,
-        extra_secret_values=static_secrets,
+    redacted_err = runner.redact_text(
+        str(exc), engine.payload_to_dict(passport.payload)
     )
     self._send_status_notification(
         runner,
@@ -170,11 +160,7 @@ class DispatchHandoffMixin:
       on_before_ingest: Optional[Callable[[], None]] = None,
   ) -> list[str]:
     """Ingests ready per-stage `result_<stage>.json` receipts in topo order."""
-    latest_stamp = {
-        st.stage_name: st
-        for st in passport.stamps
-        if not engine.is_program_changed_stamp(st)
-    }
+    latest_stamp = engine.latest_stamps_by_stage(passport.stamps)
     # For each currently-DISPATCHED stage, scan all trailing SUBAGENT_DISPATCH
     # batch IDs since its last non-dispatch stamp (newest first) so coalescing
     # to a fresh batch ID never strands an earlier in-flight receipt.
@@ -183,15 +169,7 @@ class DispatchHandoffMixin:
       st = latest_stamp.get(s_name)
       if st is None or not engine.is_subagent_dispatch_stamp(st):
         continue
-      dids_for_stage: list[str] = []
-      for hist in reversed(list(passport.stamps)):
-        if hist.stage_name != s_name:
-          continue
-        if not engine.is_subagent_dispatch_stamp(hist):
-          break
-        did = getattr(hist, "dispatch_id", "") or ""
-        if did and did not in dids_for_stage:
-          dids_for_stage.append(did)
+      dids_for_stage = engine.trailing_dispatch_ids(passport.stamps, s_name)
       if dids_for_stage:
         stage_dids[s_name] = dids_for_stage
     if not stage_dids:
@@ -253,11 +231,7 @@ class DispatchHandoffMixin:
       ]
   ]:
     """Writes or reuses one unified dispatch bundle for `dispatched` stages."""
-    latest_stamp = {
-        st.stage_name: st
-        for st in passport.stamps
-        if not engine.is_program_changed_stamp(st)
-    }
+    latest_stamp = engine.latest_stamps_by_stage(passport.stamps)
     dids = sorted(
         {
             getattr(latest_stamp[s], "dispatch_id", "") or ""
@@ -296,32 +270,18 @@ class DispatchHandoffMixin:
               s_name, passport, expected_prot
           )
         except engine.EngineError as be:
-          runner.consume_pending_subagent_request(s_name)
-          if s_name in passport.protected_path_snapshots:
-            del passport.protected_path_snapshots[s_name]
           if baseline_payload is None:
             baseline_payload = engine.payload_to_dict(passport.payload)
-          err_text = engine.redact_text_multi(
-              f"Protected path verification failed: {be}",
-              (baseline_payload,),
-              runner.workflow.secret_keys,
-              extra_secret_values=runner._static_secret_values,
-          )
-          failed_st = engine.add_stamp(
-              passport,
+          err_text = runner.record_subagent_failure(
               s_name,
-              schema.StampStatus.FAILED,
-              err_text,
+              st_proto,
+              passport,
+              baseline_payload,
+              f"Protected path verification failed: {be}",
+              pending_notifications=prep_rb_notifs,
+              announce=False,
+              clear_pending=True,
           )
-          if st_proto is not None:
-            runner.run_rollback_if_defined(
-                s_name,
-                st_proto,
-                passport,
-                baseline_payload,
-                failed_st,
-                pending_notifications=prep_rb_notifs,
-            )
           baseline_failures.append(f"{s_name}: {err_text}")
           failed_baseline_stages.add(s_name)
     if failed_baseline_stages:
@@ -408,29 +368,16 @@ class DispatchHandoffMixin:
                 stage_statuses=runner.ancestor_stage_statuses(passport, s_name),
             )
           except Exception as e:  # pylint: disable=broad-exception-caught
-            err_text = engine.redact_text_multi(
-                f"Subagent action dispatch preparation failed: {e}",
-                (payload_dict,),
-                runner.workflow.secret_keys,
-                extra_secret_values=runner._static_secret_values,
-            )
-            failed_st = engine.add_stamp(
-                passport,
+            err_text = runner.record_subagent_failure(
                 s_name,
-                schema.StampStatus.FAILED,
-                err_text,
+                st_proto,
+                passport,
+                payload_dict,
+                f"Subagent action dispatch preparation failed: {e}",
+                run_rollback=rep_attempt > 0,
+                pending_notifications=prep_rb_notifs,
+                announce=False,
             )
-            if s_name in passport.protected_path_snapshots:
-              del passport.protected_path_snapshots[s_name]
-            if rep_attempt > 0 and st_proto is not None:
-              runner.run_rollback_if_defined(
-                  s_name,
-                  st_proto,
-                  passport,
-                  payload_dict,
-                  failed_st,
-                  pending_notifications=prep_rb_notifs,
-              )
             prep_failures.append(f"{s_name}: {err_text}")
             continue
         requests.append(req)

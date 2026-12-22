@@ -47,7 +47,7 @@ _SKIPPED = payload_lib._SKIPPED
 _FAILED = payload_lib._FAILED
 _PAUSED = payload_lib._PAUSED
 is_poll_yield_stamp = payload_lib.is_poll_yield_stamp
-is_program_changed_stamp = payload_lib.is_program_changed_stamp
+latest_stamps_by_stage = payload_lib.latest_stamps_by_stage
 is_subagent_dispatch_stamp = payload_lib.is_subagent_dispatch_stamp
 _PrepKind = executor_lib._PrepKind
 _PreparedStage = executor_lib._PreparedStage
@@ -226,11 +226,7 @@ class _ParallelRun:
     remaining_ready: list[str] = []
     progressed = False
     with self._state_lock:
-      latest_stamps = {
-          s.stage_name: s
-          for s in self._passport.stamps
-          if not is_program_changed_stamp(s)
-      }
+      latest_stamps = latest_stamps_by_stage(self._passport.stamps)
     # Fast-forward already-terminal stages first so newly unblocked lower-index
     # descendants join ready_queue in topological priority order before bounded
     # worker slots are consumed by higher-index branches.

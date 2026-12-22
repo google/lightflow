@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 import contextlib
+import copy
 import datetime
 import getpass
 import importlib
@@ -30,7 +31,7 @@ import shutil
 import sys
 import tempfile
 import time
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, Callable, Literal, NamedTuple, Optional
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 fcntl: Any = None
@@ -310,13 +311,6 @@ def _sanitize_json_value(value: Any) -> Any:
   return str(value)
 
 
-def collect_static_secret_values(
-    stages: Collection[Any], secret_keys: Sequence[str]
-) -> list[str]:
-  """Extracts non-empty secret strings from stage `static_kwargs`/`dry_run_output`."""
-  return engine.collect_static_secret_values(stages, secret_keys)
-
-
 def build_run_json_result(
     *,
     lightflow_name: str,
@@ -329,6 +323,7 @@ def build_run_json_result(
     stages_by_name: Mapping[str, Any],
     payload_dict: dict[str, Any],
     secret_keys: Sequence[str],
+    static_secret_values: Optional[Sequence[str]] = None,
     resume_command: str = "",
     env_note: str = "",
     cli_state_dir: Optional[str] = None,
@@ -347,8 +342,10 @@ def build_run_json_result(
     error: str = "",
 ) -> dict[str, Any]:
   """Builds a secret-redacted structured run payload for `--json` mode."""
-  static_secret_values = collect_static_secret_values(
-      stages_by_name.values(), secret_keys
+  resolved_static_secrets = (
+      engine.collect_static_secret_values(stages_by_name.values(), secret_keys)
+      if static_secret_values is None
+      else static_secret_values
   )
 
   def _redact_str(text: str) -> str:
@@ -356,11 +353,11 @@ def build_run_json_result(
         text,
         (payload_dict,),
         secret_keys,
-        extra_secret_values=static_secret_values,
+        extra_secret_values=resolved_static_secrets,
     )
 
   redacted_payload = engine.redact_payload(
-      payload_dict, secret_keys, extra_secret_values=static_secret_values
+      payload_dict, secret_keys, extra_secret_values=resolved_static_secrets
   )
   raw_outputs = redacted_payload.get(engine.STAGE_OUTPUTS_KEY)
   outputs = raw_outputs if isinstance(raw_outputs, dict) else {}
@@ -1071,22 +1068,10 @@ class PassportManager:
     )
     return os.path.join(state_root, f"lightflow_state_{cleaned_id}")
 
-  def _validate_path_safety(self, path: str) -> None:
-    """Validates that the path resides within allowed safe directories."""
-    _validate_state_root_safety(path)
-    raw_path = os.path.abspath(os.path.expanduser(path))
-    normalized = os.path.realpath(raw_path)
-    for candidate in (raw_path, normalized):
-      parent = os.path.dirname(candidate)
-      if os.path.dirname(parent) == parent:
-        raise ValueError(
-            f"Unsafe filesystem root path blocked for Lightflow state: {path}"
-        )
-    env_state_dir = _env_state_dir()
-    if self.state_root:
-      _validate_state_root_safety(self.state_root)
-    elif not self._used_explicit_path and env_state_dir:
-      _validate_state_root_safety(env_state_dir)
+  def _validate_platform_sandbox(
+      self, path: str, normalized: str, env_state_dir: Optional[str]
+  ) -> None:
+    """Validates OSS sandbox and tempdir containment rules."""
     gemini_sandbox = os.path.realpath(os.path.expanduser("~/.gemini/"))
     lightflow_sandbox = os.path.realpath(os.path.expanduser("~/.lightflow/"))
     sys_tmp = os.path.realpath(tempfile.gettempdir())
@@ -1146,6 +1131,24 @@ class PassportManager:
           f"Unsafe state directory basename '{base_name}': must start with"
           " 'lightflow_state_'."
       )
+
+  def _validate_path_safety(self, path: str) -> None:
+    """Validates that the path resides within allowed safe directories."""
+    _validate_state_root_safety(path)
+    raw_path = os.path.abspath(os.path.expanduser(path))
+    normalized = os.path.realpath(raw_path)
+    for candidate in (raw_path, normalized):
+      parent = os.path.dirname(candidate)
+      if os.path.dirname(parent) == parent:
+        raise ValueError(
+            f"Unsafe filesystem root path blocked for Lightflow state: {path}"
+        )
+    env_state_dir = _env_state_dir()
+    if self.state_root:
+      _validate_state_root_safety(self.state_root)
+    elif not self._used_explicit_path and env_state_dir:
+      _validate_state_root_safety(env_state_dir)
+    self._validate_platform_sandbox(path, normalized, env_state_dir)
 
     if os.path.exists(normalized) and hasattr(os, "getuid"):
       try:
@@ -1463,6 +1466,146 @@ def effective_status_name(stamp: Any) -> str:
   return "FAILED"
 
 
+class StageStatusPartition(NamedTuple):
+  """Effective per-stage statuses and ordered action buckets."""
+
+  effective: dict[str, str]
+  dispatched: list[str]
+  repairing: list[str]
+  paused: list[str]
+  failed: list[str]
+  rejected: list[str]
+  waiting: list[str]
+  unfinished: list[str]
+
+
+def partition_stages_by_status(
+    ordered_stages: Sequence[str], latest: Mapping[str, Any]
+) -> StageStatusPartition:
+  """Computes effective stage statuses and groups stages into action buckets."""
+  effective = {
+      s: effective_status_name(latest[s]) if s in latest else ""
+      for s in ordered_stages
+  }
+  return StageStatusPartition(
+      effective=effective,
+      dispatched=[s for s in ordered_stages if effective[s] == "DISPATCHED"],
+      repairing=[s for s in ordered_stages if effective[s] == "REPAIR"],
+      paused=[s for s in ordered_stages if effective[s] == "PAUSED"],
+      failed=[s for s in ordered_stages if effective[s] == "FAILED"],
+      rejected=[s for s in ordered_stages if effective[s] == "REJECTED"],
+      waiting=[s for s in ordered_stages if effective[s] == "WAITING"],
+      unfinished=[
+          s
+          for s in ordered_stages
+          if effective[s] not in ("COMPLETED", "SKIPPED")
+      ],
+  )
+
+
+def build_not_found_error(
+    pm: PassportManager,
+    log_id: str,
+    norm_state_dir: Optional[str],
+    *,
+    context: Literal["status", "resume", "visualize"],
+) -> tuple[dict[str, Any], LightflowStateNotFoundError]:
+  """Builds the structured `NOT_FOUND` JSON envelope and user-facing error."""
+  json_result = {
+      "lightflow": None,
+      "log_id": pm.workflow_id,
+      "state_dir": norm_state_dir,
+      "state": "NOT_FOUND",
+  }
+  state_root = os.path.dirname(pm.resolved_path)
+  if context == "visualize":
+    return json_result, LightflowStateNotFoundError(
+        f"No workflow state found for log ID '{log_id}' in {state_root}"
+        " (cannot infer --lightflow)."
+    )
+  where = (
+      f"under {state_root}"
+      if os.path.isdir(state_root)
+      else f"under {state_root} (that directory does not exist)"
+  )
+  if context == "resume":
+    if norm_state_dir:
+      msg = (
+          f"No execution state found for log ID '{log_id}' {where}. Nothing"
+          " to resume; check --state_dir, use 'start' to begin a new run, or"
+          f" run 'list --state_dir={shlex.quote(norm_state_dir)}'."
+      )
+    else:
+      msg = (
+          f"No execution state found for log ID '{log_id}' {where}. Nothing"
+          " to resume; use 'start' to begin a new run, or 'list' to find the"
+          " right log ID."
+      )
+  elif context == "status":
+    if norm_state_dir:
+      msg = (
+          f"No execution state found for log ID '{log_id}' {where}. Check"
+          " --state_dir, or run"
+          f" 'list --state_dir={shlex.quote(norm_state_dir)}'."
+      )
+    else:
+      msg = (
+          f"No execution state found for log ID '{log_id}' {where}. Check"
+          " LIGHTFLOW_STATE_DIR, or run 'list'."
+      )
+  else:
+    raise ValueError(f"Unknown NOT_FOUND context: {context!r}")
+  return json_result, LightflowStateNotFoundError(msg)
+
+
+def compute_blocked_by_waiters(
+    runner: engine.LightflowEngine,
+    latest_stamp_by_stage: Mapping[str, Any],
+) -> set[str]:
+  """Returns stages downstream of paused/waiting/dispatched/failed/rejected."""
+  blocked: set[str] = set()
+  for name, st in latest_stamp_by_stage.items():
+    if effective_status_name(st) in (
+        "PAUSED",
+        "WAITING",
+        "DISPATCHED",
+        "FAILED",
+        "REJECTED",
+    ):
+      blocked.update(runner.get_downstream_dependents(name))
+  return blocked
+
+
+def merge_payload_with_secret_scrub(
+    runner: engine.LightflowEngine,
+    passport: schema.Passport,
+    extra_payload: Mapping[str, Any],
+    *,
+    operator: Optional[str] = None,
+) -> None:
+  """Merges `extra_payload` into `passport.payload` and scrubs lost secrets.
+
+  Args:
+    runner: Compiled engine whose secret keys and scrubbers govern redaction.
+    passport: Run Passport mutated in place.
+    extra_payload: Mapping of top-level keys to merge into `passport.payload`.
+    operator: Optional operator identity; `None` leaves `payload["operator"]`
+      unchanged.
+  """
+  payload_dict = engine.payload_to_dict(passport.payload)
+  if extra_payload:
+    pre_payload = (
+        copy.deepcopy(payload_dict) if runner.workflow.secret_keys else None
+    )
+    runner.scrub_passport_stamps(passport, payload_dict)
+    payload_dict.update(extra_payload)
+    if pre_payload is not None:
+      runner.scrub_lost_secrets(passport, pre_payload, payload_dict)
+  if operator is not None:
+    payload_dict["operator"] = operator
+  engine.set_payload(passport.payload, payload_dict)
+
+
 def run_state(
     stage_names: list[str],
     stamps: Any,
@@ -1470,16 +1613,7 @@ def run_state(
     running: bool = False,
 ) -> str:
   """Computes the overall run state (`status` and the visualizer header)."""
-  latest: dict[str, Any] = {}
-  for stamp in stamps:
-    if engine.is_program_changed_stamp(stamp):
-      continue
-    name = (
-        stamp.get("stage_name", "")
-        if isinstance(stamp, dict)
-        else stamp.stage_name
-    )
-    latest[name] = stamp
+  latest = engine.latest_stamps_by_stage(stamps)
   names = stage_names or list(latest.keys())
   effective = {
       s: effective_status_name(latest[s]) if s in latest else "" for s in names
@@ -1534,16 +1668,7 @@ def _is_execution_pending_stamp(stamp: Any) -> bool:
 
 def _interrupted_stages(ordered_stages: list[str], stamps: Any) -> list[str]:
   """Lists stages whose latest stamp is an in-flight PENDING stamp."""
-  latest: dict[str, Any] = {}
-  for stamp in stamps:
-    if engine.is_program_changed_stamp(stamp):
-      continue
-    name = (
-        stamp.get("stage_name", "")
-        if isinstance(stamp, dict)
-        else stamp.stage_name
-    )
-    latest[name] = stamp
+  latest = engine.latest_stamps_by_stage(stamps)
   return [
       stage_name
       for stage_name in ordered_stages
@@ -1560,16 +1685,7 @@ def _runnable_pending_stages(
 ) -> list[str]:
   """Lists unblocked stages with a runnable PENDING stamp (in-flight, REARMED, POLL_RESUME)."""
   blocked = set(blocked_stages)
-  latest: dict[str, Any] = {}
-  for stamp in stamps:
-    if engine.is_program_changed_stamp(stamp):
-      continue
-    name = (
-        stamp.get("stage_name", "")
-        if isinstance(stamp, dict)
-        else stamp.stage_name
-    )
-    latest[name] = stamp
+  latest = engine.latest_stamps_by_stage(stamps)
   return [
       stage_name
       for stage_name in ordered_stages
@@ -2069,11 +2185,7 @@ def _describe_discarded_state(log_id: str, passport: schema.Passport) -> str:
   Returns:
     The warning line to print.
   """
-  latest: dict[str, schema.Stamp] = {}
-  for stamp in passport.stamps:
-    if engine.is_program_changed_stamp(stamp):
-      continue
-    latest[stamp.stage_name] = stamp
+  latest = engine.latest_stamps_by_stage(passport.stamps)
   completed = [
       n for n, st in latest.items() if st.status == schema.StampStatus.COMPLETED
   ]
@@ -2224,13 +2336,10 @@ def _summarise_run(
   Returns:
     The coarse state name and the epoch of the most recent stamp.
   """
-  latest: dict[str, schema.Stamp] = {}
-  last_ts = 0.0
-  for stamp in passport.stamps:
-    last_ts = max(last_ts, _stamp_epoch(stamp))
-    if engine.is_program_changed_stamp(stamp):
-      continue
-    latest[stamp.stage_name] = stamp
+  latest = engine.latest_stamps_by_stage(passport.stamps)
+  last_ts = max(
+      0.0, max((_stamp_epoch(stamp) for stamp in passport.stamps), default=0.0)
+  )
   states = {effective_status_name(st) for st in latest.values()}
   if running:
     state = "RUNNING"

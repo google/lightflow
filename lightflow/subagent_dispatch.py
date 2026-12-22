@@ -1389,31 +1389,62 @@ def inspect_receipt_details(
   return details
 
 
-def inspect_receipt_statuses(
+def find_latest_receipt_detail(
     dispatch_dir: str,
-    dispatch_id: str,
-    stage_names: Sequence[str],
-) -> dict[str, tuple[str, str]]:
-  """Safely inspects on-disk receipt files without failing on corrupt JSON.
-
-  Each stage with a receipt entry on disk maps to `(status_tag, detail)` where
-  `status_tag` is `"COMPLETED"`, `"FAILED"`, or `"CORRUPT"`. One corrupt
-  receipt never hides sibling receipts.
+    dispatch_ids: Sequence[str],
+    stage_name: str,
+) -> Optional[tuple[str, str, str, Optional[dict[str, Any]]]]:
+  """Returns `(dispatch_id, status, detail, output)` for the newest receipt.
 
   Args:
     dispatch_dir: Per-run dispatch directory.
-    dispatch_id: Batch ID (`dNNNN_<nonce>`).
-    stage_names: Stage names to inspect.
+    dispatch_ids: Candidate batch IDs in newest-first search order.
+    stage_name: Target stage name to probe.
 
   Returns:
-    Mapping from stage name to `(status_tag, raw_detail)`.
+    `(dispatch_id, status, detail, output)` for the first batch with a receipt
+    on disk (where `output` is `None` if no dict output is present), or `None`
+    when no receipt exists for any ID in `dispatch_ids`.
   """
-  return {
-      s_name: (tag, detail)
-      for s_name, (tag, detail, _) in inspect_receipt_details(
-          dispatch_dir, dispatch_id, stage_names
-      ).items()
-  }
+  for did in dispatch_ids:
+    inspected = inspect_receipt_details(dispatch_dir, did, [stage_name])
+    if stage_name in inspected:
+      rec_status, rec_detail, rec_output = inspected[stage_name]
+      return did, rec_status, rec_detail, rec_output
+  return None
+
+
+def format_expected_receipt_hint(
+    dispatch_dir: str,
+    primary_dispatch_id: str,
+    stage_name: str,
+    *,
+    seen_dispatch_ids: Sequence[str] = (),
+    include_runner: bool = False,
+) -> str:
+  """Formats the ` Expected receipt: ...` sentence for a dispatched stage."""
+  if not primary_dispatch_id:
+    return ""
+  r_path = result_path_for_stage(dispatch_dir, primary_dispatch_id, stage_name)
+  earlier_paths = [
+      result_path_for_stage(dispatch_dir, h_did, stage_name)
+      for h_did in seen_dispatch_ids
+      if h_did and h_did != primary_dispatch_id
+  ]
+  notes: list[str] = []
+  if include_runner:
+    b_dir = batch_dir_for_dispatch(dispatch_dir, primary_dispatch_id)
+    notes.append(
+        f"runner script: {os.path.join(b_dir, f'run_{primary_dispatch_id}.py')}"
+    )
+  if earlier_paths:
+    notes.append(
+        "earlier in-flight batch receipt(s) also accepted:"
+        f" {', '.join(earlier_paths)}"
+    )
+  if notes:
+    return f" Expected receipt: {r_path} ({'; '.join(notes)})."
+  return f" Expected receipt: {r_path}."
 
 
 def _format_ready_receipt_lines(
@@ -1757,72 +1788,33 @@ def format_dispatch_handoff(
   return "\n".join(lines)
 
 
-def format_status_dispatch_hint(
+def _format_status_dispatch_body(
+    *,
     lightflow_name: str,
-    dispatch_dir: str,
+    batch_dir: str,
+    manifest_path: str,
+    runner_path: str,
     dispatch_id: str,
     stage_names: Sequence[str],
-    *,
+    ready: Sequence[str],
     resume_command: str,
-    ready_override: Optional[Sequence[str]] = None,
-    receipt_statuses: Optional[dict[str, tuple[str, str]]] = None,
-    explicit_state_dir: bool = False,
-) -> str:
-  """OSS `status` handoff hint for pending `subagent_action` stages."""
-  if not dispatch_id:
-    return f"  Continue with: {resume_command}"
-  try:
-    batch_dir = batch_dir_for_dispatch(dispatch_dir, dispatch_id)
-  except cel_lite.EngineError:
-    return f"  Continue with: {resume_command}"
-  manifest_path = os.path.join(batch_dir, f"dispatch_{dispatch_id}.json")
-  runner_path = os.path.join(batch_dir, f"run_{dispatch_id}.py")
-  ready = (
-      list(ready_override)
-      if ready_override is not None
-      else list_ready_receipt_stages(dispatch_dir, dispatch_id, stage_names)
-  )
-  pending_siblings = [s for s in stage_names if s not in set(ready)]
-  lines = _format_ready_receipt_lines(
-      dispatch_id,
-      ready,
-      receipt_statuses,
-      resume_command,
-      pending_siblings=pending_siblings,
-  )
-  try:
-    verified = _load_verified_bundle_manifest(dispatch_dir, dispatch_id)
-  except cel_lite.EngineError:
-    verified = None
-  bundle_files_present = os.path.lexists(manifest_path) or os.path.lexists(
-      runner_path
-  )
+    manifest: Optional[dict[str, Any]],
+    bundle_valid: bool,
+    extra_uncompleted: Sequence[str],
+    bundle_files_present: bool,
+) -> list[str]:
+  """OSS body lines for `format_status_dispatch_hint`."""
   is_antigravity = bool(
       os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
   )
-  manifest: Optional[dict[str, Any]] = None
-  extra_uncompleted: list[str] = []
-  runner_ok = False
-  if verified is not None:
-    _, _, _, _, verified_manifest = verified
-    bundle_stages = tuple(
-        s.get("stage_name")
-        for s in verified_manifest["stages"]
-        if isinstance(s, dict) and isinstance(s.get("stage_name"), str)
-    )
-    if set(stage_names).issubset(set(bundle_stages)):
-      manifest = verified_manifest
-      extra_uncompleted = _find_uncompleted_extra_stages(
-          dispatch_dir, dispatch_id, bundle_stages, stage_names
-      )
-      runner_ok = not extra_uncompleted
+  lines: list[str] = []
   if extra_uncompleted:
     lines.append(
         f"  Dispatch bundle {dispatch_id} also includes"
         f" {', '.join(extra_uncompleted)} (no COMPLETED receipt); run"
         f" '{resume_command}' to mint an updated batch."
     )
-  elif runner_ok and manifest is not None:
+  elif bundle_valid and manifest is not None:
     lines.append(f"  Dispatch manifest: {manifest_path}")
     if is_antigravity:
       desc = (
@@ -1865,9 +1857,9 @@ def format_status_dispatch_hint(
         f" --stage={stage_arg} --payload=@result.json (or"
         " --payload='<JSON>', or --status=FAILED --error='<reason>')"
     )
-    if ready or (runner_ok and is_antigravity):
+    if ready or (bundle_valid and is_antigravity):
       lines.append(f"  Or ingest receipts and continue with: {resume_command}")
-  elif runner_ok:
+  elif bundle_valid:
     run_note = (
         f" (or run {runner_path} via run_workflow -- do not run with python3)"
         if not is_antigravity
@@ -1887,6 +1879,81 @@ def format_status_dispatch_hint(
     ])
   elif not bundle_files_present:
     lines.append(f"  Continue with: {resume_command}")
+  return lines
+
+
+def format_status_dispatch_hint(
+    lightflow_name: str,
+    dispatch_dir: str,
+    dispatch_id: str,
+    stage_names: Sequence[str],
+    *,
+    resume_command: str,
+    ready_override: Optional[Sequence[str]] = None,
+    receipt_statuses: Optional[dict[str, tuple[str, str]]] = None,
+    explicit_state_dir: bool = False,
+) -> str:
+  """Formats the `status` handoff hint for pending `subagent_action` stages."""
+  if not dispatch_id:
+    return f"  Continue with: {resume_command}"
+  try:
+    batch_dir = batch_dir_for_dispatch(dispatch_dir, dispatch_id)
+  except cel_lite.EngineError:
+    return f"  Continue with: {resume_command}"
+  manifest_path = os.path.join(batch_dir, f"dispatch_{dispatch_id}.json")
+  runner_path = os.path.join(batch_dir, f"run_{dispatch_id}.py")
+  ready = (
+      list(ready_override)
+      if ready_override is not None
+      else list_ready_receipt_stages(dispatch_dir, dispatch_id, stage_names)
+  )
+  pending_siblings = [s for s in stage_names if s not in set(ready)]
+  lines = _format_ready_receipt_lines(
+      dispatch_id,
+      ready,
+      receipt_statuses,
+      resume_command,
+      pending_siblings=pending_siblings,
+  )
+  try:
+    verified = _load_verified_bundle_manifest(dispatch_dir, dispatch_id)
+  except cel_lite.EngineError:
+    verified = None
+  bundle_files_present = os.path.lexists(manifest_path) or os.path.lexists(
+      runner_path
+  )
+  manifest: Optional[dict[str, Any]] = None
+  extra_uncompleted: list[str] = []
+  bundle_valid = False
+  if verified is not None:
+    _, _, _, _, verified_manifest = verified
+    bundle_stages = tuple(
+        s.get("stage_name")
+        for s in verified_manifest["stages"]
+        if isinstance(s, dict) and isinstance(s.get("stage_name"), str)
+    )
+    if set(stage_names).issubset(set(bundle_stages)):
+      manifest = verified_manifest
+      extra_uncompleted = _find_uncompleted_extra_stages(
+          dispatch_dir, dispatch_id, bundle_stages, stage_names
+      )
+      bundle_valid = not extra_uncompleted
+  lines.extend(
+      _format_status_dispatch_body(
+          lightflow_name=lightflow_name,
+          batch_dir=batch_dir,
+          manifest_path=manifest_path,
+          runner_path=runner_path,
+          dispatch_id=dispatch_id,
+          stage_names=stage_names,
+          ready=ready,
+          resume_command=resume_command,
+          manifest=manifest,
+          bundle_valid=bundle_valid,
+          extra_uncompleted=extra_uncompleted,
+          bundle_files_present=bundle_files_present,
+      )
+  )
   env_note = active_env_note(
       explicit_state_dir=explicit_state_dir
       or _has_state_dir_flag(resume_command)

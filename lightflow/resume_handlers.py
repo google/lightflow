@@ -21,8 +21,6 @@ import copy
 import dataclasses
 import difflib
 import json
-import os
-import shlex
 from typing import Any, Optional, TYPE_CHECKING
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
@@ -43,7 +41,6 @@ except ImportError:
 # pylint: disable=protected-access
 LightflowAlreadyCompletedError = state_lib.LightflowAlreadyCompletedError
 LightflowAlreadyPausedError = state_lib.LightflowAlreadyPausedError
-LightflowStateNotFoundError = state_lib.LightflowStateNotFoundError
 PassportManager = state_lib.PassportManager
 _REJECTED_PREFIX = state_lib._REJECTED_PREFIX
 _check_same_lightflow = state_lib._check_same_lightflow
@@ -106,13 +103,12 @@ class _ResumeContext:
 
   def refresh_latest(self) -> None:
     """Rebuilds the per-stage latest status and stamp maps from `passport`."""
-    self.latest_status = {}
-    self.latest_stamp_by_stage = {}
-    for stamp in self.passport.stamps:
-      if engine.is_program_changed_stamp(stamp):
-        continue
-      self.latest_status[stamp.stage_name] = stamp.status
-      self.latest_stamp_by_stage[stamp.stage_name] = stamp
+    self.latest_stamp_by_stage = engine.latest_stamps_by_stage(
+        self.passport.stamps
+    )
+    self.latest_status = {
+        name: stamp.status for name, stamp in self.latest_stamp_by_stage.items()
+    }
 
   def has_dispatched_subagents(self) -> bool:
     """Returns True if any stage's latest stamp is an open subagent dispatch."""
@@ -401,6 +397,7 @@ def _validate_subagent_resume_payload(
         (cur_payload_dict,),
         secret_keys,
         stage_outputs=(input_dict,),
+        extra_secret_values=extra_secret_values,
     )
     raise ValueError(
         f"Subagent action stage '{stage}' payload is not serializable: {detail}"
@@ -602,30 +599,10 @@ class ResumeHandlersMixin:
       # means the log_id is wrong, or the run was never begun.
       passport = pm.load_passport()
       if not passport:
-        state_root = os.path.dirname(pm.resolved_path)
-        where = (
-            f"under {state_root}"
-            if os.path.isdir(state_root)
-            else f"under {state_root} (that directory does not exist)"
+        self._last_json_result, err = state_lib.build_not_found_error(
+            pm, log_id, norm_state_dir, context="resume"
         )
-        self._last_json_result = {
-            "lightflow": None,
-            "log_id": pm.workflow_id,
-            "state_dir": norm_state_dir,
-            "state": "NOT_FOUND",
-        }
-        if norm_state_dir:
-          raise LightflowStateNotFoundError(
-              f"No execution state found for log ID '{log_id}' {where}."
-              " Nothing to resume; check --state_dir, use 'start' to begin a"
-              " new run, or run"
-              f" 'list --state_dir={shlex.quote(norm_state_dir)}'."
-          )
-        raise LightflowStateNotFoundError(
-            f"No execution state found for log ID '{log_id}' {where}. Nothing"
-            " to resume; use 'start' to begin a new run, or 'list' to find the"
-            " right log ID."
-        )
+        raise err
 
       # 2. Parse configuration (from --lightflow, else the path the run
       # recorded when it started).
@@ -965,48 +942,22 @@ class ResumeHandlersMixin:
           ctx.pm.resolved_path, create_root=False
       )
       for disp_stage in dispatched_to_check:
-        seen_dids: list[str] = []
-        for hist in reversed(list(ctx.passport.stamps)):
-          if hist.stage_name != disp_stage:
-            continue
-          if not engine.is_subagent_dispatch_stamp(hist):
-            break
-          h_did = getattr(hist, "dispatch_id", "") or ""
-          if h_did and h_did not in seen_dids:
-            seen_dids.append(h_did)
-        found_receipt = False
-        for h_did in seen_dids:
-          inspected = subagent_dispatch.inspect_receipt_details(
-              d_dir, h_did, [disp_stage]
-          )
-          if disp_stage in inspected:
-            found_receipt = True
-            rec_status, rec_detail, _ = inspected[disp_stage]
-            if rec_status == "CORRUPT":
-              raise engine.EngineError(rec_detail)
-            break
-        if not found_receipt:
+        seen_dids = engine.trailing_dispatch_ids(
+            ctx.passport.stamps, disp_stage
+        )
+        found = subagent_dispatch.find_latest_receipt_detail(
+            d_dir, seen_dids, disp_stage
+        )
+        if found is not None:
+          _, rec_status, rec_detail, _ = found
+          if rec_status == "CORRUPT":
+            raise engine.EngineError(rec_detail)
+        else:
           disp_stamp = ctx.latest_stamp_by_stage[disp_stage]
           did = getattr(disp_stamp, "dispatch_id", "") or ""
-          path_hint = ""
-          if did:
-            r_path = subagent_dispatch.result_path_for_stage(
-                d_dir, did, disp_stage
-            )
-            earlier_paths = [
-                subagent_dispatch.result_path_for_stage(
-                    d_dir, h_did, disp_stage
-                )
-                for h_did in seen_dids
-                if h_did != did
-            ]
-            if earlier_paths:
-              path_hint = (
-                  f" Expected receipt: {r_path} (earlier in-flight batch"
-                  f" receipt(s) also accepted: {', '.join(earlier_paths)})."
-              )
-            else:
-              path_hint = f" Expected receipt: {r_path}."
+          path_hint = subagent_dispatch.format_expected_receipt_hint(
+              d_dir, did, disp_stage, seen_dispatch_ids=seen_dids
+          )
           if disp_stage == stage:
             raise ValueError(
                 f"Cannot '--redispatch' subagent stage '{stage}': it is still"
@@ -1055,10 +1006,9 @@ class ResumeHandlersMixin:
       d_dir = subagent_dispatch.dispatch_dir_for_run(
           ctx.pm.resolved_path, create_root=False
       )
-      path_hint = ""
-      if did:
-        r_path = subagent_dispatch.result_path_for_stage(d_dir, did, stage)
-        path_hint = f" Expected receipt: {r_path}."
+      path_hint = subagent_dispatch.format_expected_receipt_hint(
+          d_dir, did, stage
+      )
       raise ValueError(
           f"Cannot '--redispatch' subagent stage '{stage}': it is still"
           f" DISPATCHED with no receipt on disk.{path_hint} Wait for the"
@@ -1189,33 +1139,14 @@ class ResumeHandlersMixin:
       d_dir = subagent_dispatch.dispatch_dir_for_run(
           ctx.pm.resolved_path, create_root=False
       )
-      seen_dids: list[str] = []
-      for hist in reversed(list(ctx.passport.stamps)):
-        if hist.stage_name != stage:
-          continue
-        if not engine.is_subagent_dispatch_stamp(hist):
-          break
-        h_did = getattr(hist, "dispatch_id", "") or ""
-        if h_did and h_did not in seen_dids:
-          seen_dids.append(h_did)
-      path_hint = ""
-      if did:
-        b_dir = subagent_dispatch.batch_dir_for_dispatch(d_dir, did)
-        r_path = subagent_dispatch.result_path_for_stage(d_dir, did, stage)
-        s_path = os.path.join(b_dir, f"run_{did}.py")
-        earlier_paths = [
-            subagent_dispatch.result_path_for_stage(d_dir, h_did, stage)
-            for h_did in seen_dids
-            if h_did != did
-        ]
-        if earlier_paths:
-          path_hint = (
-              f" Expected receipt: {r_path} (runner script: {s_path}; earlier"
-              " in-flight batch receipt(s) also accepted:"
-              f" {', '.join(earlier_paths)})."
-          )
-        else:
-          path_hint = f" Expected receipt: {r_path} (runner script: {s_path})."
+      seen_dids = engine.trailing_dispatch_ids(ctx.passport.stamps, stage)
+      path_hint = subagent_dispatch.format_expected_receipt_hint(
+          d_dir,
+          did,
+          stage,
+          seen_dispatch_ids=seen_dids,
+          include_runner=True,
+      )
       raise ValueError(
           f"Subagent stage '{stage}' is awaiting a result.{path_hint}"
           f" Write result_{stage}.json and run 'resume', or pass"
@@ -1345,48 +1276,36 @@ class ResumeHandlersMixin:
       dispatch_dir = subagent_dispatch.dispatch_dir_for_run(
           ctx.pm.resolved_path, create_root=False
       )
-      seen_dids: list[str] = []
-      for hist in reversed(list(ctx.passport.stamps)):
-        if hist.stage_name != stage:
-          continue
-        if not engine.is_subagent_dispatch_stamp(hist):
-          break
-        h_did = getattr(hist, "dispatch_id", "") or ""
-        if h_did and h_did not in seen_dids:
-          seen_dids.append(h_did)
-      for h_did in seen_dids:
-        inspected = subagent_dispatch.inspect_receipt_details(
-            dispatch_dir, h_did, [stage]
-        )
-        if stage in inspected:
-          rec_status, rec_detail, rec_output = inspected[stage]
-          if rec_status in ("FAILED", "CORRUPT"):
-            summary_detail = ""
-            if rec_detail:
-              stage_outputs: list[dict[str, Any]] = [input_dict]
-              if rec_output is not None:
-                stage_outputs.append(rec_output)
-              summary_detail = engine.summarise(
-                  engine.redact_text_multi(
-                      rec_detail,
-                      (engine.payload_to_dict(ctx.passport.payload),),
-                      ctx.workflow_proto.secret_keys,
-                      stage_outputs=stage_outputs,
-                      extra_secret_values=runner._static_secret_values,
-                  )
-              )
-            if summary_detail:
-              audit_note = (
-                  f"overrode on-disk {rec_status} receipt ({h_did}):"
-                  f" {summary_detail}"
-              )
-            else:
-              audit_note = f"overrode on-disk {rec_status} receipt ({h_did})"
-            overridden_receipt_notice = (
-                f"ℹ️ Overriding on-disk {rec_status} receipt for '{stage}'"
-                f" ({h_did}) with manual --payload."
+      seen_dids = engine.trailing_dispatch_ids(ctx.passport.stamps, stage)
+      found = subagent_dispatch.find_latest_receipt_detail(
+          dispatch_dir, seen_dids, stage
+      )
+      if found is not None:
+        h_did, rec_status, rec_detail, rec_output = found
+        if rec_status in ("FAILED", "CORRUPT"):
+          summary_detail = ""
+          if rec_detail:
+            stage_outputs: list[dict[str, Any]] = [input_dict]
+            if rec_output is not None:
+              stage_outputs.append(rec_output)
+            summary_detail = engine.summarise(
+                runner.redact_text(
+                    rec_detail,
+                    engine.payload_to_dict(ctx.passport.payload),
+                    stage_outputs=stage_outputs,
+                )
             )
-          break
+          if summary_detail:
+            audit_note = (
+                f"overrode on-disk {rec_status} receipt ({h_did}):"
+                f" {summary_detail}"
+            )
+          else:
+            audit_note = f"overrode on-disk {rec_status} receipt ({h_did})"
+          overridden_receipt_notice = (
+              f"ℹ️ Overriding on-disk {rec_status} receipt for '{stage}'"
+              f" ({h_did}) with manual --payload."
+          )
     manual_notifs: list[tuple[str, str]] = []
     committed = runner.commit_subagent_result(
         stage,
@@ -1724,16 +1643,9 @@ class ResumeHandlersMixin:
         for name, status in ctx.latest_status.items()
         if status == schema.StampStatus.PAUSED
     )
-    blocked_by_waiters: set[str] = set()
-    for name, st in ctx.latest_stamp_by_stage.items():
-      if effective_status_name(st) in (
-          "PAUSED",
-          "WAITING",
-          "DISPATCHED",
-          "FAILED",
-          "REJECTED",
-      ):
-        blocked_by_waiters.update(runner.get_downstream_dependents(name))
+    blocked_by_waiters = state_lib.compute_blocked_by_waiters(
+        runner, ctx.latest_stamp_by_stage
+    )
     if (
         paused
         and not dispatched
@@ -1852,19 +1764,9 @@ class ResumeHandlersMixin:
         skip_stages=set(ingested_stages or ()),
     )
     if rearmed or extra_payload:
-      payload_dict = engine.payload_to_dict(ctx.passport.payload)
-      if extra_payload:
-        pre_payload = (
-            copy.deepcopy(payload_dict)
-            if ctx.workflow_proto.secret_keys
-            else None
-        )
-        runner.scrub_passport_stamps(ctx.passport, payload_dict)
-        payload_dict.update(extra_payload)
-        if pre_payload is not None:
-          runner.scrub_lost_secrets(ctx.passport, pre_payload, payload_dict)
-      payload_dict["operator"] = opts.operator
-      engine.set_payload(ctx.passport.payload, payload_dict)
+      state_lib.merge_payload_with_secret_scrub(
+          runner, ctx.passport, extra_payload, operator=opts.operator
+      )
       ctx.pm.save_passport(ctx.passport)
     elif audit_dirty:
       ctx.pm.save_passport(ctx.passport)
@@ -1929,13 +1831,8 @@ class ResumeHandlersMixin:
     Raises:
       ValueError: If `stage` is named but is not in a failed state.
     """
-    latest_status = {}
-    latest_stamp = {}
-    for stamp in passport.stamps:
-      if engine.is_program_changed_stamp(stamp):
-        continue
-      latest_status[stamp.stage_name] = stamp.status
-      latest_stamp[stamp.stage_name] = stamp
+    latest_stamp = engine.latest_stamps_by_stage(passport.stamps)
+    latest_status = {name: stamp.status for name, stamp in latest_stamp.items()}
 
     failed_stages = sorted(
         name

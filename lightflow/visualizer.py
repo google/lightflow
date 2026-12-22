@@ -20,7 +20,7 @@ using embedded CSS and CSS theme variables with zero external CDN dependencies.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 import copy
 import html
 import importlib.resources
@@ -94,13 +94,18 @@ def passport_to_dict(
   raise TypeError(f"Unsupported Passport type: {type(passport).__name__}")
 
 
-def _collect_workflow_static_kwargs(
+def _iter_workflow_secret_containers(
     wf_data: dict[str, Any],
-) -> list[dict[str, Any]]:
-  """Collects stage `static_kwargs` and `dry_run_output` dicts for redaction."""
-  result: list[dict[str, Any]] = []
+) -> Iterator[tuple[dict[str, Any], str]]:
+  """Yields (parent, key) for each stage dict that may hold static secrets."""
+  action_value_keys = (
+      "static_kwargs",
+      "staticKwargs",
+      "dry_run_output",
+      "dryRunOutput",
+  )
 
-  def _scan_stages(stages_list: Any) -> None:
+  def _walk(stages_list: Any) -> Iterator[tuple[dict[str, Any], str]]:
     for st in stages_list or []:
       if not isinstance(st, dict):
         continue
@@ -112,38 +117,27 @@ def _collect_workflow_static_kwargs(
       ):
         act = st.get(field)
         if isinstance(act, dict):
-          for key in (
-              "static_kwargs",
-              "staticKwargs",
-              "dry_run_output",
-              "dryRunOutput",
-          ):
+          for key in action_value_keys:
             if isinstance(act.get(key), dict):
-              result.append(act[key])
+              yield act, key
       for poll_key in ("polling_policy", "pollingPolicy"):
         poll = st.get(poll_key)
         if isinstance(poll, dict):
           for tick_key in ("poll_tick_action", "pollTickAction"):
             tick = poll.get(tick_key)
             if isinstance(tick, dict):
-              for key in (
-                  "static_kwargs",
-                  "staticKwargs",
-                  "dry_run_output",
-                  "dryRunOutput",
-              ):
+              for key in action_value_keys:
                 if isinstance(tick.get(key), dict):
-                  result.append(tick[key])
+                  yield tick, key
       for ru_key in ("repeat_until", "repeatUntil"):
         ru = st.get(ru_key)
         if isinstance(ru, dict):
           for iv_key in ("iteration_vars", "iterationVars"):
             if isinstance(ru.get(iv_key), dict):
-              result.append(ru[iv_key])
-          _scan_stages(ru.get("stages"))
+              yield ru, iv_key
+          yield from _walk(ru.get("stages"))
 
-  _scan_stages(wf_data.get("stages"))
-  return result
+  yield from _walk(wf_data.get("stages"))
 
 
 def _redact_workflow_static_kwargs(
@@ -158,68 +152,14 @@ def _redact_workflow_static_kwargs(
     return wf_data
   copied = copy.deepcopy(wf_data)
   extra = (raw_payload,) if raw_payload else ()
-
-  def _redact_stages(stages_list: Any) -> None:
-    for st in stages_list or []:
-      if not isinstance(st, dict):
-        continue
-      for field in (
-          "python_action",
-          "pythonAction",
-          "rollback_action",
-          "rollbackAction",
-      ):
-        act = st.get(field)
-        if isinstance(act, dict):
-          for key in (
-              "static_kwargs",
-              "staticKwargs",
-              "dry_run_output",
-              "dryRunOutput",
-          ):
-            if isinstance(act.get(key), dict):
-              act[key] = engine.redact_payload(
-                  act[key],
-                  secrets,
-                  exempt_outputs_stage_names=False,
-                  extra_payloads=extra,
-                  extra_secret_values=extra_secret_values,
-              )
-      for poll_key in ("polling_policy", "pollingPolicy"):
-        poll = st.get(poll_key)
-        if isinstance(poll, dict):
-          for tick_key in ("poll_tick_action", "pollTickAction"):
-            tick = poll.get(tick_key)
-            if isinstance(tick, dict):
-              for key in (
-                  "static_kwargs",
-                  "staticKwargs",
-                  "dry_run_output",
-                  "dryRunOutput",
-              ):
-                if isinstance(tick.get(key), dict):
-                  tick[key] = engine.redact_payload(
-                      tick[key],
-                      secrets,
-                      exempt_outputs_stage_names=False,
-                      extra_payloads=extra,
-                      extra_secret_values=extra_secret_values,
-                  )
-      for ru_key in ("repeat_until", "repeatUntil"):
-        ru = st.get(ru_key)
-        if isinstance(ru, dict):
-          for iv_key in ("iteration_vars", "iterationVars"):
-            if isinstance(ru.get(iv_key), dict):
-              ru[iv_key] = engine.redact_payload(
-                  ru[iv_key],
-                  secrets,
-                  exempt_outputs_stage_names=False,
-                  extra_payloads=extra,
-                  extra_secret_values=extra_secret_values,
-              )
-          _redact_stages(ru.get("stages"))
-
-  _redact_stages(copied.get("stages"))
+  for parent, key in _iter_workflow_secret_containers(copied):
+    parent[key] = engine.redact_payload(
+        parent[key],
+        secrets,
+        exempt_outputs_stage_names=False,
+        extra_payloads=extra,
+        extra_secret_values=extra_secret_values,
+    )
   # Scrub occurrences of any known secret values across non-structural workflow
   # metadata strings (e.g. description, instructions_template, prompt_template)
   # so static_kwargs/runtime secrets cannot leak via __WORKFLOW_DATA__.
@@ -321,9 +261,9 @@ def generate_visualizer_html(
   static_secret_values: list[str] = []
   if secrets:
     seen_vals: set[str] = set()
-    for sk in _collect_workflow_static_kwargs(wf_data):
+    for parent, key in _iter_workflow_secret_containers(wf_data):
       for val in engine.payload_lib.extract_secret_values(
-          sk, secrets, exempt_outputs_stage_names=False
+          parent[key], secrets, exempt_outputs_stage_names=False
       ):
         if val not in seen_vals:
           seen_vals.add(val)
@@ -349,34 +289,19 @@ def generate_visualizer_html(
         st_copy = dict(st)
         st_copy["status"] = state.effective_status_name(st_copy)
         if secrets:
-          if st_copy.get("message"):
-            st_copy["message"] = engine.redact_text_multi(
-                st_copy["message"],
-                (raw_payload,),
-                secrets,
-                extra_secret_values=static_secret_values,
-            )
-          if st_copy.get("instructions"):
-            st_copy["instructions"] = engine.redact_text_multi(
-                st_copy["instructions"],
-                (raw_payload,),
-                secrets,
-                extra_secret_values=static_secret_values,
-            )
-          if st_copy.get("resume_command"):
-            st_copy["resume_command"] = engine.redact_text_multi(
-                st_copy["resume_command"],
-                (raw_payload,),
-                secrets,
-                extra_secret_values=static_secret_values,
-            )
-          if st_copy.get("resumeCommand"):
-            st_copy["resumeCommand"] = engine.redact_text_multi(
-                st_copy["resumeCommand"],
-                (raw_payload,),
-                secrets,
-                extra_secret_values=static_secret_values,
-            )
+          for key in (
+              "message",
+              "instructions",
+              "resume_command",
+              "resumeCommand",
+          ):
+            if st_copy.get(key):
+              st_copy[key] = engine.redact_text_multi(
+                  st_copy[key],
+                  (raw_payload,),
+                  secrets,
+                  extra_secret_values=static_secret_values,
+              )
         normalized_stamps.append(st_copy)
       pp_data["stamps"] = normalized_stamps
 

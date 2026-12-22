@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import contextlib
 import copy
 import dataclasses
@@ -261,7 +261,7 @@ def generate_status_mermaid(
       if guard_info is not None:
         g_spec = loop_metadata.get_collector(guard_info[0])
         if g_spec is not None:
-          cont_guard = _loop_cont_guard_expr(g_spec, guard_info[1])
+          cont_guard = g_spec.continuation_guard(guard_info[1])
           inner_cond = _extract_conjoined_inner_run_if(
               stage.run_if, g_spec, guard_info[1]
           )
@@ -307,9 +307,6 @@ def generate_status_mermaid(
 
   lines.append("```")
   return "\n".join(lines)
-
-
-_generate_status_mermaid = generate_status_mermaid
 
 
 def _synthesize_mock_schema_payload(json_schema: str) -> dict[str, Any]:
@@ -839,6 +836,20 @@ class _DryRunExprResult:
   all_top_refs: tuple[str, ...] = ()
 
 
+@dataclasses.dataclass(frozen=True)
+class _MockEvalScope:
+  """Precomputed mock/unsimulated context for strict dry-run expressions."""
+
+  isolated_stages: frozenset[str]
+  skip_stages: frozenset[str]
+  check_all_top_level: bool
+  mock_top_level_keys: frozenset[str]
+  ancestor_statuses: Mapping[str, str]
+  deferred_status_stages: frozenset[str]
+  references_mock: bool
+  references_unsimulated_top: bool
+
+
 @dataclasses.dataclass
 class _DryRunContext:
   """Mutable trace state shared across stages during `run_dry_run`."""
@@ -848,6 +859,9 @@ class _DryRunContext:
   current_payload: dict[str, Any]
   initial_base: dict[str, Any]
   outputs_only: bool
+  loop_meta: Optional[engine.LoopMetadata] = None
+  base_dir: str = ""
+  forbidden_roots: tuple[str, ...] = ()
   simulated_count: int = 0
   not_simulated_count: int = 0
   gate_count: int = 0
@@ -1124,6 +1138,288 @@ class _DryRunContext:
             self.mock_top_level_keys.discard(k)
       engine.record_stage_outputs(self.current_payload, stage_name, mock_output)
 
+  def _build_mock_eval_scope(
+      self,
+      stage_name: str,
+      res: _DryRunExprResult,
+      *,
+      include_self_unsim: bool = False,
+      uses_synthesized_mock: bool = False,
+  ) -> _MockEvalScope:
+    """Computes mock/unsimulated reachability flags for strict checks."""
+    ancestors = self.runner.get_ancestors(stage_name)
+    isolated_stages = self._isolated_stage_names()
+    is_stage_isolated = self._is_stage_isolated(stage_name)
+    top_keys_touched = res.all_top_refs or res.top_refs
+    has_open_mock_ancestor = not self.outputs_only and any(
+        u in self.mocked_stages
+        and u not in isolated_stages
+        and u not in self.closed_schema_keys_by_stage
+        for u in ancestors
+    )
+    references_upstream_mock = (
+        any(r in self.mocked_stages for r in res.output_refs)
+        or (
+            not self.outputs_only
+            and any(k in self.mock_top_level_keys for k in top_keys_touched)
+        )
+        or (has_open_mock_ancestor and bool(top_keys_touched))
+    )
+    references_mock = references_upstream_mock or (
+        uses_synthesized_mock
+        and (
+            stage_name in res.output_refs
+            or (
+                not self.outputs_only
+                and not is_stage_isolated
+                and bool(top_keys_touched)
+            )
+        )
+    )
+    references_unsimulated_top = (
+        not self.outputs_only
+        and bool(top_keys_touched)
+        and (
+            (
+                include_self_unsim
+                and not is_stage_isolated
+                and stage_name in self.unsimulated_stages
+            )
+            or any(
+                u in ancestors and u not in isolated_stages
+                for u in self.unsimulated_stages
+            )
+        )
+    )
+    check_all_top_level = self.outputs_only or (
+        not has_open_mock_ancestor
+        and (is_stage_isolated or not uses_synthesized_mock)
+    )
+    return _MockEvalScope(
+        isolated_stages=isolated_stages,
+        skip_stages=frozenset(self.mocked_stages | self.unsimulated_stages),
+        check_all_top_level=check_all_top_level,
+        mock_top_level_keys=frozenset(self.mock_top_level_keys),
+        ancestor_statuses=self.runner.ancestor_stage_statuses(
+            self.sim_passport, stage_name
+        ),
+        deferred_status_stages=frozenset(self.deferred_status_stages),
+        references_mock=references_mock,
+        references_unsimulated_top=references_unsimulated_top,
+    )
+
+  def _has_missing_attr(
+      self,
+      expr: str,
+      view: dict[str, Any],
+      scope: _MockEvalScope,
+      *,
+      check_all_top_level: Optional[bool] = None,
+  ) -> bool:
+    """Checks strict missing-attr reachability using a precomputed scope."""
+    chk_top = (
+        scope.check_all_top_level
+        if check_all_top_level is None
+        else check_all_top_level
+    )
+    return _has_missing_upstream_output_attr(
+        expr,
+        view,
+        skip_stages=scope.skip_stages,
+        closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
+        check_all_top_level=chk_top,
+        subagent_stages=scope.isolated_stages,
+        mock_top_level_keys=scope.mock_top_level_keys,
+        stage_statuses=scope.ancestor_statuses,
+        deferred_status_stages=scope.deferred_status_stages,
+    )
+
+  def _eval_mock_aware_expr(
+      self,
+      stage_name: str,
+      expr: str,
+      view: dict[str, Any],
+      *,
+      label: str,
+      display_expr: str,
+      indent: str,
+      fail_header: str,
+      fail_footer: str = "",
+      include_self_unsim: bool = False,
+      record_seed: bool = True,
+      uses_synthesized_mock: bool = False,
+      require_bool: bool = False,
+      mark_deferred_status: bool = False,
+  ) -> tuple[Literal["ok", "deferred", "failed"], Any, _MockEvalScope]:
+    """Evaluates a dry-run CEL expression with mock and strict-attr checks.
+
+    Args:
+      stage_name: Stage currently being traced.
+      expr: CEL expression string to evaluate.
+      view: Scoped payload snapshot for evaluation.
+      label: Display prefix (`"Until"`, `"Post-condition"`, `"Condition"`).
+      display_expr: Redacted expression text for printed diagnostics.
+      indent: Leading whitespace prefix for printed lines.
+      fail_header: Prefix for hard eval-failure diagnostics.
+      fail_footer: Optional second failure line printed below `fail_header`.
+      include_self_unsim: Include `stage_name` in unsimulated-stage checks.
+      record_seed: Whether missing top-level keys populate `self.seed_keys`.
+      uses_synthesized_mock: True when `stage_name` itself produced a mock.
+      require_bool: Reject non-boolean values (unless null on mock).
+      mark_deferred_status: Also add `stage_name` to `deferred_status_stages`.
+
+    Returns:
+      Tuple `(status, value, scope)` where `status` is `"ok"`, `"deferred"`, or
+      `"failed"`. Does not call `record_would_fail` so callers control cleanup.
+    """
+    res = self.inspect_expr(
+        stage_name,
+        expr,
+        view,
+        include_self_unsim=include_self_unsim,
+        record_seed=record_seed,
+    )
+    scope = self._build_mock_eval_scope(
+        stage_name,
+        res,
+        include_self_unsim=include_self_unsim,
+        uses_synthesized_mock=uses_synthesized_mock,
+    )
+
+    def _defer(reason: str) -> Literal["deferred"]:
+      print(
+          f"{indent}{label} '{display_expr}' -> [DEFERRED TO RUNTIME"
+          f" ({reason})]"
+      )
+      self.deferred_stages.add(stage_name)
+      if mark_deferred_status:
+        self.deferred_status_stages.add(stage_name)
+      return "deferred"
+
+    if res.kind == "failed":
+      if (
+          scope.references_mock
+          and res.is_missing_or_null
+          and not self._has_missing_attr(expr, view, scope)
+      ):
+        return _defer(f"synthesized mock: {res.detail}"), None, scope
+      print(f"{indent}{fail_header}: {res.detail}")
+      if fail_footer:
+        print(fail_footer)
+      return "failed", None, scope
+
+    if res.kind == "deferred":
+      if self.workflow_proto.strict_expressions and self._has_missing_attr(
+          expr, view, scope, check_all_top_level=False
+      ):
+        print(
+            f"{indent}{label} '{display_expr}' -> references missing"
+            " upstream/closed-schema attribute on a live branch"
+            " (would FAIL at runtime)"
+        )
+        return "failed", None, scope
+      return _defer(res.detail), None, scope
+
+    if require_bool and not isinstance(res.value, bool):
+      if (
+          (scope.references_mock or scope.references_unsimulated_top)
+          and res.value is None
+          and not self.workflow_proto.strict_expressions
+          and not self._has_missing_attr(expr, view, scope)
+      ):
+        why = (
+            "synthesized mock returned null"
+            if scope.references_mock
+            else "unsimulated stage(s) may set top-level payload"
+        )
+        return _defer(why), None, scope
+      shown_val = self.redact(repr(res.value))
+      print(
+          f"{indent}{label} '{display_expr}' -> non-boolean"
+          f" {type(res.value).__name__} ({shown_val}) (would FAIL at runtime)"
+      )
+      return "failed", None, scope
+
+    if (
+        self.workflow_proto.strict_expressions
+        and scope.references_mock
+        and self._has_missing_attr(expr, view, scope)
+    ):
+      print(
+          f"{indent}{label} '{display_expr}' -> references missing"
+          " upstream/closed-schema attribute on a short-circuited branch"
+          " (would FAIL at runtime)"
+      )
+      return "failed", None, scope
+
+    return "ok", res.value, scope
+
+  def make_loop_summary(
+      self,
+      spec: engine.LoopCollectorSpec,
+      *,
+      iterations_run: int,
+      converged: Optional[bool],
+      status: str,
+  ) -> dict[str, Any]:
+    """Builds a structured summary entry for a `repeat_until` loop."""
+    return {
+        "name": spec.loop_name,
+        "max_iterations": spec.max_iterations,
+        "on_max_iterations": spec.on_max_iterations,
+        "include_history": spec.include_history,
+        "until": self.redact(spec.raw_until),
+        "body_stages": list(spec.body_stage_names),
+        "simulated_iterations_run": iterations_run,
+        "converged": converged,
+        "status": status,
+    }
+
+  def _commit_simulated_output(
+      self,
+      stage_name: str,
+      sim_payload: Any,
+      *,
+      is_polling_stage: bool,
+      label: str = "",
+      sim_msg: Optional[str] = None,
+  ) -> None:
+    """Applies a simulated stage output, prints it, and warns on collisions."""
+    collisions = self.runner.apply_stage_result(
+        self.current_payload,
+        stage_name,
+        sim_payload,
+        replace=not is_polling_stage,
+    )
+    if not self._is_stage_isolated(stage_name) and isinstance(
+        sim_payload, dict
+    ):
+      for k in sim_payload:
+        if k != engine.STAGE_OUTPUTS_KEY:
+          self.mock_top_level_keys.discard(k)
+    self.record_secrets(self.current_payload)
+    if sim_msg is not None:
+      print(f"    Dry-Run Output: {self.redact(sim_msg)}")
+    else:
+      redacted_out = engine.redact_payload(
+          sim_payload,
+          self.workflow_proto.secret_keys,
+          exempt_outputs_stage_names=False,
+          extra_payloads=(self.current_payload, *self.secret_snapshots),
+          extra_secret_values=self.static_secret_values,
+      )
+      print(
+          f"    Dry-Run Output ({label}):"
+          f" {json.dumps(redacted_out, default=str)}"
+      )
+    self.simulated_count += 1
+    for key, previous_owner in collisions:
+      if key in self.runner.top_level_keys_read:
+        print(
+            f"    ⚠️ Overwrites top-level payload key '{key}'"
+            f" (previously set by {previous_owner}), which an expression reads"
+        )
+
   def trace_python_or_poll_stage(
       self,
       stage_name: str,
@@ -1193,36 +1489,12 @@ class _DryRunContext:
           for k, v in seeded_val.items()
           if k != engine.STAGE_OUTPUTS_KEY
       }
-      collisions = self.runner.apply_stage_result(
-          self.current_payload,
+      self._commit_simulated_output(
           stage_name,
           sim_payload,
-          replace=not is_polling_stage,
+          is_polling_stage=is_polling_stage,
+          label="from --payload seed",
       )
-      if not self._is_stage_isolated(stage_name):
-        for k in sim_payload:
-          if k != engine.STAGE_OUTPUTS_KEY:
-            self.mock_top_level_keys.discard(k)
-      self.record_secrets(self.current_payload)
-      redacted_seed = engine.redact_payload(
-          sim_payload,
-          self.workflow_proto.secret_keys,
-          exempt_outputs_stage_names=False,
-          extra_payloads=(self.current_payload, *self.secret_snapshots),
-          extra_secret_values=self.static_secret_values,
-      )
-      print(
-          "    Dry-Run Output (from --payload seed):"
-          f" {json.dumps(redacted_seed, default=str)}"
-      )
-      self.simulated_count += 1
-      for key, previous_owner in collisions:
-        if key in self.runner.top_level_keys_read:
-          print(
-              f"    ⚠️ Overwrites top-level payload key '{key}'"
-              f" (previously set by {previous_owner}), which an"
-              " expression reads"
-          )
     elif decl_out is not None:
       try:
         engine.payload_lib.validate_payload_serializable(decl_out)
@@ -1233,66 +1505,24 @@ class _DryRunContext:
             mark_unsimulated=True,
         )
         return False
-      sim_payload = copy.deepcopy(decl_out)
-      collisions = self.runner.apply_stage_result(
-          self.current_payload,
+      self._commit_simulated_output(
           stage_name,
-          sim_payload,
-          replace=not is_polling_stage,
+          copy.deepcopy(decl_out),
+          is_polling_stage=is_polling_stage,
+          label="declarative",
       )
-      if not self._is_stage_isolated(stage_name):
-        for k in sim_payload:
-          if k != engine.STAGE_OUTPUTS_KEY:
-            self.mock_top_level_keys.discard(k)
-      self.record_secrets(self.current_payload)
-      redacted_decl = engine.redact_payload(
-          sim_payload,
-          self.workflow_proto.secret_keys,
-          exempt_outputs_stage_names=False,
-          extra_payloads=(self.current_payload, *self.secret_snapshots),
-          extra_secret_values=self.static_secret_values,
-      )
-      print(
-          "    Dry-Run Output (declarative):"
-          f" {json.dumps(redacted_decl, default=str)}"
-      )
-      self.simulated_count += 1
-      for key, previous_owner in collisions:
-        if key in self.runner.top_level_keys_read:
-          print(
-              f"    ⚠️ Overwrites top-level payload key '{key}'"
-              f" (previously set by {previous_owner}), which an"
-              " expression reads"
-          )
     else:
       simulated = self.runner.simulate_dry_run_action(
           stage_name, target_action, sim_input
       )
       if isinstance(simulated, tuple) and len(simulated) == 2:
         sim_payload, sim_msg = simulated
-        collisions = self.runner.apply_stage_result(
-            self.current_payload,
+        self._commit_simulated_output(
             stage_name,
             sim_payload,
-            replace=not is_polling_stage,
+            is_polling_stage=is_polling_stage,
+            sim_msg=sim_msg,
         )
-        if not self._is_stage_isolated(stage_name) and isinstance(
-            sim_payload, dict
-        ):
-          for k in sim_payload:
-            if k != engine.STAGE_OUTPUTS_KEY:
-              self.mock_top_level_keys.discard(k)
-        self.record_secrets(self.current_payload)
-        shown_msg = self.redact(sim_msg)
-        print(f"    Dry-Run Output: {shown_msg}")
-        self.simulated_count += 1
-        for key, previous_owner in collisions:
-          if key in self.runner.top_level_keys_read:
-            print(
-                f"    ⚠️ Overwrites top-level payload key '{key}'"
-                f" (previously set by {previous_owner}), which an"
-                " expression reads"
-            )
       else:
         raw_invalid = getattr(self.runner, "last_dry_run_invalid_return", False)
         if isinstance(raw_invalid, bool) and raw_invalid:
@@ -1450,159 +1680,26 @@ class _DryRunContext:
   ) -> tuple[Literal["ok", "deferred", "failed"], Optional[bool], bool]:
     """Evaluates rewritten `until` with strict-bool and open-mock deferral."""
     until_expr = spec.until_for_iteration(iter_idx)
-    res = self.inspect_expr(stage_name, until_expr, stage_input)
-    ancestors = self.runner.get_ancestors(stage_name)
-    isolated_stages = self._isolated_stage_names()
-    top_keys_touched = res.all_top_refs or res.top_refs
-    has_open_mock_ancestor = not self.outputs_only and any(
-        u in self.mocked_stages
-        and u not in isolated_stages
-        and u not in self.closed_schema_keys_by_stage
-        for u in ancestors
+    status, val, scope = self._eval_mock_aware_expr(
+        stage_name,
+        until_expr,
+        stage_input,
+        label="Until",
+        display_expr=self.redact(spec.raw_until),
+        indent=indent,
+        fail_header="Loop until eval failed",
+        fail_footer=(
+            f"{indent}❌ At runtime this stage would FAIL when evaluating"
+            f" loop '{spec.loop_name}' until."
+        ),
+        require_bool=True,
     )
-    references_mock = (
-        any(r in self.mocked_stages for r in res.output_refs)
-        or (
-            not self.outputs_only
-            and any(k in self.mock_top_level_keys for k in top_keys_touched)
-        )
-        or (has_open_mock_ancestor and bool(top_keys_touched))
-    )
-    references_unsimulated_top = (
-        not self.outputs_only
-        and bool(top_keys_touched)
-        and any(
-            u in ancestors and u not in isolated_stages
-            for u in self.unsimulated_stages
-        )
-    )
-    skip_stages = frozenset(self.mocked_stages | self.unsimulated_stages)
-    check_all_top_level = self.outputs_only or not has_open_mock_ancestor
-    mock_top_keys = frozenset(self.mock_top_level_keys)
-    ancestor_statuses = self.runner.ancestor_stage_statuses(
-        self.sim_passport, stage_name
-    )
-    deferred_status_set = frozenset(self.deferred_status_stages)
-
-    if res.kind == "failed":
-      if (
-          references_mock
-          and res.is_missing_or_null
-          and not _has_missing_upstream_output_attr(
-              until_expr,
-              stage_input,
-              skip_stages=skip_stages,
-              closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
-              check_all_top_level=check_all_top_level,
-              subagent_stages=isolated_stages,
-              mock_top_level_keys=mock_top_keys,
-              stage_statuses=ancestor_statuses,
-              deferred_status_stages=deferred_status_set,
-          )
-      ):
-        print(
-            f"{indent}Until '{self.redact(spec.raw_until)}' -> [DEFERRED TO"
-            f" RUNTIME (synthesized mock: {res.detail})]"
-        )
-        self.deferred_stages.add(stage_name)
-        return "deferred", None, True
-      print(f"{indent}Loop until eval failed: {res.detail}")
-      print(
-          f"{indent}❌ At runtime this stage would FAIL when evaluating"
-          f" loop '{spec.loop_name}' until."
-      )
+    if status == "failed":
       self.record_would_fail(stage_name, mark_unsimulated=True)
-      return "failed", None, references_mock
-
-    if res.kind == "deferred":
-      if (
-          self.workflow_proto.strict_expressions
-          and _has_missing_upstream_output_attr(
-              until_expr,
-              stage_input,
-              skip_stages=skip_stages,
-              closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
-              check_all_top_level=False,
-              subagent_stages=isolated_stages,
-              mock_top_level_keys=mock_top_keys,
-              stage_statuses=ancestor_statuses,
-              deferred_status_stages=deferred_status_set,
-          )
-      ):
-        print(
-            f"{indent}Until '{self.redact(spec.raw_until)}' -> references"
-            " missing upstream/closed-schema attribute on a live branch"
-            " (would FAIL at runtime)"
-        )
-        self.record_would_fail(stage_name, mark_unsimulated=True)
-        return "failed", None, references_mock
-      print(
-          f"{indent}Until '{self.redact(spec.raw_until)}' -> [DEFERRED TO"
-          f" RUNTIME ({res.detail})]"
-      )
-      self.deferred_stages.add(stage_name)
+      return "failed", None, scope.references_mock
+    if status == "deferred":
       return "deferred", None, True
-
-    if not isinstance(res.value, bool):
-      if (
-          (references_mock or references_unsimulated_top)
-          and res.value is None
-          and not self.workflow_proto.strict_expressions
-          and not _has_missing_upstream_output_attr(
-              until_expr,
-              stage_input,
-              skip_stages=skip_stages,
-              closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
-              check_all_top_level=check_all_top_level,
-              subagent_stages=isolated_stages,
-              mock_top_level_keys=mock_top_keys,
-              stage_statuses=ancestor_statuses,
-              deferred_status_stages=deferred_status_set,
-          )
-      ):
-        why = (
-            "synthesized mock returned null"
-            if references_mock
-            else "unsimulated stage(s) may set top-level payload"
-        )
-        print(
-            f"{indent}Until '{self.redact(spec.raw_until)}' -> [DEFERRED TO"
-            f" RUNTIME ({why})]"
-        )
-        self.deferred_stages.add(stage_name)
-        return "deferred", None, True
-      shown_val = self.redact(repr(res.value))
-      print(
-          f"{indent}Until '{self.redact(spec.raw_until)}' -> non-boolean"
-          f" {type(res.value).__name__} ({shown_val}) (would FAIL at runtime)"
-      )
-      self.record_would_fail(stage_name, mark_unsimulated=True)
-      return "failed", None, references_mock
-
-    if (
-        self.workflow_proto.strict_expressions
-        and references_mock
-        and _has_missing_upstream_output_attr(
-            until_expr,
-            stage_input,
-            skip_stages=skip_stages,
-            closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
-            check_all_top_level=check_all_top_level,
-            subagent_stages=isolated_stages,
-            mock_top_level_keys=mock_top_keys,
-            stage_statuses=ancestor_statuses,
-            deferred_status_stages=deferred_status_set,
-        )
-    ):
-      print(
-          f"{indent}Until '{self.redact(spec.raw_until)}' -> references"
-          " missing upstream/closed-schema attribute on a short-circuited"
-          " branch (would FAIL at runtime)"
-      )
-      self.record_would_fail(stage_name, mark_unsimulated=True)
-      return "failed", None, references_mock
-
-    return "ok", res.value, references_mock
+    return "ok", val, scope.references_mock
 
   def check_loop_until_guard(
       self,
@@ -1667,36 +1764,23 @@ class _DryRunContext:
     )
     print(f"    Output Namespace: payload.outputs.{stage_name}")
 
-    latest_sim: dict[str, int] = {}
-    for st in self.sim_passport.stamps:
-      latest_sim[st.stage_name] = st.status
+    latest_sim = engine.latest_stamps_by_stage(self.sim_passport.stamps)
+    completed_stages = {
+        name
+        for name, st in latest_sim.items()
+        if st.status == schema.StampStatus.COMPLETED
+    }
     outputs_ns = self.current_payload.get(engine.STAGE_OUTPUTS_KEY)
     outputs_map = outputs_ns if isinstance(outputs_ns, dict) else {}
-
-    executed_iters: list[int] = []
-    iter_snapshots: list[dict[str, Any]] = []
-    touches_mock = False
-    for k in range(1, spec.max_iterations + 1):
-      iter_had_completed = False
-      snap: dict[str, Any] = {}
-      for inner_name in spec.body_stage_names:
-        exp_name = spec.expanded_stage_name(k, inner_name)
-        if latest_sim.get(exp_name) == schema.StampStatus.COMPLETED:
-          iter_had_completed = True
-          if (
-              exp_name in self.mocked_stages
-              or exp_name in self.unsimulated_stages
-          ):
-            touches_mock = True
-          raw_out = outputs_map.get(exp_name)
-          snap[inner_name] = (
-              copy.deepcopy(raw_out) if isinstance(raw_out, dict) else {}
-          )
-        else:
-          snap[inner_name] = None
-      if iter_had_completed:
-        executed_iters.append(k)
-        iter_snapshots.append(snap)
+    executed_iters, iter_snapshots, completed_expanded = (
+        engine.collect_loop_iteration_snapshots(
+            spec, completed_stages, outputs_map
+        )
+    )
+    touches_mock = any(
+        exp_name in self.mocked_stages or exp_name in self.unsimulated_stages
+        for exp_name in completed_expanded
+    )
 
     iterations_run = len(executed_iters)
     until_deferred = False
@@ -1714,17 +1798,12 @@ class _DryRunContext:
           stage_name, spec, last_k, stage_input
       )
       if u_status == "failed":
-        self.loop_summaries[stage_name] = {
-            "name": stage_name,
-            "max_iterations": spec.max_iterations,
-            "on_max_iterations": spec.on_max_iterations,
-            "include_history": spec.include_history,
-            "until": self.redact(spec.raw_until),
-            "body_stages": list(spec.body_stage_names),
-            "simulated_iterations_run": iterations_run,
-            "converged": None,
-            "status": "FAILED",
-        }
+        self.loop_summaries[stage_name] = self.make_loop_summary(
+            spec,
+            iterations_run=iterations_run,
+            converged=None,
+            status="FAILED",
+        )
         return False, False
       if u_status == "deferred":
         converged = True
@@ -1745,17 +1824,12 @@ class _DryRunContext:
             f" {iterations_run}/{spec.max_iterations} iteration(s)"
             " (on_max_iterations=FAIL; would FAIL at runtime)."
         )
-        self.loop_summaries[stage_name] = {
-            "name": stage_name,
-            "max_iterations": spec.max_iterations,
-            "on_max_iterations": spec.on_max_iterations,
-            "include_history": spec.include_history,
-            "until": self.redact(spec.raw_until),
-            "body_stages": list(spec.body_stage_names),
-            "simulated_iterations_run": iterations_run,
-            "converged": False,
-            "status": "FAILED",
-        }
+        self.loop_summaries[stage_name] = self.make_loop_summary(
+            spec,
+            iterations_run=iterations_run,
+            converged=False,
+            status="FAILED",
+        )
         self.record_would_fail(stage_name, mark_unsimulated=True)
         return False, False
       print(
@@ -1763,17 +1837,12 @@ class _DryRunContext:
           " (on_max_iterations=FAIL checked at runtime)."
       )
 
-    self.loop_summaries[stage_name] = {
-        "name": stage_name,
-        "max_iterations": spec.max_iterations,
-        "on_max_iterations": spec.on_max_iterations,
-        "include_history": spec.include_history,
-        "until": self.redact(spec.raw_until),
-        "body_stages": list(spec.body_stage_names),
-        "simulated_iterations_run": iterations_run,
-        "converged": None if (until_deferred or until_uses_mock) else converged,
-        "status": "COMPLETED",
-    }
+    self.loop_summaries[stage_name] = self.make_loop_summary(
+        spec,
+        iterations_run=iterations_run,
+        converged=None if (until_deferred or until_uses_mock) else converged,
+        status="COMPLETED",
+    )
 
     collector_output: dict[str, Any] = {
         "iterations_run": iterations_run,
@@ -2079,200 +2148,45 @@ class _DryRunContext:
       post_view = self.runner.stage_payload_view(
           self.current_payload, stage_name, include_self=True
       )
-    res = self.inspect_expr(
+    status, val, scope = self._eval_mock_aware_expr(
         stage_name,
         stage_proto.post_condition,
         post_view,
+        label="Post-condition",
+        display_expr=pc_display,
+        indent="  ",
+        fail_header="Post-condition eval failed",
+        fail_footer=(
+            "    ❌ At runtime this stage would FAIL when evaluating"
+            " post_condition."
+        ),
         include_self_unsim=True,
         record_seed=False,
+        uses_synthesized_mock=uses_synthesized_mock,
+        require_bool=True,
     )
-    ancestors = self.runner.get_ancestors(stage_name)
-    subagent_stages = self._isolated_stage_names()
-    is_stage_isolated = self._is_stage_isolated(stage_name)
-    top_keys_touched = res.all_top_refs or res.top_refs
-    has_open_mock_ancestor = not self.outputs_only and any(
-        u in self.mocked_stages
-        and u not in subagent_stages
-        and u not in self.closed_schema_keys_by_stage
-        for u in ancestors
-    )
-    references_upstream_mock = (
-        any(r in self.mocked_stages for r in res.output_refs)
-        or (
-            not self.outputs_only
-            and any(k in self.mock_top_level_keys for k in top_keys_touched)
-        )
-        or (has_open_mock_ancestor and bool(top_keys_touched))
-    )
-    references_mock = references_upstream_mock or (
-        uses_synthesized_mock
-        and (
-            stage_name in res.output_refs
-            or (
-                not self.outputs_only
-                and not is_stage_isolated
-                and bool(top_keys_touched)
-            )
-        )
-    )
-    references_unsimulated_top = (
-        not self.outputs_only
-        and bool(top_keys_touched)
-        and (
-            (not is_stage_isolated and stage_name in self.unsimulated_stages)
-            or any(
-                u in ancestors and u not in subagent_stages
-                for u in self.unsimulated_stages
-            )
-        )
-    )
-    skip_stages = frozenset(self.mocked_stages | self.unsimulated_stages)
-    check_all_top_level = self.outputs_only or (
-        not has_open_mock_ancestor
-        and (is_stage_isolated or not uses_synthesized_mock)
-    )
-    mock_top_keys = frozenset(self.mock_top_level_keys)
-    ancestor_statuses = self.runner.ancestor_stage_statuses(
-        self.sim_passport, stage_name
-    )
-    deferred_status_set = frozenset(self.deferred_status_stages)
-    if res.kind == "failed":
-      if (
-          references_mock
-          and res.is_missing_or_null
-          and not _has_missing_upstream_output_attr(
-              stage_proto.post_condition,
-              post_view,
-              skip_stages=skip_stages,
-              closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
-              check_all_top_level=check_all_top_level,
-              subagent_stages=subagent_stages,
-              mock_top_level_keys=mock_top_keys,
-              stage_statuses=ancestor_statuses,
-              deferred_status_stages=deferred_status_set,
-          )
-      ):
-        print(
-            f"  Post-condition '{pc_display}' -> [DEFERRED TO"
-            f" RUNTIME (synthesized mock: {res.detail})]"
-        )
-        self.deferred_stages.add(stage_name)
-        return True
-      print(f"  Post-condition eval failed: {res.detail}")
-      print(
-          "    ❌ At runtime this stage would FAIL when evaluating"
-          " post_condition."
-      )
+    if status == "failed":
       self.record_would_fail(stage_name)
       return False
-    if res.kind == "deferred":
-      if (
-          self.workflow_proto.strict_expressions
-          and _has_missing_upstream_output_attr(
-              stage_proto.post_condition,
-              post_view,
-              skip_stages=skip_stages,
-              closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
-              check_all_top_level=False,
-              subagent_stages=subagent_stages,
-              mock_top_level_keys=mock_top_keys,
-              stage_statuses=ancestor_statuses,
-              deferred_status_stages=deferred_status_set,
-          )
-      ):
-        print(
-            f"  Post-condition '{pc_display}' -> references"
-            " missing upstream/closed-schema attribute on a live branch"
-            " (would FAIL at runtime)"
-        )
-        self.record_would_fail(stage_name)
-        return False
-      print(
-          f"  Post-condition '{pc_display}' -> [DEFERRED TO"
-          f" RUNTIME ({res.detail})]"
-      )
-      self.deferred_stages.add(stage_name)
+    if status == "deferred":
       return True
-    if not isinstance(res.value, bool):
-      if (
-          (references_mock or references_unsimulated_top)
-          and res.value is None
-          and not self.workflow_proto.strict_expressions
-          and not _has_missing_upstream_output_attr(
-              stage_proto.post_condition,
-              post_view,
-              skip_stages=skip_stages,
-              closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
-              check_all_top_level=check_all_top_level,
-              subagent_stages=subagent_stages,
-              mock_top_level_keys=mock_top_keys,
-              stage_statuses=ancestor_statuses,
-              deferred_status_stages=deferred_status_set,
-          )
-      ):
-        why = (
-            "synthesized mock returned null"
-            if references_mock
-            else "unsimulated stage(s) may set top-level payload"
-        )
-        print(
-            f"  Post-condition '{pc_display}' -> [DEFERRED TO RUNTIME ({why})]"
-        )
-        self.deferred_stages.add(stage_name)
-        return True
-      shown_val = self.redact(repr(res.value))
-      print(
-          f"  Post-condition '{pc_display}' -> non-boolean"
-          f" {type(res.value).__name__} ({shown_val}) (would FAIL at runtime)"
-      )
-      self.record_would_fail(stage_name)
-      return False
-    if res.value:
-      if (
-          self.workflow_proto.strict_expressions
-          and references_mock
-          and _has_missing_upstream_output_attr(
-              stage_proto.post_condition,
-              post_view,
-              skip_stages=skip_stages,
-              closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
-              check_all_top_level=check_all_top_level,
-              subagent_stages=subagent_stages,
-              mock_top_level_keys=mock_top_keys,
-              stage_statuses=ancestor_statuses,
-              deferred_status_stages=deferred_status_set,
-          )
-      ):
-        print(
-            f"  Post-condition '{pc_display}' -> references"
-            " missing upstream/closed-schema attribute on a short-circuited"
-            " branch (would FAIL at runtime)"
-        )
-        self.record_would_fail(stage_name)
-        return False
+    if val:
       print(f"  Post-condition '{pc_display}' -> True")
       return True
-    if references_unsimulated_top and (
-        stage_name in self.unsimulated_stages or not references_mock
+    if scope.references_unsimulated_top and (
+        stage_name in self.unsimulated_stages or not scope.references_mock
     ):
       if (
           self.workflow_proto.strict_expressions
-          and _has_missing_upstream_output_attr(
-              stage_proto.post_condition,
-              post_view,
-              skip_stages=skip_stages,
-              closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
-              check_all_top_level=check_all_top_level,
-              subagent_stages=subagent_stages,
-              mock_top_level_keys=mock_top_keys,
-              stage_statuses=ancestor_statuses,
-              deferred_status_stages=deferred_status_set,
+          and not scope.references_mock
+          and self._has_missing_attr(
+              stage_proto.post_condition, post_view, scope
           )
       ):
         print(
-            f"  Post-condition '{pc_display}' -> references"
-            " missing upstream/closed-schema attribute on a short-circuited"
-            " branch (would FAIL at runtime)"
+            f"  Post-condition '{pc_display}' -> references missing"
+            " upstream/closed-schema attribute on a short-circuited branch"
+            " (would FAIL at runtime)"
         )
         self.record_would_fail(stage_name)
         return False
@@ -2282,28 +2196,7 @@ class _DryRunContext:
       )
       self.deferred_stages.add(stage_name)
       return True
-    if references_mock:
-      if (
-          self.workflow_proto.strict_expressions
-          and _has_missing_upstream_output_attr(
-              stage_proto.post_condition,
-              post_view,
-              skip_stages=skip_stages,
-              closed_schema_keys_by_stage=self.closed_schema_keys_by_stage,
-              check_all_top_level=check_all_top_level,
-              subagent_stages=subagent_stages,
-              mock_top_level_keys=mock_top_keys,
-              stage_statuses=ancestor_statuses,
-              deferred_status_stages=deferred_status_set,
-          )
-      ):
-        print(
-            f"  Post-condition '{pc_display}' -> references"
-            " missing upstream/closed-schema attribute on a short-circuited"
-            " branch (would FAIL at runtime)"
-        )
-        self.record_would_fail(stage_name)
-        return False
+    if scope.references_mock:
       print(
           f"  Post-condition '{pc_display}' -> False on"
           " synthesized mock (checked at runtime)"
@@ -2312,6 +2205,260 @@ class _DryRunContext:
     print(f"  Post-condition '{pc_display}' -> False (would FAIL at runtime)")
     self.record_would_fail(stage_name)
     return False
+
+  def trace_stage(self, stage_name: str, stage_proto: schema.Stage) -> None:
+    """Traces a single compiled stage in topological dry-run order."""
+    print(f"Stage: {stage_name}")
+    if stage_proto.description:
+      print(f"  Description: {self.redact(stage_proto.description)}")
+    if stage_proto.run_after:
+      print(f"  Depends On: {', '.join(stage_proto.run_after)}")
+    if (
+        isinstance(stage_proto, schema.Stage)
+        and stage_proto.HasField("timeout_seconds")
+        and stage_proto.timeout_seconds is not None
+    ):
+      if stage_proto.timeout_seconds > 0:
+        print(f"  Timeout: {stage_proto.timeout_seconds}s")
+      else:
+        print("  Timeout: disabled (timeout_seconds: 0)")
+    _print_stage_policies(
+        stage_proto, self.workflow_proto, redact_fn=self.redact
+    )
+
+    if stage_proto.run_after:
+      trigger_res = self.runner.evaluate_trigger_rule(
+          stage_proto, self.sim_passport
+      )
+      if (
+          isinstance(trigger_res, tuple)
+          and len(trigger_res) == 3
+          and not trigger_res[0]
+      ):
+        _, target_status, reason = trigger_res
+        print(f"  Trigger Rule: {reason}")
+        if (
+            target_status == schema.StampStatus.SKIPPED
+            and len(stage_proto.run_after) > 1
+        ):
+          sim_latest = {
+              st.stage_name: st.status for st in self.sim_passport.stamps
+          }
+          all_parents_skipped = all(
+              sim_latest.get(p) == schema.StampStatus.SKIPPED
+              for p in stage_proto.run_after
+          )
+          if not all_parents_skipped:
+            if self.loop_meta is not None and self.loop_meta.is_loop_internal(
+                stage_name
+            ):
+              target_label = self.loop_meta.stage_to_loop[stage_name][2]
+            else:
+              target_label = stage_name
+            print(
+                "  💡 If this stage is meant to converge after complementary"
+                " run_if branches, set `trigger_rule: NONE_FAILED` on"
+                f" '{target_label}' (ALL_SUCCESS skips it when any branch was"
+                " skipped; ALL_DONE would also run it after a failure)."
+            )
+        print("  Status: [SKIPPED]\n")
+        self.skipped_count += 1
+        sim_stamp = self.sim_passport.stamps.add()
+        sim_stamp.stage_name = stage_name
+        sim_stamp.status = target_status
+        return
+
+    stage_input = self.runner.stage_payload_view(
+        self.current_payload, stage_name
+    )
+    until_guard_status = self.check_loop_until_guard(stage_name, stage_input)
+    if until_guard_status == "failed":
+      return
+    should_run = True
+    would_fail = False
+    if stage_proto.run_if:
+      if until_guard_status == "deferred":
+        inner_run_if: Optional[str] = None
+        if self.loop_meta is not None:
+          g_info = self.loop_meta.until_guard_for_stage(stage_name)
+          if g_info is not None:
+            g_spec = self.loop_meta.get_collector(g_info[0])
+            if g_spec is not None:
+              inner_run_if = _extract_conjoined_inner_run_if(
+                  stage_proto.run_if, g_spec, g_info[1]
+              )
+        if inner_run_if:
+          inner_status, inner_val, _ = self._eval_mock_aware_expr(
+              stage_name,
+              inner_run_if,
+              stage_input,
+              label="Condition",
+              display_expr=self.redact(inner_run_if),
+              indent="  ",
+              fail_header="Condition evaluation failed",
+              mark_deferred_status=True,
+          )
+          if inner_status == "failed":
+            would_fail = True
+          elif inner_status == "deferred":
+            should_run = True
+          else:
+            should_run = bool(inner_val)
+            if should_run:
+              print(
+                  f"  Condition '{self.redact(inner_run_if)}' -> True"
+                  " (loop until deferred to runtime)"
+              )
+              self.deferred_stages.add(stage_name)
+              self.deferred_status_stages.add(stage_name)
+            else:
+              print(f"  Condition '{self.redact(inner_run_if)}' -> False")
+        else:
+          print(
+              f"  Condition '{self.redact(stage_proto.run_if)}' -> [DEFERRED TO"
+              " RUNTIME (loop until deferred)]"
+          )
+          self.deferred_stages.add(stage_name)
+          self.deferred_status_stages.add(stage_name)
+          should_run = True
+      else:
+        run_res = self.inspect_expr(stage_name, stage_proto.run_if, stage_input)
+        if run_res.kind == "failed":
+          print(f"  Condition evaluation failed: {run_res.detail}")
+          would_fail = True
+        elif run_res.kind == "deferred":
+          print(
+              f"  Condition '{self.redact(stage_proto.run_if)}' -> [DEFERRED TO"
+              f" RUNTIME ({run_res.detail})]"
+          )
+          self.deferred_stages.add(stage_name)
+          self.deferred_status_stages.add(stage_name)
+          should_run = True
+        else:
+          should_run = bool(run_res.value)
+          print(
+              f"  Condition '{self.redact(stage_proto.run_if)}' -> {should_run}"
+          )
+
+    if would_fail:
+      # At runtime this stage is stamped FAILED, not SKIPPED: say so, and
+      # keep tracing so downstream collateral is visible too.
+      self.record_would_fail(stage_name)
+      return
+
+    if not should_run:
+      self.deferred_stages.discard(stage_name)
+      self.deferred_status_stages.discard(stage_name)
+      print("  Status: [SKIPPED]\n")
+      self.skipped_count += 1
+      sim_stamp = self.sim_passport.stamps.add()
+      sim_stamp.stage_name = stage_name
+      sim_stamp.status = schema.StampStatus.SKIPPED
+      return
+
+    if (
+        stage_proto.run_after
+        and state._trigger_rule_name(stage_proto) == "ALL_SUCCESS"
+        and any(p in self.deferred_status_stages for p in stage_proto.run_after)
+    ):
+      self.deferred_status_stages.add(stage_name)
+
+    stage_protected = engine.effective_stage_protected_paths(
+        self.workflow_proto, stage_proto
+    )
+    if stage_protected:
+      prot_err = ""
+      for raw_prot in stage_protected:
+        try:
+          engine.integrity.resolve_protected_path(
+              raw_prot,
+              base_dir=self.base_dir,
+              forbidden_roots=self.forbidden_roots,
+          )
+        except engine.EngineError as pe:
+          prot_err = str(pe)
+          break
+      if prot_err:
+        print(f"  Protected path check failed: {self.redact(prot_err)}")
+        self.record_would_fail(stage_name, mark_unsimulated=True)
+        return
+
+    is_polling = stage_proto.HasField("polling_policy") and bool(
+        stage_proto.polling_policy
+    )
+    pre_stage_payload = (
+        copy.deepcopy(self.current_payload)
+        if stage_proto.post_condition and not is_polling
+        else None
+    )
+    pre_mock_top_keys = (
+        set(self.mock_top_level_keys)
+        if stage_proto.post_condition and not is_polling
+        else None
+    )
+    uses_mock = False
+    if is_polling or (
+        stage_proto.HasField("python_action") and stage_proto.python_action
+    ):
+      if not self.trace_python_or_poll_stage(
+          stage_name, stage_proto, stage_input
+      ):
+        return
+    elif (
+        stage_proto.HasField("operator_action") and stage_proto.operator_action
+    ):
+      if not self.trace_operator_stage(
+          stage_name, stage_proto.operator_action, stage_input
+      ):
+        return
+      uses_mock = stage_name not in self.seeded_mock_stages
+      if uses_mock:
+        closed_keys = _closed_schema_self_keys(stage_proto)
+        if closed_keys is not None:
+          self.closed_schema_keys_by_stage[stage_name] = closed_keys
+    elif (
+        stage_proto.HasField("subagent_action") and stage_proto.subagent_action
+    ):
+      if not self.trace_subagent_stage(
+          stage_name, stage_proto.subagent_action, stage_input
+      ):
+        return
+      uses_mock = stage_name not in self.seeded_mock_stages
+      if uses_mock:
+        closed_keys = _closed_schema_self_keys(stage_proto)
+        if closed_keys is not None:
+          self.closed_schema_keys_by_stage[stage_name] = closed_keys
+    elif isinstance(
+        self.runner.is_loop_collector(stage_name), bool
+    ) and self.runner.is_loop_collector(stage_name):
+      ok, uses_mock = self.trace_loop_collector_stage(stage_name)
+      if not ok:
+        return
+      if uses_mock and self.loop_meta is not None:
+        col_spec = self.loop_meta.get_collector(stage_name)
+        if col_spec is not None:
+          col_keys = {"iterations_run", "max_iterations", "converged", "last"}
+          if col_spec.include_history:
+            col_keys.add("history")
+          self.closed_schema_keys_by_stage[stage_name] = frozenset(col_keys)
+    self.record_secrets(self.current_payload)
+
+    if not self.trace_stage_post_condition(
+        stage_name, stage_proto, uses_synthesized_mock=uses_mock
+    ):
+      if pre_stage_payload is not None:
+        self.current_payload = pre_stage_payload
+      if pre_mock_top_keys is not None:
+        self.mock_top_level_keys = pre_mock_top_keys
+      self.mocked_stages.discard(stage_name)
+      self.seeded_mock_stages.discard(stage_name)
+      self.closed_schema_keys_by_stage.pop(stage_name, None)
+      return
+
+    sim_stamp = self.sim_passport.stamps.add()
+    sim_stamp.stage_name = stage_name
+    sim_stamp.status = schema.StampStatus.COMPLETED
+    print()
 
   def print_summary(
       self, ordered_stages: list[str], referenced_actions: set[str]
@@ -2391,30 +2538,13 @@ def _indent_multiline(text: str, prefix: str) -> str:
   return text.replace("\r\n", "\n").replace("\n", f"\n{prefix}")
 
 
-def _loop_cont_guard_expr(
-    spec: engine.LoopCollectorSpec,
-    prev_iter: int,
-) -> str:
-  """Builds the canonical loop continuation guard `C_i` for `prev_iter`."""
-  prev_barriers = [
-      spec.expanded_stage_name(prev_iter, b) for b in spec.barrier_stage_names
-  ]
-  prev_all = [
-      spec.expanded_stage_name(prev_iter, s) for s in spec.body_stage_names
-  ]
-  no_fail = " && ".join(f"!failed({b!r})" for b in prev_barriers)
-  any_ok = " || ".join(f"succeeded({s!r})" for s in prev_all)
-  prev_until = spec.until_for_iteration(prev_iter)
-  return f"({no_fail}) && ({any_ok}) && !({prev_until})"
-
-
 def _extract_conjoined_inner_run_if(
     run_if: str,
     spec: engine.LoopCollectorSpec,
     prev_iter: int,
 ) -> Optional[str]:
   """Extracts a conjoined inner `run_if` after `C_i` on iteration 2+ stages."""
-  cont_guard = _loop_cont_guard_expr(spec, prev_iter)
+  cont_guard = spec.continuation_guard(prev_iter)
   prefix = f"({cont_guard}) && ("
   if run_if == cont_guard:
     return None
@@ -2477,18 +2607,58 @@ def _build_dry_run_loops_json(
             for s in spec.stages_for_iteration(k)
         ):
           completed_iters += 1
-      loops_json.append({
-          "name": loop_name,
-          "max_iterations": spec.max_iterations,
-          "on_max_iterations": spec.on_max_iterations,
-          "include_history": spec.include_history,
-          "until": ctx.redact(spec.raw_until),
-          "body_stages": list(spec.body_stage_names),
-          "simulated_iterations_run": completed_iters,
-          "converged": False,
-          "status": st_name,
-      })
+      loops_json.append(
+          ctx.make_loop_summary(
+              spec,
+              iterations_run=completed_iters,
+              converged=False,
+              status=st_name,
+          )
+      )
   return loops_json
+
+
+def _populate_dry_run_json_sink(
+    json_sink: Optional[dict[str, Any]],
+    *,
+    workflow_name: str,
+    log_id: str,
+    state_dir: Optional[str],
+    ordered_stages: Sequence[str],
+    effect_lines: Sequence[str],
+    loop_meta: Optional[engine.LoopMetadata],
+    ctx: _DryRunContext,
+    error: Optional[str],
+) -> None:
+  """Populates `json_sink` with the structured `dry_run --json` summary."""
+  if json_sink is None:
+    return
+  payload_json: dict[str, Any] = {
+      "lightflow": workflow_name,
+      "log_id": (str(log_id).strip() or None) if log_id else None,
+      "state_dir": state_dir,
+      "state": "FAILED" if error is not None else "OK",
+      "summary": {
+          "stages_total": len(ordered_stages),
+          "simulated": ctx.simulated_count,
+          "not_simulated": ctx.not_simulated_count,
+          "gates": ctx.gate_count,
+          "subagents": ctx.subagent_count,
+          "deferred": len(ctx.deferred_stages),
+          "skipped": ctx.skipped_count,
+          "would_fail": len(ctx.would_fail_stages),
+      },
+      "would_fail_stages": list(ctx.would_fail_stages),
+      "deferred_stages": sorted(ctx.deferred_stages),
+      "seed_keys": {k: sorted(v) for k, v in ctx.seed_keys.items()},
+      "effects": [line.strip().removeprefix("- ") for line in effect_lines],
+      "error": error,
+  }
+  loops_json = _build_dry_run_loops_json(loop_meta, ctx)
+  if loops_json is not None:
+    payload_json["loops"] = loops_json
+  json_sink.clear()
+  json_sink.update(payload_json)
 
 
 def _collect_referenced_actions(
@@ -2590,7 +2760,7 @@ def run_dry_run(
       secret_scan_wf, _ = engine.expand_loops(workflow_proto)
     except engine.EngineError:
       secret_scan_wf = workflow_proto
-  static_secret_values = state.collect_static_secret_values(
+  static_secret_values = engine.collect_static_secret_values(
       secret_scan_wf.stages, workflow_proto.secret_keys
   )
 
@@ -2674,12 +2844,20 @@ def run_dry_run(
         " (outputs-only mode: stage outputs live under"
         " payload.outputs.<stage>)\n"
     )
+  raw_loop_meta = getattr(runner, "loop_metadata", None)
+  if isinstance(raw_loop_meta, engine.LoopMetadata) and raw_loop_meta.has_loops:
+    loop_meta = raw_loop_meta
+  else:
+    loop_meta = None
   ctx = _DryRunContext(
       runner=runner,
       workflow_proto=active_workflow,
       current_payload=current_payload,
       initial_base=initial_base,
       outputs_only=outputs_only,
+      loop_meta=loop_meta,
+      base_dir=dry_base_dir,
+      forbidden_roots=dry_forbidden_roots,
       static_secret_values=static_secret_values,
   )
   ctx.record_secrets(initial_base)
@@ -2696,11 +2874,6 @@ def run_dry_run(
     print()
   print("Simulated Execution Trace:")
   referenced_actions = _collect_referenced_actions(active_workflow)
-  raw_loop_meta = getattr(runner, "loop_metadata", None)
-  if isinstance(raw_loop_meta, engine.LoopMetadata) and raw_loop_meta.has_loops:
-    loop_meta = raw_loop_meta
-  else:
-    loop_meta = None
   if active_workflow.protected_paths and not runner.subagent_stage_names():
     print(
         "⚠️ Warning: top-level protected_paths only applies to subagent_action"
@@ -2720,35 +2893,17 @@ def run_dry_run(
         err_msg = (
             f"Dry run failed: top-level protected_paths invalid ({shown_pe})."
         )
-        if json_sink is not None:
-          early_json: dict[str, Any] = {
-              "lightflow": workflow_proto.name,
-              "log_id": (str(log_id).strip() or None) if log_id else None,
-              "state_dir": norm_state_dir,
-              "state": "FAILED",
-              "summary": {
-                  "stages_total": len(ordered_stages),
-                  "simulated": 0,
-                  "not_simulated": 0,
-                  "gates": 0,
-                  "subagents": 0,
-                  "deferred": 0,
-                  "skipped": 0,
-                  "would_fail": 0,
-              },
-              "would_fail_stages": [],
-              "deferred_stages": [],
-              "seed_keys": {},
-              "effects": [
-                  line.strip().removeprefix("- ") for line in effect_lines
-              ],
-              "error": err_msg,
-          }
-          early_loops = _build_dry_run_loops_json(loop_meta, ctx)
-          if early_loops is not None:
-            early_json["loops"] = early_loops
-          json_sink.clear()
-          json_sink.update(early_json)
+        _populate_dry_run_json_sink(
+            json_sink,
+            workflow_name=workflow_proto.name,
+            log_id=log_id,
+            state_dir=norm_state_dir,
+            ordered_stages=ordered_stages,
+            effect_lines=effect_lines,
+            loop_meta=loop_meta,
+            ctx=ctx,
+            error=err_msg,
+        )
         raise state.LightflowRunFailedError(
             err_msg,
             already_reported=True,
@@ -2756,340 +2911,6 @@ def run_dry_run(
 
   seen_loops: set[str] = set()
   collapsed_loops: dict[str, dict[str, Any]] = {}
-
-  def _trace_stage(stage_name: str, stage_proto: schema.Stage) -> None:
-    print(f"Stage: {stage_name}")
-    if stage_proto.description:
-      print(f"  Description: {ctx.redact(stage_proto.description)}")
-    if stage_proto.run_after:
-      print(f"  Depends On: {', '.join(stage_proto.run_after)}")
-    if (
-        isinstance(stage_proto, schema.Stage)
-        and stage_proto.HasField("timeout_seconds")
-        and stage_proto.timeout_seconds is not None
-    ):
-      if stage_proto.timeout_seconds > 0:
-        print(f"  Timeout: {stage_proto.timeout_seconds}s")
-      else:
-        print("  Timeout: disabled (timeout_seconds: 0)")
-    _print_stage_policies(stage_proto, active_workflow, redact_fn=ctx.redact)
-
-    if stage_proto.run_after:
-      trigger_res = runner.evaluate_trigger_rule(stage_proto, ctx.sim_passport)
-      if (
-          isinstance(trigger_res, tuple)
-          and len(trigger_res) == 3
-          and not trigger_res[0]
-      ):
-        _, target_status, reason = trigger_res
-        print(f"  Trigger Rule: {reason}")
-        if (
-            target_status == schema.StampStatus.SKIPPED
-            and len(stage_proto.run_after) > 1
-        ):
-          sim_latest = {
-              st.stage_name: st.status for st in ctx.sim_passport.stamps
-          }
-          all_parents_skipped = all(
-              sim_latest.get(p) == schema.StampStatus.SKIPPED
-              for p in stage_proto.run_after
-          )
-          if not all_parents_skipped:
-            if loop_meta is not None and loop_meta.is_loop_internal(stage_name):
-              target_label = loop_meta.stage_to_loop[stage_name][2]
-            else:
-              target_label = stage_name
-            print(
-                "  💡 If this stage is meant to converge after complementary"
-                " run_if branches, set `trigger_rule: NONE_FAILED` on"
-                f" '{target_label}' (ALL_SUCCESS skips it when any branch was"
-                " skipped; ALL_DONE would also run it after a failure)."
-            )
-        print("  Status: [SKIPPED]\n")
-        ctx.skipped_count += 1
-        sim_stamp = ctx.sim_passport.stamps.add()
-        sim_stamp.stage_name = stage_name
-        sim_stamp.status = target_status
-        return
-
-    stage_input = runner.stage_payload_view(ctx.current_payload, stage_name)
-    until_guard_status = ctx.check_loop_until_guard(stage_name, stage_input)
-    if until_guard_status == "failed":
-      return
-    should_run = True
-    would_fail = False
-    if stage_proto.run_if:
-      if until_guard_status == "deferred":
-        inner_run_if: Optional[str] = None
-        if loop_meta is not None:
-          g_info = loop_meta.until_guard_for_stage(stage_name)
-          if g_info is not None:
-            g_spec = loop_meta.get_collector(g_info[0])
-            if g_spec is not None:
-              inner_run_if = _extract_conjoined_inner_run_if(
-                  stage_proto.run_if, g_spec, g_info[1]
-              )
-        if inner_run_if:
-          inner_res = ctx.inspect_expr(stage_name, inner_run_if, stage_input)
-          ancestors = runner.get_ancestors(stage_name)
-          isolated_stages = ctx._isolated_stage_names()
-          top_keys_touched = inner_res.all_top_refs or inner_res.top_refs
-          has_open_mock_anc = not ctx.outputs_only and any(
-              u in ctx.mocked_stages
-              and u not in isolated_stages
-              and u not in ctx.closed_schema_keys_by_stage
-              for u in ancestors
-          )
-          refs_mock = (
-              any(r in ctx.mocked_stages for r in inner_res.output_refs)
-              or (
-                  not ctx.outputs_only
-                  and any(
-                      k in ctx.mock_top_level_keys for k in top_keys_touched
-                  )
-              )
-              or (has_open_mock_anc and bool(top_keys_touched))
-          )
-          skip_set = frozenset(ctx.mocked_stages | ctx.unsimulated_stages)
-          chk_top = ctx.outputs_only or not has_open_mock_anc
-          anc_statuses = runner.ancestor_stage_statuses(
-              ctx.sim_passport, stage_name
-          )
-          def_statuses = frozenset(ctx.deferred_status_stages)
-          mock_tops = frozenset(ctx.mock_top_level_keys)
-          if inner_res.kind == "failed":
-            if (
-                refs_mock
-                and inner_res.is_missing_or_null
-                and not _has_missing_upstream_output_attr(
-                    inner_run_if,
-                    stage_input,
-                    skip_stages=skip_set,
-                    closed_schema_keys_by_stage=ctx.closed_schema_keys_by_stage,
-                    check_all_top_level=chk_top,
-                    subagent_stages=isolated_stages,
-                    mock_top_level_keys=mock_tops,
-                    stage_statuses=anc_statuses,
-                    deferred_status_stages=def_statuses,
-                )
-            ):
-              print(
-                  f"  Condition '{ctx.redact(inner_run_if)}' -> [DEFERRED TO"
-                  f" RUNTIME (synthesized mock: {inner_res.detail})]"
-              )
-              ctx.deferred_stages.add(stage_name)
-              ctx.deferred_status_stages.add(stage_name)
-              should_run = True
-            else:
-              print(f"  Condition evaluation failed: {inner_res.detail}")
-              would_fail = True
-          elif inner_res.kind == "deferred":
-            if (
-                active_workflow.strict_expressions
-                and _has_missing_upstream_output_attr(
-                    inner_run_if,
-                    stage_input,
-                    skip_stages=skip_set,
-                    closed_schema_keys_by_stage=ctx.closed_schema_keys_by_stage,
-                    check_all_top_level=False,
-                    subagent_stages=isolated_stages,
-                    mock_top_level_keys=mock_tops,
-                    stage_statuses=anc_statuses,
-                    deferred_status_stages=def_statuses,
-                )
-            ):
-              print(
-                  f"  Condition '{ctx.redact(inner_run_if)}' -> references"
-                  " missing upstream/closed-schema attribute on a live branch"
-                  " (would FAIL at runtime)"
-              )
-              would_fail = True
-            else:
-              print(
-                  f"  Condition '{ctx.redact(inner_run_if)}' -> [DEFERRED TO"
-                  f" RUNTIME ({inner_res.detail})]"
-              )
-              ctx.deferred_stages.add(stage_name)
-              ctx.deferred_status_stages.add(stage_name)
-              should_run = True
-          elif (
-              active_workflow.strict_expressions
-              and refs_mock
-              and _has_missing_upstream_output_attr(
-                  inner_run_if,
-                  stage_input,
-                  skip_stages=skip_set,
-                  closed_schema_keys_by_stage=ctx.closed_schema_keys_by_stage,
-                  check_all_top_level=chk_top,
-                  subagent_stages=isolated_stages,
-                  mock_top_level_keys=mock_tops,
-                  stage_statuses=anc_statuses,
-                  deferred_status_stages=def_statuses,
-              )
-          ):
-            print(
-                f"  Condition '{ctx.redact(inner_run_if)}' -> references"
-                " missing upstream/closed-schema attribute on a"
-                " short-circuited branch (would FAIL at runtime)"
-            )
-            would_fail = True
-          else:
-            should_run = bool(inner_res.value)
-            if should_run:
-              print(
-                  f"  Condition '{ctx.redact(inner_run_if)}' -> True"
-                  " (loop until deferred to runtime)"
-              )
-              ctx.deferred_stages.add(stage_name)
-              ctx.deferred_status_stages.add(stage_name)
-            else:
-              print(f"  Condition '{ctx.redact(inner_run_if)}' -> False")
-        else:
-          print(
-              f"  Condition '{ctx.redact(stage_proto.run_if)}' -> [DEFERRED TO"
-              " RUNTIME (loop until deferred)]"
-          )
-          ctx.deferred_stages.add(stage_name)
-          ctx.deferred_status_stages.add(stage_name)
-          should_run = True
-      else:
-        run_res = ctx.inspect_expr(stage_name, stage_proto.run_if, stage_input)
-        if run_res.kind == "failed":
-          print(f"  Condition evaluation failed: {run_res.detail}")
-          would_fail = True
-        elif run_res.kind == "deferred":
-          print(
-              f"  Condition '{ctx.redact(stage_proto.run_if)}' -> [DEFERRED TO"
-              f" RUNTIME ({run_res.detail})]"
-          )
-          ctx.deferred_stages.add(stage_name)
-          ctx.deferred_status_stages.add(stage_name)
-          should_run = True
-        else:
-          should_run = bool(run_res.value)
-          print(
-              f"  Condition '{ctx.redact(stage_proto.run_if)}' -> {should_run}"
-          )
-
-    if would_fail:
-      # At runtime this stage is stamped FAILED, not SKIPPED: say so, and
-      # keep tracing so downstream collateral is visible too.
-      ctx.record_would_fail(stage_name)
-      return
-
-    if not should_run:
-      ctx.deferred_stages.discard(stage_name)
-      ctx.deferred_status_stages.discard(stage_name)
-      print("  Status: [SKIPPED]\n")
-      ctx.skipped_count += 1
-      sim_stamp = ctx.sim_passport.stamps.add()
-      sim_stamp.stage_name = stage_name
-      sim_stamp.status = schema.StampStatus.SKIPPED
-      return
-
-    if (
-        stage_proto.run_after
-        and state._trigger_rule_name(stage_proto) == "ALL_SUCCESS"
-        and any(p in ctx.deferred_status_stages for p in stage_proto.run_after)
-    ):
-      ctx.deferred_status_stages.add(stage_name)
-
-    stage_protected = engine.effective_stage_protected_paths(
-        active_workflow, stage_proto
-    )
-    if stage_protected:
-      prot_err = ""
-      for raw_prot in stage_protected:
-        try:
-          engine.integrity.resolve_protected_path(
-              raw_prot,
-              base_dir=dry_base_dir,
-              forbidden_roots=dry_forbidden_roots,
-          )
-        except engine.EngineError as pe:
-          prot_err = str(pe)
-          break
-      if prot_err:
-        print(f"  Protected path check failed: {ctx.redact(prot_err)}")
-        ctx.record_would_fail(stage_name, mark_unsimulated=True)
-        return
-
-    is_polling = stage_proto.HasField("polling_policy") and bool(
-        stage_proto.polling_policy
-    )
-    pre_stage_payload = (
-        copy.deepcopy(ctx.current_payload)
-        if stage_proto.post_condition and not is_polling
-        else None
-    )
-    pre_mock_top_keys = (
-        set(ctx.mock_top_level_keys)
-        if stage_proto.post_condition and not is_polling
-        else None
-    )
-    uses_mock = False
-    if is_polling or (
-        stage_proto.HasField("python_action") and stage_proto.python_action
-    ):
-      if not ctx.trace_python_or_poll_stage(
-          stage_name, stage_proto, stage_input
-      ):
-        return
-    elif (
-        stage_proto.HasField("operator_action") and stage_proto.operator_action
-    ):
-      if not ctx.trace_operator_stage(
-          stage_name, stage_proto.operator_action, stage_input
-      ):
-        return
-      uses_mock = stage_name not in ctx.seeded_mock_stages
-      if uses_mock:
-        closed_keys = _closed_schema_self_keys(stage_proto)
-        if closed_keys is not None:
-          ctx.closed_schema_keys_by_stage[stage_name] = closed_keys
-    elif (
-        stage_proto.HasField("subagent_action") and stage_proto.subagent_action
-    ):
-      if not ctx.trace_subagent_stage(
-          stage_name, stage_proto.subagent_action, stage_input
-      ):
-        return
-      uses_mock = stage_name not in ctx.seeded_mock_stages
-      if uses_mock:
-        closed_keys = _closed_schema_self_keys(stage_proto)
-        if closed_keys is not None:
-          ctx.closed_schema_keys_by_stage[stage_name] = closed_keys
-    elif isinstance(
-        runner.is_loop_collector(stage_name), bool
-    ) and runner.is_loop_collector(stage_name):
-      ok, uses_mock = ctx.trace_loop_collector_stage(stage_name)
-      if not ok:
-        return
-      if uses_mock and loop_meta is not None:
-        col_spec = loop_meta.get_collector(stage_name)
-        if col_spec is not None:
-          col_keys = {"iterations_run", "max_iterations", "converged", "last"}
-          if col_spec.include_history:
-            col_keys.add("history")
-          ctx.closed_schema_keys_by_stage[stage_name] = frozenset(col_keys)
-    ctx.record_secrets(ctx.current_payload)
-
-    if not ctx.trace_stage_post_condition(
-        stage_name, stage_proto, uses_synthesized_mock=uses_mock
-    ):
-      if pre_stage_payload is not None:
-        ctx.current_payload = pre_stage_payload
-      if pre_mock_top_keys is not None:
-        ctx.mock_top_level_keys = pre_mock_top_keys
-      ctx.mocked_stages.discard(stage_name)
-      ctx.seeded_mock_stages.discard(stage_name)
-      ctx.closed_schema_keys_by_stage.pop(stage_name, None)
-      return
-
-    sim_stamp = ctx.sim_passport.stamps.add()
-    sim_stamp.stage_name = stage_name
-    sim_stamp.status = schema.StampStatus.COMPLETED
-    print()
 
   for stage_name in ordered_stages:
     stage_proto = runner.get_stage(stage_name)
@@ -3142,7 +2963,7 @@ def run_dry_run(
       buf = io.StringIO()
       try:
         with contextlib.redirect_stdout(buf):
-          _trace_stage(stage_name, stage_proto)
+          ctx.trace_stage(stage_name, stage_proto)
       except Exception:
         captured = buf.getvalue()
         if captured:
@@ -3189,38 +3010,22 @@ def run_dry_run(
       if stage_name in ctx.deferred_stages:
         col_st["deferred"] += 1
     else:
-      _trace_stage(stage_name, stage_proto)
+      ctx.trace_stage(stage_name, stage_proto)
 
   for pending_loop in list(collapsed_loops):
     _flush_collapsed_loop(collapsed_loops, pending_loop)
 
   dry_fail = ctx.print_summary(ordered_stages, referenced_actions)
-  if json_sink is not None:
-    final_json: dict[str, Any] = {
-        "lightflow": workflow_proto.name,
-        "log_id": (str(log_id).strip() or None) if log_id else None,
-        "state_dir": norm_state_dir,
-        "state": "FAILED" if dry_fail is not None else "OK",
-        "summary": {
-            "stages_total": len(ordered_stages),
-            "simulated": ctx.simulated_count,
-            "not_simulated": ctx.not_simulated_count,
-            "gates": ctx.gate_count,
-            "subagents": ctx.subagent_count,
-            "deferred": len(ctx.deferred_stages),
-            "skipped": ctx.skipped_count,
-            "would_fail": len(ctx.would_fail_stages),
-        },
-        "would_fail_stages": list(ctx.would_fail_stages),
-        "deferred_stages": sorted(ctx.deferred_stages),
-        "seed_keys": {k: sorted(v) for k, v in ctx.seed_keys.items()},
-        "effects": [line.strip().removeprefix("- ") for line in effect_lines],
-        "error": str(dry_fail) if dry_fail is not None else None,
-    }
-    final_loops = _build_dry_run_loops_json(loop_meta, ctx)
-    if final_loops is not None:
-      final_json["loops"] = final_loops
-    json_sink.clear()
-    json_sink.update(final_json)
+  _populate_dry_run_json_sink(
+      json_sink,
+      workflow_name=workflow_proto.name,
+      log_id=log_id,
+      state_dir=norm_state_dir,
+      ordered_stages=ordered_stages,
+      effect_lines=effect_lines,
+      loop_meta=loop_meta,
+      ctx=ctx,
+      error=str(dry_fail) if dry_fail is not None else None,
+  )
   if dry_fail is not None:
     raise dry_fail

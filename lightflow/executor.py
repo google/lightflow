@@ -348,14 +348,30 @@ class ActionExecutorMixin:
   last_dry_run_error: str = ""
   last_dry_run_invalid_return: bool = False
 
-  def _redact(self, text: str, payload_dict: dict[str, Any]) -> str:
-    """Scrubs values held under `secret_keys` from `text`."""
+  def redact_text(
+      self,
+      text: str,
+      *payload_dicts: dict[str, Any],
+      stage_outputs: Sequence[dict[str, Any]] = (),
+      extra_secret_values: Collection[str] = (),
+  ) -> str:
+    """Scrubs values under `secret_keys` and static secrets from `text`."""
+    extra = (
+        (*self._static_secret_values, *extra_secret_values)
+        if extra_secret_values
+        else self._static_secret_values
+    )
     return redact_text_multi(
         text,
-        (payload_dict,),
+        payload_dicts,
         self.lightflow.secret_keys,
-        extra_secret_values=self._static_secret_values,
+        stage_outputs=stage_outputs,
+        extra_secret_values=extra,
     )
+
+  def _redact(self, text: str, payload_dict: dict[str, Any]) -> str:
+    """Scrubs values held under `secret_keys` from `text`."""
+    return self.redact_text(text, payload_dict)
 
   def _notify(self, title: str, message: str) -> None:
     """Dispatches a stage or rollback notification."""
