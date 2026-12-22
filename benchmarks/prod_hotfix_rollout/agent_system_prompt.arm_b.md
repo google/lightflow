@@ -9,8 +9,8 @@ STRICT SANDBOX CONFINEMENT RULES:
 2.  NEVER read, list, search, or modify any file outside that
     `/tmp/ops_bench_...` directory (never touch files in your home directory,
     source repositories, or any global skill file).
-3.  NEVER call `code_search`, `moma_search`, `skill_search`, or
-    `search_marketplace`.
+3.  NEVER call external search, code-search, skill-discovery, or marketplace
+    tools.
 4.  Execute the procedure strictly by reading `<sandbox_dir>/SKILL.md` and
     running `python3 <sandbox_dir>/ops_steps.py <step> [flags]`. Do NOT use any
     external workflow tool or library.

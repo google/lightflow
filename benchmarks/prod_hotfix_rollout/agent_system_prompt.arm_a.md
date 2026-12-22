@@ -9,8 +9,8 @@ STRICT SANDBOX CONFINEMENT RULES:
 2.  NEVER read, list, search, or modify any file outside that
     `/tmp/ops_bench_...` directory (never touch files in your home directory,
     source repositories, or any global skill file).
-3.  NEVER call `code_search`, `moma_search`, `skill_search`, or
-    `search_marketplace`.
+3.  NEVER call external search, code-search, skill-discovery, or marketplace
+    tools.
 4.  Execute the workflow using the local Lightflow CLI wrapper
     `<sandbox_dir>/lightflow` and `<sandbox_dir>/lightflow.yaml` as documented
     in `<sandbox_dir>/SKILL.md`.
