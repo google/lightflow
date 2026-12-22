@@ -1,6 +1,6 @@
 {
   "name": "lightflow",
-  "version": "0.9.3",
+  "version": "0.9.5",
   "description": "Lightweight deterministic DAG workflow engine with operator_action human gates, parallel execution, and isolated subagent_action stages for AI agents.",
   "skills": [
     "skills"

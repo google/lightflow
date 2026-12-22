@@ -20,7 +20,7 @@ import contextlib
 import graphlib
 import queue
 import threading
-from typing import Any, Callable, Collection, Optional, Protocol, TYPE_CHECKING
+from typing import Any, Callable, Collection, Mapping, Optional, Protocol, TYPE_CHECKING
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -74,6 +74,9 @@ if TYPE_CHECKING:
     def get_stage(self, stage_name: str) -> Optional[schema.Stage]:
       ...
 
+    def is_loop_collector(self, stage_name: str) -> bool:
+      ...
+
     def _prepare_stage(
         self,
         stage_name: str,
@@ -96,6 +99,7 @@ if TYPE_CHECKING:
         initial_repair_attempt: int = 0,
         secret_redaction_values: Collection[str] = (),
         initial_protected_baseline: Optional[dict[str, str]] = None,
+        ancestor_statuses: Optional[Mapping[str, str]] = None,
         on_poll_tick: Optional[
             Callable[[str, dict[str, Any], str], None]
         ] = None,
@@ -185,6 +189,7 @@ class _ParallelRun:
       initial_repair_attempt: int = 0,
       secret_redaction_values: Collection[str] = (),
       initial_protected_baseline: Optional[dict[str, str]] = None,
+      ancestor_statuses: Optional[Mapping[str, str]] = None,
   ) -> None:
     """Starts one daemon worker thread and queues its completion tuple."""
 
@@ -197,6 +202,7 @@ class _ParallelRun:
             initial_repair_attempt=initial_repair_attempt,
             secret_redaction_values=secret_redaction_values,
             initial_protected_baseline=initial_protected_baseline,
+            ancestor_statuses=ancestor_statuses,
             on_poll_tick=on_tick,
             on_poll_instructions=on_instr,
             max_poll_wait_seconds=self._max_poll_wait_seconds,
@@ -250,9 +256,13 @@ class _ParallelRun:
 
     for idx, stage_name in enumerate(runnable):
       stage_proto = self._engine.get_stage(stage_name)
-      is_inline = _is_gate_stage(stage_proto) or (
-          _is_subagent_stage(stage_proto)
-          and self._engine._subagent_executor is None
+      is_inline = (
+          _is_gate_stage(stage_proto)
+          or self._engine.is_loop_collector(stage_name)
+          or (
+              _is_subagent_stage(stage_proto)
+              and self._engine._subagent_executor is None
+          )
       )
       if not is_inline and len(self._in_flight) >= self._max_concurrency:
         remaining_ready.append(stage_name)
@@ -315,6 +325,7 @@ class _ParallelRun:
           initial_repair_attempt=prepared.initial_repair_attempt,
           secret_redaction_values=prepared.secret_redaction_values,
           initial_protected_baseline=prepared.initial_protected_baseline,
+          ancestor_statuses=prepared.ancestor_statuses,
       )
     return remaining_ready, progressed
 

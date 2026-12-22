@@ -1,5 +1,5 @@
 name: subagent_review_pipeline
-description: Parallel read-only subagent reviews, zero-tool synthesis with post_condition + max_repairs, protected_paths, effects, human approval gate, and report publishing.
+description: Parallel read-only subagent reviews with ${...} templates, zero-tool synthesis with post_condition + max_repairs, protected_paths, effects, human approval gate, and report publishing.
 strict_expressions: true
 max_concurrency: 2
 protected_paths:
@@ -29,13 +29,13 @@ stages:
     timeout_seconds: 180
     subagent_action:
       toolset: READ_ONLY
-      role: Security Reviewer
+      role_template: "Security Reviewer (${payload.outputs.prepare_brief.target_service})"
       context_files:
         - "payload.outputs.prepare_brief.diff_path"
-      prompt: >-
-        'Review the attached diff for ' + payload.outputs.prepare_brief.target_service +
-        ' (' + payload.outputs.prepare_brief.change_title + ') for security issues ' +
-        '(SQL injection, race conditions, temp-file safety). Return strict JSON.'
+      prompt_template: >-
+        Review the attached diff for ${payload.outputs.prepare_brief.target_service}
+        (${payload.outputs.prepare_brief.change_title}) for security issues
+        (SQL injection, race conditions, temp-file safety). Return strict JSON.
       json_schema:
         type: object
         required:
@@ -66,9 +66,9 @@ stages:
       role: Architecture Reviewer
       context_files:
         - "[payload.outputs.prepare_brief.diff_path, payload.outputs.prepare_brief.design_note_path]"
-      prompt: >-
-        'Review the attached diff and design note for ' + payload.outputs.prepare_brief.target_service +
-        '. Evaluate concurrency safety, temp-file contention, and maintainability. Return strict JSON.'
+      prompt_template: >-
+        Review the attached diff and design note for ${payload.outputs.prepare_brief.target_service}.
+        Evaluate concurrency safety, temp-file contention, and maintainability. Return strict JSON.
       json_schema:
         type: object
         required:
@@ -102,12 +102,12 @@ stages:
       max_repairs: 2
       context_files:
         - "payload.outputs.prepare_brief.design_note_path"
-      prompt: >-
-        'Synthesize a release verdict from these two independent reviews. ' +
-        'Security (' + payload.outputs.security_review.risk_level + '): ' +
-        payload.outputs.security_review.summary + ' | ' +
-        'Design (' + payload.outputs.design_review.rating + '): ' +
-        payload.outputs.design_review.summary + ' Return strict JSON.'
+      prompt_template: >-
+        Synthesize a release verdict from these two independent reviews.
+        Security (${payload.outputs.security_review.risk_level}):
+        ${payload.outputs.security_review.summary} |
+        Design (${payload.outputs.design_review.rating}):
+        ${payload.outputs.design_review.summary} Return strict JSON.
       json_schema:
         type: object
         required:
@@ -133,10 +133,10 @@ stages:
     run_after:
       - synthesize_verdict
     operator_action:
-      instructions: >-
-        'Review synthesized verdict (' + payload.outputs.synthesize_verdict.verdict +
-        '): ' + payload.outputs.synthesize_verdict.summary +
-        ' Approve publishing the final report?'
+      instructions_template: >-
+        Review synthesized verdict (${payload.outputs.synthesize_verdict.verdict}):
+        ${payload.outputs.synthesize_verdict.summary}
+        Approve publishing the final report?
       json_schema:
         type: object
         required:
@@ -151,7 +151,7 @@ stages:
     description: Write the final Markdown review report to disk
     run_after:
       - release_approval
-    run_if: "payload.outputs.release_approval.approved == true"
+    run_if: "succeeded('release_approval') && payload.outputs.release_approval.approved == true"
     effects:
       - write:review_report.md
     python_action:

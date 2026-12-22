@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import copy
 import json
 import os
 from typing import Any, Optional
@@ -85,6 +86,8 @@ _parse_payload_arg = state_lib._parse_payload_arg
 _resolve_payload_input = state_lib._resolve_payload_input
 RunSummary = state_lib.RunSummary
 default_state_root = state_lib.default_state_root
+normalize_state_dir = state_lib.normalize_state_dir
+validate_log_id_with_state_dir = state_lib.validate_log_id_with_state_dir
 collect_runs = state_lib.collect_runs
 _STATE_ICONS = state_lib._STATE_ICONS
 _require_manifest = state_lib._require_manifest
@@ -133,8 +136,8 @@ class LightflowRunnerCLI(
   """CLI interface for executing, inspecting, and resuming Lightflow DAGs.
 
   Core Lifecycle & Exit Codes:
-    - start --lightflow=<path> --log_id=<id> [--payload='{...}' |
-      --payload=@file.json | --payload_file=<file.json>]
+    - start --lightflow=<path> --log_id=<id> [--state_dir=<dir>]
+      [--payload='{...}' | --payload=@file.json | --payload_file=<file.json>]
       [--max_concurrency=<1..64>] [--max_poll_wait_seconds=<N>] [--dry_run]:
       Starts a new run (or previews the DAG trace with --dry_run).
       * Exit 0: Completed all stages.
@@ -151,18 +154,23 @@ class LightflowRunnerCLI(
         cause and run `resume` (never `start --force`, which wipes the Passport
         and repeats completed upstream side effects; it prints what it
         discarded).
-    - resume [--lightflow=<path>] --log_id=<id> [--stage=<gate_or_subagent>
-      --resolution=APPROVE|REJECT --status=COMPLETED|FAILED --error=<msg>
+    - resume [--lightflow=<path>] --log_id=<id> [--state_dir=<dir>]
+      [--stage=<gate_or_subagent> --resolution=APPROVE|REJECT
+      --status=COMPLETED|FAILED --error=<msg> --redispatch
       --payload='{...}' | --payload=@file.json | --payload_file=<file.json>]
       [--max_concurrency=<1..64>] [--max_poll_wait_seconds=<N>]
       [--cascade=false]:
-      Resolves a paused `operator_action` gate, submits or fails a dispatched
-      (or failed) `subagent_action` stage, or re-arms failed stages and their
-      downstream dependents without re-running completed upstream stages.
-      On a rejected gate, an explicit --resolution re-opens it and applies the
-      decision in one call. --lightflow is only needed if the manifest moved
-      (the new path is then recorded for later commands).
-    - dry_run --lightflow=<path> [--payload='{...}']
+      Resolves a paused `operator_action` gate, submits/fails/re-dispatches a
+      dispatched (or failed) `subagent_action` stage, or re-arms failed stages
+      and their downstream dependents without re-running completed upstream
+      stages. `--stage=<subagent> --redispatch` ingests any ready receipts
+      (preserving sibling COMPLETED receipts) and re-dispatches a failed
+      subagent in one command (without resetting `max_repairs`, and aborting on
+      missing receipts, `protected_paths` tamper, rollback failures, or
+      exhausted repairs). On a rejected gate, an explicit --resolution re-opens
+      it and applies the decision in one call. --lightflow is only needed if
+      the manifest moved (the new path is then recorded for later commands).
+    - dry_run --lightflow=<path> [--payload='{...}'] [--state_dir=<dir>]
       [--max_concurrency=<1..64>]:
       Validates the DAG, expressions, schemas, and output-isolation rules
       without external side effects.
@@ -171,19 +179,26 @@ class LightflowRunnerCLI(
     - list [--state_dir=<dir>]:
       Lists every saved run (log ID, lightflow, state, last activity,
       manifest) plus orphan lock files. Exit 0.
-    - status [--lightflow=<path>] --log_id=<id> [--verbose]:
-      Prints each stage's latest status and any dispatched subagent handoff or
-      paused gate's Instructions, Payload Schema, and resume command. Exits
-      like the run: 0 completed, 1 failed, rejected, interrupted, or queued
-      for repair (REPAIR), 2 paused, 3 no saved state, 4 running in another
-      process, 5 waiting on a polling stage, 6 dispatched subagent stage(s).
-      `--verbose` adds the Passport payload, full stamp log, and Mermaid
-      progress diagram.
-    - visualize [--lightflow=<path>] [--log_id=<id>] [--output=<file.html>]:
+    - status [--lightflow=<path>] --log_id=<id> [--state_dir=<dir>]
+      [--verbose]:
+      Prints each stage's latest status and any dispatched subagent handoff
+      (including per-stage COMPLETED/FAILED/CORRUPT receipt status) or paused
+      gate's Instructions, Payload Schema, and resume command. Exits like the
+      run: 0 completed, 1 failed, rejected, interrupted, or queued for repair
+      (REPAIR), 2 paused, 3 no saved state, 4 running in another process, 5
+      waiting on a polling stage, 6 dispatched subagent stage(s). `--verbose`
+      adds the Passport payload, full stamp log, and Mermaid progress diagram.
+    - visualize [--lightflow=<path>] [--log_id=<id>] [--state_dir=<dir>]
+      [--output=<file.html>]:
       Generates a standalone interactive HTML5 DAG & Passport visualizer.
-    - cleanup --log_id=<id> [--lightflow=<path>]:
+    - cleanup --log_id=<id> [--state_dir=<dir>] [--lightflow=<path>]:
       Deletes the saved Passport state directory and local subagent dispatch
       bundles for `--log_id`.
+
+  Global Flag:
+    - `--json`: Supported on every subcommand. Routes human progress logs to
+      stderr and emits a single versioned JSON envelope (`schema_version: 1`)
+      on stdout while preserving the exact exit-code contract (0/1/2/3/4/5/6).
   """
 
   def __init__(
@@ -194,6 +209,91 @@ class LightflowRunnerCLI(
       ] = None,
   ) -> None:
     self._subagent_executor = subagent_executor
+    self._last_json_result: Optional[dict[str, Any]] = None
+
+  def _record_passport_json_result(
+      self,
+      runner: engine.LightflowEngine,
+      ordered_stages: list[str],
+      passport: schema.Passport,
+      pm: PassportManager,
+      *,
+      state: str,
+      error: str = "",
+      env_note: str = "",
+      bundle: Any = None,
+      resume_command: Optional[str] = None,
+  ) -> None:
+    """Captures redacted structured run output for `--json` CLI mode."""
+    latest = {
+        st.stage_name: st
+        for st in passport.stamps
+        if not engine.is_program_changed_stamp(st)
+    }
+    effective = {
+        s: effective_status_name(latest[s]) if s in latest else ""
+        for s in ordered_stages
+    }
+    stages_by_name = {s.name: s for s in runner.workflow.stages}
+    payload_dict = engine.payload_to_dict(passport.payload)
+    cli_sd = getattr(runner, "cli_state_dir", None)
+    dispatched = [s for s in ordered_stages if effective[s] == "DISPATCHED"]
+    repairing = [s for s in ordered_stages if effective[s] == "REPAIR"]
+    paused = [s for s in ordered_stages if effective[s] == "PAUSED"]
+    failed = [s for s in ordered_stages if effective[s] == "FAILED"]
+    rejected = [s for s in ordered_stages if effective[s] == "REJECTED"]
+    waiting = [s for s in ordered_stages if effective[s] == "WAITING"]
+    dispatched_did = ""
+    dispatch_dir = ""
+    if dispatched and bundle is None:
+      for s_name in dispatched:
+        cand_did = getattr(latest[s_name], "dispatch_id", "") or ""
+        if cand_did and cand_did != "unknown":
+          dispatched_did = cand_did
+      dispatch_dir = subagent_dispatch.dispatch_dir_for_run(
+          pm.resolved_path, create_root=False
+      )
+    if resume_command is not None:
+      rcmd = resume_command
+    elif state != "COMPLETED":
+      rcmd = _continue_command(
+          runner,
+          pm.workflow_id,
+          include_lightflow=not passport.lightflow_path,
+      )
+    else:
+      rcmd = ""
+    if env_note:
+      eff_env_note = env_note
+    elif state != "COMPLETED":
+      eff_env_note = _env_preservation_note(explicit_state_dir=bool(cli_sd))
+    else:
+      eff_env_note = ""
+    self._last_json_result = state_lib.build_run_json_result(
+        lightflow_name=runner.workflow.name,
+        log_id=pm.workflow_id,
+        passport_path=pm.passport_file,
+        state=state,
+        ordered_stages=ordered_stages,
+        effective=effective,
+        latest=latest,
+        stages_by_name=stages_by_name,
+        payload_dict=payload_dict,
+        secret_keys=runner.workflow.secret_keys,
+        resume_command=rcmd,
+        env_note=eff_env_note,
+        cli_state_dir=cli_sd,
+        dispatched=dispatched,
+        dispatched_id=dispatched_did,
+        dispatch_dir=dispatch_dir,
+        bundle=bundle,
+        paused=paused,
+        failed=failed,
+        rejected=rejected,
+        waiting=waiting,
+        repairing=repairing,
+        error=error,
+    )
 
   def _make_engine(
       self,
@@ -202,6 +302,7 @@ class LightflowRunnerCLI(
       log_id: str,
       *,
       state_dir: Optional[str] = None,
+      cli_state_dir: Optional[str] = None,
   ) -> engine.LightflowEngine:
     """Builds a `LightflowEngine` bound to this CLI's executor and state dir."""
     eng = engine.LightflowEngine(
@@ -211,10 +312,16 @@ class LightflowRunnerCLI(
         subagent_executor=self._subagent_executor,
     )
     eng.state_dir = state_dir
+    eng.cli_state_dir = cli_state_dir
     return eng
 
-  def _make_passport_manager(self, log_id: str) -> PassportManager:
+  def _make_passport_manager(
+      self, log_id: str, state_dir: Optional[str] = None
+  ) -> PassportManager:
     """Builds a `PassportManager` via `lib.PassportManager` (patch seam)."""
+    norm_state_dir = state_lib.validate_log_id_with_state_dir(log_id, state_dir)
+    if norm_state_dir is not None:
+      return PassportManager(log_id, state_root=norm_state_dir)
     return PassportManager(log_id)
 
   def start(
@@ -226,16 +333,19 @@ class LightflowRunnerCLI(
       dry_run: bool = False,
       *,
       payload_file: Optional[str] = None,
+      state_dir: Optional[str] = None,
       workflow: Optional[str] = None,
       max_poll_wait_seconds: Optional[int | str] = None,
       max_concurrency: Optional[int | str] = None,
   ) -> None:
     """Starts a new run, or continues an existing one for the same log ID.
 
-    Prints the Passport path, one progress line per stage, and on a pause the
-    gate's Instructions, Payload Schema, and exact `resume` command. Exit 0
-    when every stage finished, 2 when paused at an `operator_action`, 1 when
-    a stage failed (the footer prints the `resume` command to continue with).
+    Prints the Passport path, one progress line per stage, and on a pause or
+    subagent dispatch the gate/handoff instructions and exact `resume` command.
+    Exit 0 when every stage finished, 2 when paused at an `operator_action`,
+    5 when waiting on a polling stage, 6 when `subagent_action` stages were
+    dispatched externally, or 1 when a stage failed (the footer prints the
+    `resume` command to continue with). Pass `--json` for structured stdout.
 
     Args:
       lightflow: Path to the lightflow manifest file.
@@ -246,14 +356,18 @@ class LightflowRunnerCLI(
       dry_run: Equivalent to the `dry_run` subcommand.
       payload_file: Path to a JSON file with the initial payload (alternative to
         `--payload=@file.json`).
+      state_dir: Explicit state root directory (overrides `$LIGHTFLOW_STATE_DIR`
+        and embeds `--state_dir=...` in printed resume commands).
       workflow: Deprecated alias for `lightflow`.
       max_poll_wait_seconds: Optional per-stage polling wait cap in seconds (`0`
         runs one poll tick and yields immediately with exit 5 if unmet).
       max_concurrency: Optional override for the manifest's `max_concurrency`
         (1..64; applies to this invocation only and is not persisted across
-        `resume`). Sequential (`max_concurrency: 1`) manifests reject overrides
-        > 1; parallel manifests accept `--max_concurrency=1` for sequential
-        debugging while keeping outputs-only isolation.
+        `resume`). Cannot exceed the manifest's declared `max_concurrency`
+        ceiling (sequential `max_concurrency: 1` manifests reject overrides > 1;
+        parallel manifests accept throttling down, including
+        `--max_concurrency=1` for sequential debugging while keeping
+        outputs-only isolation).
 
     Raises:
       LightflowAlreadyPausedError: The run is paused at a gate; use `resume`.
@@ -282,6 +396,7 @@ class LightflowRunnerCLI(
           lightflow=lightflow,
           payload=effective_payload,
           log_id=log_id,
+          state_dir=state_dir,
           workflow=workflow,
           max_concurrency=concurrency_override,
       )
@@ -295,12 +410,14 @@ class LightflowRunnerCLI(
     # Parse and compile the manifest before taking the lock so a bad path or
     # a manifest error cannot leave an orphan lock file behind.
     workflow_proto = engine.load_lightflow(workflow_path)
-    pm = self._make_passport_manager(log_id)
+    norm_state_dir = state_lib.validate_log_id_with_state_dir(log_id, state_dir)
+    pm = self._make_passport_manager(log_id, state_dir=norm_state_dir)
     runner = self._make_engine(
         workflow_proto,
         workflow_path,
         pm.workflow_id,
         state_dir=pm.resolved_path,
+        cli_state_dir=norm_state_dir,
     )
     try:
       ordered_stages = runner.compile()
@@ -328,6 +445,7 @@ class LightflowRunnerCLI(
       announced_start = False
       if passport:
         _check_same_lightflow(passport, workflow_proto.name, pm.workflow_id)
+        engine.check_loop_manifest_compatibility(runner.loop_metadata, passport)
         if not passport.lightflow_name or not passport.lightflow_path:
           # Backfill for runs started before the manifest was recorded.
           passport.lightflow_name = workflow_proto.name
@@ -408,6 +526,9 @@ class LightflowRunnerCLI(
               and stage_name not in ordered_set
           )
           if paused_stages:
+            self._record_passport_json_result(
+                runner, ordered_stages, passport, pm, state="PAUSED"
+            )
             if len(paused_stages) == 1:
               raise LightflowAlreadyPausedError(
                   "Lightflow is paused at operator action"
@@ -432,6 +553,14 @@ class LightflowRunnerCLI(
                 for stage in ordered_stages
             )
         ):
+          self._record_passport_json_result(
+              runner,
+              ordered_stages,
+              passport,
+              pm,
+              state="COMPLETED",
+              resume_command="",
+          )
           raise LightflowAlreadyCompletedError(
               "Lightflow has already completed successfully. Use --force to"
               " restart."
@@ -454,8 +583,15 @@ class LightflowRunnerCLI(
         payload_updated = False
         if initial_payload:
           payload_dict = engine.payload_to_dict(passport.payload)
+          pre_payload = (
+              copy.deepcopy(payload_dict)
+              if workflow_proto.secret_keys
+              else None
+          )
           runner.scrub_passport_stamps(passport, payload_dict)
           payload_dict.update(initial_payload)
+          if pre_payload is not None:
+            runner.scrub_lost_secrets(passport, pre_payload, payload_dict)
           engine.set_payload(passport.payload, payload_dict)
           payload_updated = True
         if audit_dirty or rearmed or payload_updated:
@@ -477,7 +613,16 @@ class LightflowRunnerCLI(
             f"{mc_note}..."
         )
         print(f"Passport: {pm.passport_file}")
-        _print_declared_effects_banner(runner, ordered_stages)
+        _print_declared_effects_banner(
+            runner,
+            ordered_stages,
+            redact_fn=lambda text: engine.redact_text_multi(
+                text,
+                (initial_payload,),
+                workflow_proto.secret_keys,
+                extra_secret_values=runner._static_secret_values,
+            ),
+        )
       else:
         for interrupted_name in _interrupted_stages(
             ordered_stages, passport.stamps
@@ -508,14 +653,16 @@ class LightflowRunnerCLI(
       log_id: str = "",
       *,
       payload_file: Optional[str] = None,
+      state_dir: Optional[str] = None,
       workflow: Optional[str] = None,
       max_concurrency: Optional[int | str] = None,
   ) -> None:
     """Traces the DAG without side effects and reports what would happen.
 
-    Actions whose callable accepts a `dry_run` parameter are called with
-    `dry_run=True` and their output drives downstream conditions; gates get
-    a mock approval from their `json_schema`; conditions that depend on
+    Actions with declarative `dry_run_output` use those outputs directly;
+    otherwise actions whose callable accepts a `dry_run` parameter are called
+    with `dry_run=True` and their output drives downstream conditions; gates
+    get a mock approval from their `json_schema`; conditions that depend on
     unsimulated upstream outputs or unseeded `--payload` keys are marked
     `[DEFERRED TO RUNTIME ...]` and traced through; expressions that would
     error are marked `[WOULD FAIL]`. Ends with a `Summary:` line, a
@@ -531,11 +678,13 @@ class LightflowRunnerCLI(
         `@file.json`, or `@-`).
       log_id: Optional; only used to render concrete `resume` commands.
       payload_file: Path to a JSON file with the seed payload.
+      state_dir: Explicit state root directory (overrides `$LIGHTFLOW_STATE_DIR`
+        for safety checks and previewed resume commands).
       workflow: Deprecated alias for `lightflow`.
       max_concurrency: Optional override for the manifest's `max_concurrency`
-        (1..64; sequential `max_concurrency: 1` manifests reject overrides > 1,
-        while parallel manifests accept `--max_concurrency=1` for sequential
-        debugging).
+        (1..64; cannot exceed the manifest's declared `max_concurrency` ceiling;
+        parallel manifests accept throttling down, including
+        `--max_concurrency=1` for sequential debugging).
 
     Raises:
       LightflowRunFailedError: At least one stage would fail at runtime (the
@@ -543,14 +692,21 @@ class LightflowRunnerCLI(
       engine.EngineError: The manifest does not compile.
       ValueError: The manifest path does not exist or the payload is invalid.
     """
-    dry_run_lib.run_dry_run(
-        lightflow=lightflow,
-        payload=payload,
-        log_id=log_id,
-        payload_file=payload_file,
-        workflow=workflow,
-        max_concurrency=max_concurrency,
-    )
+    sink: dict[str, Any] = {}
+    try:
+      dry_run_lib.run_dry_run(
+          lightflow=lightflow,
+          payload=payload,
+          log_id=log_id,
+          payload_file=payload_file,
+          state_dir=state_dir,
+          workflow=workflow,
+          max_concurrency=max_concurrency,
+          json_sink=sink,
+      )
+    finally:
+      if sink:
+        self._last_json_result = sink
 
   def render(
       self,
@@ -564,7 +720,13 @@ class LightflowRunnerCLI(
       raise ValueError("Missing required '--lightflow' manifest path.")
     workflow_path = engine.resolve_lightflow_path(resolved_lightflow)
     workflow_proto = engine.load_lightflow(workflow_path)
-    print(generate_status_mermaid(workflow_proto))
+    mermaid = generate_status_mermaid(workflow_proto)
+    print(mermaid)
+    self._last_json_result = {
+        "lightflow": workflow_proto.name,
+        "state": "OK",
+        "mermaid": mermaid,
+    }
 
   def visualize(
       self,
@@ -574,6 +736,7 @@ class LightflowRunnerCLI(
       title: Optional[str] = None,
       *,
       out: Optional[str] = None,
+      state_dir: Optional[str] = None,
       workflow: Optional[str] = None,
   ) -> str:
     """Generates an interactive Generative UI HTML visualizer for the lightflow.
@@ -584,6 +747,8 @@ class LightflowRunnerCLI(
       output: Optional path to write the standalone HTML artifact to.
       title: Optional custom display title.
       out: Optional alias for `output`.
+      state_dir: Explicit state root directory (overrides `$LIGHTFLOW_STATE_DIR`
+        when loading `--log_id`).
       workflow: Deprecated alias for `lightflow`.
 
     Returns:
@@ -596,9 +761,12 @@ class LightflowRunnerCLI(
         `--lightflow` was not given.
     """
     resolved_lightflow = lightflow or workflow
+    norm_state_dir = state_lib.validate_log_id_with_state_dir(
+        log_id or "", state_dir
+    )
     passport_proto = None
     if log_id:
-      pm = self._make_passport_manager(log_id)
+      pm = self._make_passport_manager(log_id, state_dir=norm_state_dir)
       passport_proto, _ = pm.read_snapshot()
       if passport_proto is not None:
         workflow_path = _manifest_for_run(
@@ -617,6 +785,8 @@ class LightflowRunnerCLI(
             resolved_lightflow, engine.resolve_lightflow_path
         )
     else:
+      if norm_state_dir is not None:
+        PassportManager("state_dir_probe", state_root=norm_state_dir)
       if not resolved_lightflow:
         raise ValueError("Missing required '--lightflow' manifest path.")
       workflow_path = _require_manifest(
@@ -639,8 +809,23 @@ class LightflowRunnerCLI(
       os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
       with open(out_path, "w", encoding="utf-8") as f:
         f.write(html_content)
+      self._last_json_result = {
+          "lightflow": workflow_proto.name,
+          "log_id": log_id or None,
+          "state_dir": norm_state_dir,
+          "state": "OK",
+          "output_path": out_path,
+      }
       return out_path
 
+    self._last_json_result = {
+        "lightflow": workflow_proto.name,
+        "log_id": log_id or None,
+        "state_dir": norm_state_dir,
+        "state": "OK",
+        "output_path": None,
+        "html": html_content,
+    }
     return html_content
 
   def _execute_engine_loop(
@@ -728,7 +913,12 @@ class LightflowRunnerCLI(
     secret_keys = runner.workflow.secret_keys
 
     def _redact(text: str) -> str:
-      return engine.redact_text(text, payload_dict, secret_keys)
+      return engine.redact_text_multi(
+          text,
+          (payload_dict,),
+          secret_keys,
+          extra_secret_values=runner._static_secret_values,
+      )
 
     materialized: Optional[
         tuple[
@@ -776,6 +966,15 @@ class LightflowRunnerCLI(
       if _record_program_digests(runner, passport):
         pm.save_passport(passport)
       bundle, requests, resume_cmd_disp, eff_mc = materialized
+      self._record_passport_json_result(
+          runner,
+          ordered_stages,
+          passport,
+          pm,
+          state="DISPATCHED",
+          bundle=bundle,
+          resume_command=resume_cmd_disp,
+      )
       self._raise_dispatched_handoff(
           runner,
           passport,
@@ -791,11 +990,15 @@ class LightflowRunnerCLI(
     if paused and not (roots or rejected):
       if _record_program_digests(runner, passport):
         pm.save_passport(passport)
+      cli_sd = getattr(runner, "cli_state_dir", None)
       briefing = "\n\n".join(
           runner.gate_briefing(
               n,
               _redact(latest_stamp_by_stage[n].instructions),
-              latest_stamp_by_stage[n].resume_command,
+              state_lib._resume_cmd_with_state_dir(
+                  latest_stamp_by_stage[n].resume_command, cli_sd
+              ),
+              payload_dict=payload_dict,
           )
           for n in paused
       )
@@ -804,14 +1007,26 @@ class LightflowRunnerCLI(
             "\n\n⏳ Also waiting on external condition(s):"
             f" {', '.join(yielded)} (re-polled on resume)."
         )
-      env_line = _env_preservation_note()
+      env_line = _env_preservation_note(
+          explicit_state_dir=bool(getattr(runner, "cli_state_dir", None))
+      )
       env_suffix = f"\n\n{env_line}" if env_line else ""
+      self._record_passport_json_result(
+          runner,
+          ordered_stages,
+          passport,
+          pm,
+          state="PAUSED",
+          env_note=env_line,
+      )
       raise engine.OperatorActionSuspended(
           briefing + engine.GATE_FOOTER + env_suffix
       )
 
     if failed_stages:
-      env_line = _env_preservation_note()
+      env_line = _env_preservation_note(
+          explicit_state_dir=bool(getattr(runner, "cli_state_dir", None))
+      )
 
       def _msg(name: str) -> str:
         stamp = latest_stamp_by_stage.get(name)
@@ -862,6 +1077,15 @@ class LightflowRunnerCLI(
         )
         if env_line:
           print(env_line)
+        self._record_passport_json_result(
+            runner,
+            ordered_stages,
+            passport,
+            pm,
+            state="WAITING",
+            resume_command=resume_cmd,
+            env_note=env_line,
+        )
         raise LightflowWaitingError(headline, already_reported=True)
 
       # --- Operator said no: terminal unless deliberately re-opened.
@@ -918,6 +1142,17 @@ class LightflowRunnerCLI(
         )
         if env_line:
           print(env_line)
+        self._record_passport_json_result(
+            runner,
+            ordered_stages,
+            passport,
+            pm,
+            state="REJECTED",
+            error=headline,
+            resume_command=resume_cmd,
+            env_note=env_line,
+            bundle=materialized[0] if materialized is not None else None,
+        )
         raise LightflowRunFailedError(headline, already_reported=True)
 
       # --- Root failure cleared with --cascade=false; downstream still blocked.
@@ -937,6 +1172,16 @@ class LightflowRunnerCLI(
         )
         if env_line:
           print(env_line)
+        self._record_passport_json_result(
+            runner,
+            ordered_stages,
+            passport,
+            pm,
+            state="INCOMPLETE",
+            error=headline,
+            resume_command=resume_cmd,
+            env_note=env_line,
+        )
         raise LightflowRunFailedError(headline, already_reported=True)
 
       # --- Genuine failures: root causes first, collateral summarised.
@@ -1040,18 +1285,38 @@ class LightflowRunnerCLI(
         )
         if env_line:
           print(env_line)
+      self._record_passport_json_result(
+          runner,
+          ordered_stages,
+          passport,
+          pm,
+          state="FAILED",
+          error=err_msg,
+          resume_command=resume_cmd,
+          env_note=env_line,
+          bundle=materialized[0] if materialized is not None else None,
+      )
       raise LightflowRunFailedError(err_msg, already_reported=True)
 
     self._send_status_notification(
         runner, passport, "Lightflow completed successfully!"
     )
     print("\nLightflow completed successfully!")
+    self._record_passport_json_result(
+        runner,
+        ordered_stages,
+        passport,
+        pm,
+        state="COMPLETED",
+        resume_command="",
+    )
 
   def cleanup(
       self,
       lightflow: str = "",
       log_id: str = "",
       *,
+      state_dir: Optional[str] = None,
       workflow: Optional[str] = None,
   ) -> None:
     """Deletes Passport state, lock file, and local dispatch bundles for a run.
@@ -1061,6 +1326,8 @@ class LightflowRunnerCLI(
     Args:
       lightflow: Unused; accepted so every subcommand shares the same flags.
       log_id: Run identifier whose state directory should be removed.
+      state_dir: Explicit state root directory (overrides
+        `$LIGHTFLOW_STATE_DIR`).
       workflow: Deprecated alias of `lightflow`; unused.
     """
     del lightflow, workflow
@@ -1070,7 +1337,7 @@ class LightflowRunnerCLI(
           " (see 'list' for saved runs)."
       )
 
-    pm = self._make_passport_manager(log_id)
+    pm = self._make_passport_manager(log_id, state_dir=state_dir)
     existed_lock = os.path.exists(pm.resolved_path + ".lock")
     try:
       with pm.lock(exclusive=True, remove_if_uninitialized=True):
@@ -1081,6 +1348,17 @@ class LightflowRunnerCLI(
         removed_dispatch = subagent_dispatch.cleanup_dispatch_dir(
             pm.resolved_path
         )
+      cleanup_result = {
+          "log_id": log_id,
+          "state_dir": state_lib.normalize_state_dir(state_dir),
+          "state": "OK",
+          "state_path": pm.resolved_path,
+          "cleaned_state": bool(existed_state),
+          "cleaned_dispatch": bool(removed_dispatch),
+          "removed_orphan_lock": bool(
+              existed_lock and not existed_state and not removed_dispatch
+          ),
+      }
       if not existed_state and not removed_dispatch:
         if existed_lock:
           print(f"Removed orphan lock file for log ID: {log_id}.")
@@ -1089,6 +1367,7 @@ class LightflowRunnerCLI(
               f"No execution state found for log ID: {log_id} (nothing to clean"
               " up)."
           )
+        self._last_json_result = cleanup_result
         return
       dispatch_note = (
           " and its local subagent dispatch directory"
@@ -1100,6 +1379,7 @@ class LightflowRunnerCLI(
           f" {pm.resolved_path}{dispatch_note}; external workflow artifacts on"
           " disk are untouched)"
       )
+      self._last_json_result = cleanup_result
     except LightflowRunningError as e:
       raise LightflowRunningError(
           f"Cannot clean up state for log ID '{log_id}' because the lightflow"

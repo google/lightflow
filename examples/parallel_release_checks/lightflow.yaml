@@ -42,6 +42,10 @@ stages:
       action_id: run_unit_tests
       static_kwargs:
         delay_seconds: 0.6
+      dry_run_output:
+        status: PASS
+        checks_passed: 48
+        duration_s: 0.0
 
   - name: check_security_scan
     description: Run security scanner with rollback on failure (parallel branch 2)
@@ -68,16 +72,12 @@ stages:
       - check_security_scan
       - check_schema_compat
     operator_action:
-      instructions: >-
-        'All 3 parallel checks finished for ' +
-        payload.outputs.prepare_release.release_id +
-        ' — unit_tests=' + payload.outputs.check_unit_tests.status +
-        ' (' + string(payload.outputs.check_unit_tests.checks_passed) + ' passed), ' +
-        'security_scan=' + payload.outputs.check_security_scan.status +
-        ' (' + string(payload.outputs.check_security_scan.findings) + ' findings), ' +
-        'schema_compat=' + payload.outputs.check_schema_compat.status +
-        ' (' + string(payload.outputs.check_schema_compat.breaking_changes) +
-        ' breaking). Approve release publication?'
+      instructions_template: >-
+        All 3 parallel checks finished for ${payload.outputs.prepare_release.release_id} —
+        unit_tests=${payload.outputs.check_unit_tests.status} (${payload.outputs.check_unit_tests.checks_passed} passed),
+        security_scan=${payload.outputs.check_security_scan.status} (${payload.outputs.check_security_scan.findings} findings),
+        schema_compat=${payload.outputs.check_schema_compat.status} (${payload.outputs.check_schema_compat.breaking_changes} breaking).
+        Approve release publication?
       json_schema:
         type: object
         required: [approved]
@@ -88,7 +88,7 @@ stages:
   - name: publish_release
     description: Write final release receipt with fan-out timing summary
     run_after: [release_gate]
-    run_if: "payload.outputs.release_gate.approved == true"
+    run_if: "succeeded('release_gate') && payload.outputs.release_gate.approved == true"
     python_action:
       action_id: publish_release
 

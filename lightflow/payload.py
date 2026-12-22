@@ -246,7 +246,12 @@ def redact_payload(
         elif k in secrets:
           out[k] = REDACTED
         else:
-          out[k] = walk(v)
+          new_k = (
+              pattern.sub(lambda _: REDACTED, k)
+              if pattern is not None and isinstance(k, str)
+              else k
+          )
+          out[new_k] = walk(v)
       return out
     if isinstance(value, list):
       return [walk(v) for v in value]
@@ -257,6 +262,67 @@ def redact_payload(
     return value
 
   return walk(payload_dict, is_root=exempt_outputs_stage_names)
+
+
+def scrub_non_secret_payload_strings(
+    payload_dict: dict[str, Any],
+    secret_keys: Collection[str],
+    secret_values: Collection[str],
+) -> None:
+  """Scrubs `secret_values` from non-secret string fields in `payload_dict` in place.
+
+  Used when a secret key is rotated, overwritten, or cleared so the displaced
+  secret value cannot remain in plaintext inside unrelated payload strings or
+  `payload.outputs.<stage>` entries while active `secret_keys` values remain
+  untouched for downstream stages.
+
+  Args:
+    payload_dict: Mutable payload dictionary to scrub in place.
+    secret_keys: Declared secret key names whose live values are kept intact.
+    secret_values: Displaced secret strings to replace with `<redacted>`.
+  """
+  vals = sorted(
+      {v for v in secret_values if isinstance(v, str) and v},
+      key=len,
+      reverse=True,
+  )
+  if not vals:
+    return
+  pattern = _compile_secret_pattern(vals)
+  if pattern is None:
+    return
+  secrets = set(secret_keys)
+
+  def _scrub_val(value: Any, *, is_root: bool = False) -> Any:
+    if isinstance(value, dict):
+      for k, v in list(value.items()):
+        if is_root and k == STAGE_OUTPUTS_KEY and isinstance(v, dict):
+          for stage_val in v.values():
+            _scrub_val(stage_val, is_root=False)
+        elif k in secrets:
+          continue
+        else:
+          new_v = _scrub_val(v, is_root=False)
+          new_k = (
+              pattern.sub(lambda _: REDACTED, k) if isinstance(k, str) else k
+          )
+          if new_k != k:
+            del value[k]
+            value[new_k] = new_v
+          elif new_v is not v:
+            value[k] = new_v
+      return value
+    if isinstance(value, list):
+      for idx, item in enumerate(value):
+        new_item = _scrub_val(item, is_root=False)
+        if new_item is not item:
+          value[idx] = new_item
+      return value
+    if isinstance(value, str):
+      return pattern.sub(lambda _: REDACTED, value)
+    return value
+
+  _scrub_val(payload_dict, is_root=True)
 
 
 def add_stamp(
@@ -762,6 +828,30 @@ def is_subagent_repair_stamp(
   )
 
 
+def cel_stage_status_from_stamp(
+    stamp: Union[schema.Stamp, dict[str, Any], None],
+) -> str:
+  """Maps a Passport stamp to canonical CEL status (`COMPLETED`/`SKIPPED`/`FAILED`/`PENDING`)."""
+  if stamp is None:
+    return "PENDING"
+  if isinstance(stamp, dict):
+    raw_status = stamp.get("status")
+    if raw_status in (_COMPLETED, "COMPLETED"):
+      return "COMPLETED"
+    if raw_status in (_SKIPPED, "SKIPPED"):
+      return "SKIPPED"
+    if raw_status in (_FAILED, "FAILED"):
+      return "PENDING" if is_poll_yield_stamp(stamp) else "FAILED"
+    return "PENDING"
+  if stamp.status == _COMPLETED:
+    return "COMPLETED"
+  if stamp.status == _SKIPPED:
+    return "SKIPPED"
+  if stamp.status == _FAILED:
+    return "PENDING" if is_poll_yield_stamp(stamp) else "FAILED"
+  return "PENDING"
+
+
 def is_protected_path_failure_stamp(
     stamp: Union[schema.Stamp, dict[str, Any], None],
 ) -> bool:
@@ -795,18 +885,74 @@ def is_program_changed_stamp(
   return reason in (schema.Stamp.PROGRAM_CHANGED, "PROGRAM_CHANGED")
 
 
+_REDISPATCH_STAMP_PREFIX = "Re-dispatched "
+_REPAIR_EXHAUSTED_RE = re.compile(r"\(exhausted \d+/\d+ repair attempt\(s\)\)")
+
+
+def is_subagent_redispatch_stamp(
+    stamp: Union[schema.Stamp, dict[str, Any]],
+) -> bool:
+  """Returns True when `stamp` is a REARMED stamp written by `--redispatch`."""
+  if not is_rearmed_stamp(stamp):
+    return False
+  msg = (
+      stamp.get("message")
+      if isinstance(stamp, dict)
+      else getattr(stamp, "message", "")
+  ) or ""
+  return msg.startswith(_REDISPATCH_STAMP_PREFIX)
+
+
+def is_subagent_repair_exhausted_stamp(
+    stamp: Union[schema.Stamp, dict[str, Any], None],
+) -> bool:
+  """Returns True when `stamp` is a FAILED stamp after exhausting max_repairs."""
+  if stamp is None:
+    return False
+  if isinstance(stamp, dict):
+    if stamp.get("status") not in (_FAILED, "FAILED"):
+      return False
+    msg = stamp.get("message") or ""
+  else:
+    if getattr(stamp, "status", None) != _FAILED:
+      return False
+    msg = getattr(stamp, "message", "") or ""
+  return bool(_REPAIR_EXHAUSTED_RE.search(msg))
+
+
 def subagent_repair_attempts_used(
     passport: schema.Passport, stage_name: str
 ) -> int:
   """Counts `SUBAGENT_REPAIR` stamps in `stage_name`'s current dispatch cycle."""
   count = 0
+  bridge_failed = False
+  bridge_pending = False
   for stamp in reversed(list(passport.stamps)):
     if stamp.stage_name != stage_name:
       continue
     if is_subagent_repair_stamp(stamp):
       count += 1
+      bridge_failed = False
       continue
     if is_subagent_dispatch_stamp(stamp):
+      bridge_failed = False
+      bridge_pending = False
+      continue
+    if is_subagent_redispatch_stamp(stamp):
+      bridge_failed = True
+      bridge_pending = False
+      continue
+    if bridge_failed and stamp.status == _FAILED:
+      bridge_failed = False
+      bridge_pending = True
+      continue
+    if (
+        bridge_pending
+        and stamp.status == _PENDING
+        and not is_rearmed_stamp(stamp)
+        and not is_poll_resume_stamp(stamp)
+    ):
+      bridge_pending = False
       continue
     break
   return count
@@ -930,6 +1076,56 @@ def passport_from_json(text: str) -> schema.Passport:
 def static_kwargs_dict(action: schema.PythonAction) -> dict[str, Any]:
   """Returns an action's `static_kwargs` as a plain dict."""
   return normalize_struct_numbers(dict(action.static_kwargs))
+
+
+def dry_run_output_dict(
+    action: schema.PythonAction,
+) -> Optional[dict[str, Any]]:
+  """Returns an action's declarative `dry_run_output` as a dict, or None."""
+  if not action.HasField("dry_run_output") or action.dry_run_output is None:
+    return None
+  return normalize_struct_numbers(dict(action.dry_run_output))
+
+
+def iteration_vars_dict(
+    block: schema.RepeatUntilBlock,
+) -> dict[str, list[Any]]:
+  """Returns a RepeatUntilBlock's `iteration_vars` as `{name: list}`."""
+  return {
+      str(key): normalize_struct_numbers(copy.deepcopy(val))
+      for key, val in block.iteration_vars.items()
+  }
+
+
+def clone_lightflow_shell(lightflow: schema.Lightflow) -> schema.Lightflow:
+  """Returns a deep copy of `lightflow` with an empty `stages` list."""
+  cloned = copy.deepcopy(lightflow)
+  cloned.stages = []
+  return cloned
+
+
+def clone_stage(stage: schema.Stage) -> schema.Stage:
+  """Returns a deep copy of `stage`."""
+  return copy.deepcopy(stage)
+
+
+def append_stage(lightflow: schema.Lightflow, stage: schema.Stage) -> None:
+  """Appends a copy of `stage` to `lightflow.stages`."""
+  lightflow.stages.append(copy.deepcopy(stage))
+
+
+def set_action_static_kwargs(
+    action: schema.PythonAction, data: dict[str, Any]
+) -> None:
+  """Replaces `action.static_kwargs` with `data`."""
+  action.static_kwargs.CopyFrom(data)
+
+
+def set_action_dry_run_output(
+    action: schema.PythonAction, data: dict[str, Any]
+) -> None:
+  """Replaces `action.dry_run_output` with `data`."""
+  action.dry_run_output = schema.StructDict(data)
 
 
 def effective_retry_policy(

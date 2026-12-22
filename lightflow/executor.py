@@ -308,6 +308,7 @@ class _PreparedStage(NamedTuple):
   initial_repair_attempt: int = 0
   secret_redaction_values: tuple[str, ...] = ()
   initial_protected_baseline: Optional[dict[str, str]] = None
+  ancestor_statuses: Optional[dict[str, str]] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -333,6 +334,7 @@ class _StageOutcome:
   error: Optional[Exception] = None
   is_poll_yield: bool = False
   notifications: tuple[tuple[str, str], ...] = ()
+  repair_stamps: tuple[str, ...] = ()
 
 
 class ActionExecutorMixin:
@@ -341,11 +343,18 @@ class ActionExecutorMixin:
   lightflow: schema.Lightflow
   lightflow_path: Optional[str]
   _action_imports: dict[str, str]
+  _static_secret_values: tuple[str, ...] = ()
   allowed_import_prefixes: Optional[tuple[str, ...]] = None
+  last_dry_run_error: str = ""
 
   def _redact(self, text: str, payload_dict: dict[str, Any]) -> str:
     """Scrubs values held under `secret_keys` from `text`."""
-    return redact_text(text, payload_dict, self.lightflow.secret_keys)
+    return redact_text_multi(
+        text,
+        (payload_dict,),
+        self.lightflow.secret_keys,
+        extra_secret_values=self._static_secret_values,
+    )
 
   def _notify(self, title: str, message: str) -> None:
     """Dispatches a stage or rollback notification."""
@@ -799,11 +808,15 @@ class ActionExecutorMixin:
   ) -> Optional[tuple[dict[str, Any], str]]:
     """Simulates a PythonAction if its callable explicitly accepts `dry_run`."""
     del stage_name
+    self.last_dry_run_error = ""
     if not self.action_accepts_dry_run(action.action_id):
       return None
     try:
       func = self._resolve_action_callable(action.action_id)
-    except Exception:  # pylint: disable=broad-exception-caught
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      self.last_dry_run_error = self._redact(
+          f"{type(e).__name__}: {e}", payload_dict
+      )
       return None
 
     try:
@@ -837,7 +850,10 @@ class ActionExecutorMixin:
             payload_lib.extract_effective_output(payload_res, payload_dict),
             message_res,
         )
-    except Exception:  # pylint: disable=broad-exception-caught
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      self.last_dry_run_error = self._redact(
+          f"{type(e).__name__}: {e}", payload_dict
+      )
       return None
     return None
 

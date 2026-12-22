@@ -31,7 +31,7 @@ except ImportError:
   from lightflow import visualizer  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
-__version__ = "0.9.3"
+__version__ = "0.9.5"
 
 EngineError = engine.EngineError
 MissingFieldError = engine.MissingFieldError
@@ -49,6 +49,11 @@ write_stage_receipt = subagent_dispatch.write_stage_receipt
 SafeCelEvaluator = engine.SafeCelEvaluator
 LightflowEngine = engine.LightflowEngine
 evaluate_cel = engine.evaluate_cel
+expand_loops = engine.expand_loops
+LoopCollectorSpec = engine.LoopCollectorSpec
+LoopMetadata = engine.LoopMetadata
+check_shrunk_loop_orphans = engine.check_shrunk_loop_orphans
+check_loop_manifest_compatibility = engine.check_loop_manifest_compatibility
 
 PassportManager = lib.PassportManager
 LightflowRunnerCLI = lib.LightflowRunnerCLI
@@ -71,6 +76,8 @@ Stage = schema.Stage
 PythonAction = schema.PythonAction
 OperatorAction = schema.OperatorAction
 SubagentAction = schema.SubagentAction
+RepeatUntilBlock = schema.RepeatUntilBlock
+MaxIterationsPolicy = schema.MaxIterationsPolicy
 SubagentToolset = schema.SubagentToolset
 SubagentWorkspace = schema.SubagentWorkspace
 RetryPolicy = schema.RetryPolicy
@@ -107,6 +114,9 @@ __all__ = [
     "LightflowStateNotFoundError",
     "LightflowSubagentDispatchedError",
     "LightflowWaitingError",
+    "LoopCollectorSpec",
+    "LoopMetadata",
+    "MaxIterationsPolicy",
     "MissingFieldError",
     "OperatorAction",
     "OperatorActionSuspended",
@@ -114,6 +124,7 @@ __all__ = [
     "PassportManager",
     "PollingPolicy",
     "PythonAction",
+    "RepeatUntilBlock",
     "Resolution",
     "RetryPolicy",
     "SafeCelEvaluator",
@@ -131,8 +142,11 @@ __all__ = [
     "SubagentWorkspace",
     "TriggerRule",
     "batch_dir_for_dispatch",
+    "check_loop_manifest_compatibility",
+    "check_shrunk_loop_orphans",
     "dispatch_dir_for_run",
     "evaluate_cel",
+    "expand_loops",
     "generate_visualizer_html",
     "load_lightflow",
     "parse_lightflow_text",

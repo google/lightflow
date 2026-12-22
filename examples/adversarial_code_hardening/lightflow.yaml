@@ -1,0 +1,103 @@
+name: adversarial_code_hardening
+description: Bounded repeat_until patch-test-review loop converging on tests_passed and blind reviewer score >= 9.0, with iteration_vars, loop.prev handoff, protected_paths, post_condition, and history reporting.
+strict_expressions: true
+protected_paths:
+  - lightflow.yaml
+  - actions.py
+
+actions:
+  - id: prepare_workspace
+    python_import: examples.adversarial_code_hardening.actions.prepare_workspace
+  - id: apply_and_test
+    python_import: examples.adversarial_code_hardening.actions.apply_and_test
+  - id: publish_summary
+    python_import: examples.adversarial_code_hardening.actions.publish_summary
+  - id: rollback_summary
+    python_import: examples.adversarial_code_hardening.actions.rollback_summary
+
+stages:
+  - name: prepare
+    description: Stage the initial candidate Python module on disk
+    effects:
+      - write:work_dir
+    python_action:
+      action_id: prepare_workspace
+
+  - name: harden
+    description: Bounded patch, test, and blind review loop until score >= 9.0 and SHIP
+    run_after:
+      - prepare
+    repeat_until:
+      max_iterations: 4
+      until: "payload.outputs.patch_and_test.tests_passed == true && payload.outputs.review.score >= 9.0 && payload.outputs.review.verdict == 'SHIP'"
+      on_max_iterations: FAIL
+      include_history: true
+      iteration_vars:
+        focus:
+          - correctness
+          - edge_cases
+          - security
+          - final_polish
+      stages:
+        - name: patch_and_test
+          description: Apply hardening pass and run deterministic tests
+          effects:
+            - write:candidate.py
+          python_action:
+            action_id: apply_and_test
+            static_kwargs:
+              pass_idx: "${loop.index}"
+              focus: "${loop.vars.focus}"
+
+        - name: review
+          description: Isolated blind code review of the candidate patch
+          run_after:
+            - patch_and_test
+          timeout_seconds: 180
+          post_condition: "payload.outputs.review.verdict != 'SHIP' || (payload.outputs.review.score >= 9.0 && size(payload.outputs.review.findings) == 0)"
+          subagent_action:
+            toolset: READ_ONLY
+            role_template: "Blind Reviewer Pass ${loop.index}/${loop.max_iterations} (${loop.vars.focus})"
+            max_repairs: 1
+            context_files:
+              - "payload.outputs.patch_and_test.candidate_path"
+            prompt_template: >-
+              Conduct an independent blind code review of ${payload.outputs.prepare.target_module}
+              for pass ${loop.index} of ${loop.max_iterations} (focus: ${loop.vars.focus}).
+              Deterministic tests passed: ${payload.outputs.patch_and_test.tests_passed}.
+              Prior-pass findings to verify resolved: ${loop.is_first ? 'none (initial pass)' : string(loop.prev.review.findings)}.
+              Use verdict 'SHIP' only when score >= 9.0 and findings is empty; otherwise use 'REVISE'.
+              Return strict JSON matching the schema.
+            json_schema:
+              type: object
+              additionalProperties: false
+              required:
+                - verdict
+                - score
+                - summary
+                - findings
+              properties:
+                verdict:
+                  type: string
+                  enum:
+                    - REVISE
+                    - SHIP
+                score:
+                  type: number
+                summary:
+                  type: string
+                findings:
+                  type: array
+                  items:
+                    type: string
+
+  - name: publish_report
+    description: Write the final Markdown hardening summary report
+    run_after:
+      - harden
+    effects:
+      - write:hardening_report.md
+    python_action:
+      action_id: publish_summary
+    rollback_action:
+      action_id: rollback_summary

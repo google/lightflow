@@ -664,13 +664,14 @@ def _load_runner_template() -> str:
   )
 
 
-def active_env_note() -> str:
+def active_env_note(*, explicit_state_dir: bool = False) -> str:
   """Returns a concise env-preservation hint if custom dirs are set."""
-  custom_env = [
-      var
-      for var in ("LIGHTFLOW_STATE_DIR", "LIGHTFLOW_DISPATCH_DIR")
-      if os.environ.get(var, "").strip()
-  ]
+  env_vars = (
+      ("LIGHTFLOW_DISPATCH_DIR",)
+      if explicit_state_dir
+      else ("LIGHTFLOW_STATE_DIR", "LIGHTFLOW_DISPATCH_DIR")
+  )
+  custom_env = [var for var in env_vars if os.environ.get(var, "").strip()]
   if not custom_env:
     return ""
   return f"preserve active {' / '.join(custom_env)}"
@@ -681,6 +682,17 @@ def format_toolset_label(toolset: str) -> str:
   return "NONE (prompt-enforced)" if toolset == "NONE" else toolset
 
 
+def _has_state_dir_flag(resume_command: str) -> bool:
+  """Returns True when `resume_command` already carries a `--state_dir=` flag."""
+  if not resume_command:
+    return False
+  try:
+    tokens = shlex.split(resume_command)
+  except ValueError:
+    return " --state_dir=" in resume_command
+  return any(t.startswith("--state_dir=") for t in tokens)
+
+
 def _render_runner_script(
     *,
     manifest_path: str,
@@ -689,9 +701,18 @@ def _render_runner_script(
     dispatch_id: str,
     max_concurrency: int,
     resume_command: str,
+    explicit_state_dir: bool = False,
+    env_note: Optional[str] = None,
 ) -> str:
   """Renders `run_<id>.py` from `subagent_runner_template.py` with `repr()`."""
   template = _load_runner_template()
+  if env_note is not None:
+    resolved_env_note = env_note
+  else:
+    uses_state_dir_flag = explicit_state_dir or _has_state_dir_flag(
+        resume_command
+    )
+    resolved_env_note = active_env_note(explicit_state_dir=uses_state_dir_flag)
   config_block = "\n".join([
       f"MANIFEST_PATH = {manifest_path!r}",
       f"MANIFEST_SHA256 = {manifest_sha256!r}",
@@ -699,7 +720,7 @@ def _render_runner_script(
       f"DISPATCH_ID = {dispatch_id!r}",
       f"MAX_CONCURRENCY = {int(max_concurrency)!r}",
       f"RESUME_COMMAND = {resume_command!r}",
-      f"ENV_NOTE = {active_env_note()!r}",
+      f"ENV_NOTE = {resolved_env_note!r}",
       f"READ_ONLY_FALLBACK_TYPES = {_READ_ONLY_FALLBACK_TYPES!r}",
   ])
   rendered, replacements = _CONFIG_BLOCK_RE.subn(
@@ -847,6 +868,9 @@ def _load_verified_bundle_manifest(
     return None
   if resume_command is not None and manifest_resume != resume_command:
     return None
+  manifest_env_note = data.get("env_note")
+  if manifest_env_note is not None and not isinstance(manifest_env_note, str):
+    return None
   expected_script = _render_runner_script(
       manifest_path=manifest_path,
       manifest_sha256=digest,
@@ -854,6 +878,7 @@ def _load_verified_bundle_manifest(
       dispatch_id=dispatch_id,
       max_concurrency=manifest_mc,
       resume_command=manifest_resume,
+      env_note=manifest_env_note,
   ).encode("utf-8")
   if not hmac.compare_digest(
       hashlib.sha256(runner_raw).digest(),
@@ -914,6 +939,7 @@ def write_dispatch_bundle(
     max_concurrency: int = 1,
     resume_command: str = "",
     fresh_batch_dir: bool = False,
+    explicit_state_dir: bool = False,
 ) -> SubagentDispatchBundle:
   """Writes `dispatch_<id>.json` and `run_<id>.py` atomically."""
   _validate_dispatch_id(dispatch_id)
@@ -935,12 +961,17 @@ def write_dispatch_bundle(
       ) from exc
   _ensure_private_dir(batch_dir)
 
+  uses_state_dir_flag = explicit_state_dir or _has_state_dir_flag(
+      resume_command
+  )
+  resolved_env_note = active_env_note(explicit_state_dir=uses_state_dir_flag)
   manifest_data = {
       "schema_version": 1,
       "dispatch_id": dispatch_id,
       "lightflow_name": lightflow_name,
       "max_concurrency": max(1, int(max_concurrency)),
       "resume_command": resume_command,
+      "env_note": resolved_env_note,
       "stages": [req.to_manifest_entry() for req in requests],
   }
   manifest_text = (
@@ -963,6 +994,8 @@ def write_dispatch_bundle(
       dispatch_id=dispatch_id,
       max_concurrency=max_concurrency,
       resume_command=resume_command,
+      explicit_state_dir=explicit_state_dir,
+      env_note=resolved_env_note,
   )
   if len(script_text.encode("utf-8")) > _MAX_RUNNER_SCRIPT_BYTES:
     raise cel_lite.EngineError(
@@ -1069,32 +1102,32 @@ def read_dispatch_receipts(
         RecursionError,
     ) as e:
       raise cel_lite.EngineError(
-          f"Corrupt JSON receipt for stage '{s_name}' at {result_path!r}: {e}."
-          " Fix or delete the file and re-run."
+          f"Corrupt JSON receipt for stage '{s_name}' ({e}) at"
+          f" {result_path!r}. Fix or delete the file and re-run."
       ) from e
     if not isinstance(data, dict):
       raise cel_lite.EngineError(
-          f"Receipt for stage '{s_name}' at {result_path!r} must be a JSON"
-          f" object, got {type(data).__name__}."
+          f"Receipt for stage '{s_name}' must be a JSON object, got"
+          f" {type(data).__name__} (at {result_path!r})."
       )
     rec_did = data.get("dispatch_id")
     if rec_did != dispatch_id:
       raise cel_lite.EngineError(
-          f"Receipt at {result_path!r} has dispatch_id={rec_did!r}, expected"
-          f" {dispatch_id!r}."
+          f"Receipt for stage '{s_name}' has dispatch_id={rec_did!r}, expected"
+          f" {dispatch_id!r} (at {result_path!r})."
       )
     rec_stage = data.get("stage_name")
     if rec_stage != s_name:
       raise cel_lite.EngineError(
-          f"Receipt at {result_path!r} has stage_name={rec_stage!r}, expected"
-          f" {s_name!r}."
+          f"Receipt has stage_name={rec_stage!r}, expected {s_name!r} (at"
+          f" {result_path!r})."
       )
     raw_status = data.get("status")
     status = raw_status.strip().upper() if isinstance(raw_status, str) else ""
     if status not in ("COMPLETED", "FAILED"):
       raise cel_lite.EngineError(
-          f"Receipt for stage '{s_name}' at {result_path!r} must have status"
-          f" 'COMPLETED' or 'FAILED', got {raw_status!r}."
+          f"Receipt for stage '{s_name}' must have status 'COMPLETED' or"
+          f" 'FAILED', got {raw_status!r} (at {result_path!r})."
       )
     raw_cids = data.get("conversation_ids") or ()
     cids = (
@@ -1152,6 +1185,163 @@ def list_ready_receipt_stages(
       if os.path.isfile(path) and not os.path.islink(path):
         ready.append(s_name)
   return ready
+
+
+def inspect_receipt_details(
+    dispatch_dir: str,
+    dispatch_id: str,
+    stage_names: Sequence[str],
+) -> dict[str, tuple[str, str, Optional[dict[str, Any]]]]:
+  """Safely inspects on-disk receipts, returning `(status, detail, output_dict)`.
+
+  One corrupt receipt never hides sibling receipts. `output_dict` is the
+  receipt's dict `output` (when present) so callers can redact secrets
+  originating
+  in a failed receipt's output alongside `passport.payload`.
+
+  Args:
+    dispatch_dir: Per-run dispatch directory.
+    dispatch_id: Batch ID (`dNNNN_<nonce>`).
+    stage_names: Stage names to inspect.
+
+  Returns:
+    Mapping from stage name to `(status_tag, raw_detail, raw_output_dict)`.
+  """
+  if not dispatch_id or not _DISPATCH_ID_RE.match(dispatch_id):
+    return {}
+  try:
+    if not _verify_private_dir_no_create(dispatch_dir):
+      return {}
+    batch_dir = batch_dir_for_dispatch(dispatch_dir, dispatch_id)
+    if not _verify_private_dir_no_create(batch_dir, reject_mode_mask=0o077):
+      return {}
+  except cel_lite.EngineError:
+    return {}
+  details: dict[str, tuple[str, str, Optional[dict[str, Any]]]] = {}
+  for s_name in stage_names:
+    if not _STAGE_NAME_RE.match(s_name):
+      continue
+    result_path = os.path.join(batch_dir, f"result_{s_name}.json")
+    if not os.path.lexists(result_path):
+      continue
+    try:
+      recs = read_dispatch_receipts(dispatch_dir, dispatch_id, [s_name])
+    except cel_lite.EngineError as e:
+      details[s_name] = ("CORRUPT", str(e), None)
+      continue
+    rec = recs.get(s_name)
+    if rec is None:
+      continue
+    rec_out = rec.output if isinstance(rec.output, dict) else None
+    if rec.status == "COMPLETED":
+      details[s_name] = ("COMPLETED", "", rec_out)
+    else:
+      details[s_name] = (
+          "FAILED",
+          rec.error or "external runner failed",
+          rec_out,
+      )
+  return details
+
+
+def inspect_receipt_statuses(
+    dispatch_dir: str,
+    dispatch_id: str,
+    stage_names: Sequence[str],
+) -> dict[str, tuple[str, str]]:
+  """Safely inspects on-disk receipt files without failing on corrupt JSON.
+
+  Each stage with a receipt entry on disk maps to `(status_tag, detail)` where
+  `status_tag` is `"COMPLETED"`, `"FAILED"`, or `"CORRUPT"`. One corrupt
+  receipt never hides sibling receipts.
+
+  Args:
+    dispatch_dir: Per-run dispatch directory.
+    dispatch_id: Batch ID (`dNNNN_<nonce>`).
+    stage_names: Stage names to inspect.
+
+  Returns:
+    Mapping from stage name to `(status_tag, raw_detail)`.
+  """
+  return {
+      s_name: (tag, detail)
+      for s_name, (tag, detail, _) in inspect_receipt_details(
+          dispatch_dir, dispatch_id, stage_names
+      ).items()
+  }
+
+
+def _format_ready_receipt_lines(
+    dispatch_id: str,
+    ready: Sequence[str],
+    receipt_statuses: Optional[dict[str, tuple[str, str]]],
+    resume_command: str,
+    *,
+    pending_siblings: Sequence[str] = (),
+) -> list[str]:
+  """Formats status lines and one-step tips for ready on-disk receipts."""
+  if not ready and not receipt_statuses:
+    return []
+  lines: list[str] = []
+  statuses = receipt_statuses or {}
+  ordered = list(ready) or list(statuses.keys())
+  if statuses:
+    rendered_items: list[str] = []
+    failed_stages: list[str] = []
+    corrupt_stages: list[str] = []
+    for s_name in ordered:
+      info = statuses.get(s_name)
+      if info is None:
+        rendered_items.append(s_name)
+        continue
+      tag, detail = info
+      if tag == "COMPLETED":
+        rendered_items.append(f"{s_name} [COMPLETED]")
+      elif tag == "FAILED":
+        failed_stages.append(s_name)
+        rendered_items.append(
+            f"{s_name} [FAILED: {detail}]" if detail else f"{s_name} [FAILED]"
+        )
+      else:
+        corrupt_stages.append(s_name)
+        rendered_items.append(
+            f"{s_name} [CORRUPT: {detail}]" if detail else f"{s_name} [CORRUPT]"
+        )
+    lines.append(
+        f"  Ready receipt(s) on disk for {dispatch_id}:"
+        f" {', '.join(rendered_items)} (run '{resume_command}' to ingest)."
+    )
+    for f_stage in failed_stages:
+      s_arg = shlex.quote(f_stage)
+      other_pending = [p for p in pending_siblings if p != f_stage]
+      if other_pending:
+        lines.append(
+            f"  Tip: once pending sibling(s) ({', '.join(other_pending)})"
+            f" finish, re-dispatch '{f_stage}' in one step:"
+            f" {resume_command} --stage={s_arg} --redispatch"
+            f" (or override directly: {resume_command} --stage={s_arg}"
+            " --payload='<JSON>')"
+        )
+      else:
+        lines.append(
+            f"  Tip: re-dispatch '{f_stage}' in one step:"
+            f" {resume_command} --stage={s_arg} --redispatch"
+            f" (or override directly: {resume_command} --stage={s_arg}"
+            " --payload='<JSON>')"
+        )
+    if corrupt_stages:
+      lines.append(
+          "  ⚠️ Corrupt receipt(s) on disk"
+          f" ({', '.join(corrupt_stages)}) will block 'resume'; fix or delete"
+          " the file, or submit manually via --stage=<stage>"
+          " --payload='<JSON>'."
+      )
+  else:
+    lines.append(
+        f"  Ready receipt(s) on disk for {dispatch_id}: {', '.join(ordered)}"
+        f" (run '{resume_command}' to ingest)."
+    )
+  return lines
 
 
 def _schema_payload_placeholder(schema_dict: dict[str, Any]) -> str:
@@ -1367,6 +1557,7 @@ def format_dispatch_handoff(
     *,
     resume_command: str,
     max_concurrency: int = 1,
+    explicit_state_dir: bool = False,
 ) -> str:
   """Renders the exit-6 CLI handoff banner for `subagent_action` stages."""
   stage_list = ", ".join(bundle.stage_names)
@@ -1408,7 +1599,10 @@ def format_dispatch_handoff(
           max_concurrency=max_concurrency,
       )
   )
-  env_note = active_env_note()
+  env_note = active_env_note(
+      explicit_state_dir=explicit_state_dir
+      or _has_state_dir_flag(resume_command)
+  )
   if env_note:
     lines.append("")
     lines.append(f"Note: {env_note} when running the resume command above.")
@@ -1423,6 +1617,8 @@ def format_status_dispatch_hint(
     *,
     resume_command: str,
     ready_override: Optional[Sequence[str]] = None,
+    receipt_statuses: Optional[dict[str, tuple[str, str]]] = None,
+    explicit_state_dir: bool = False,
 ) -> str:
   """OSS `status` handoff hint for pending `subagent_action` stages."""
   if not dispatch_id:
@@ -1438,12 +1634,14 @@ def format_status_dispatch_hint(
       if ready_override is not None
       else list_ready_receipt_stages(dispatch_dir, dispatch_id, stage_names)
   )
-  lines: list[str] = []
-  if ready:
-    lines.append(
-        f"  Ready receipt(s) on disk for {dispatch_id}: {', '.join(ready)}"
-        f" (run '{resume_command}' to ingest)."
-    )
+  pending_siblings = [s for s in stage_names if s not in set(ready)]
+  lines = _format_ready_receipt_lines(
+      dispatch_id,
+      ready,
+      receipt_statuses,
+      resume_command,
+      pending_siblings=pending_siblings,
+  )
   try:
     verified = _load_verified_bundle_manifest(dispatch_dir, dispatch_id)
   except cel_lite.EngineError:
@@ -1541,7 +1739,10 @@ def format_status_dispatch_hint(
     ])
   elif not bundle_files_present:
     lines.append(f"  Continue with: {resume_command}")
-  env_note = active_env_note()
+  env_note = active_env_note(
+      explicit_state_dir=explicit_state_dir
+      or _has_state_dir_flag(resume_command)
+  )
   if env_note:
     lines.append(f"  Note: {env_note} when running the resume command above.")
   return "\n".join(lines)

@@ -31,10 +31,12 @@ lightflow resume --log_id=my_run \
   --stage=approve --resolution=APPROVE --payload='{}'
 
 # 5. Resume after writing result_<stage>.json receipts (exit 6), submit one
-#    subagent_action stage manually, or report a subagent failure
+#    subagent_action stage manually, report failure, or re-dispatch a failed receipt in one step
+#    (pass --state_dir=<dir> on stateful verbs to relocate state; append --json to any verb for machine-readable JSON on stdout)
 lightflow resume --log_id=my_run
 lightflow resume --log_id=my_run --stage=<subagent_stage> --payload='{...}'
 lightflow resume --log_id=my_run --stage=<subagent_stage> --status=FAILED --error='reason'
+lightflow resume --log_id=my_run --stage=<subagent_stage> --redispatch
 ```
 
 ## Guardrail Rules for Agents
@@ -82,4 +84,8 @@ lightflow resume --log_id=my_run --stage=<subagent_stage> --status=FAILED --erro
     append-only `Passport` preserves completed stages so side effects are never
     duplicated. Fix the failing action and call `resume` (edits to the manifest
     or action files between checkpoints are logged as `PROGRAM_CHANGED` and
-    proceed cleanly).
+    proceed cleanly). For bounded `repeat_until` loops (expanded to
+    `<loop>__<i>__<inner>` stages plus collector `<loop>`), if a loop exhausts
+    `max_iterations` under `on_max_iterations: FAIL`, bump `max_iterations` (and
+    any `iteration_vars` lists) in the manifest and call `resume` to continue
+    from pass `N+1` without repeating completed passes.

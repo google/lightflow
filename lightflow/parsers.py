@@ -16,10 +16,39 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import re
 from typing import Any, Iterator, Optional
+
+
+_PROTO_VALUE_KEYS = frozenset({
+    "number_value",
+    "string_value",
+    "bool_value",
+    "null_value",
+    "struct_value",
+    "list_value",
+})
+
+
+def _is_proto_value_dict(val: Any) -> bool:
+  """Returns True when `val` matches a protobuf `Value` wrapper dict."""
+  return (
+      isinstance(val, dict)
+      and len(val) == 1
+      and next(iter(val)) in _PROTO_VALUE_KEYS
+  )
+
+
+def _is_proto_field_entry(entry: Any) -> bool:
+  """Returns True when `entry` matches a textproto `fields` entry dict."""
+  return (
+      isinstance(entry, dict)
+      and set(entry.keys()) == {"key", "value"}
+      and _is_proto_value_dict(entry["value"])
+  )
 
 
 def _unwrap_proto_struct_fields(raw: Any) -> Any:
@@ -28,18 +57,24 @@ def _unwrap_proto_struct_fields(raw: Any) -> Any:
     return raw
   if "fields" in raw and len(raw) == 1:
     fields_val = raw["fields"]
-    if isinstance(fields_val, list):
-      out = {}
-      for entry in fields_val:
-        if isinstance(entry, dict) and "key" in entry and "value" in entry:
-          out[str(entry["key"])] = _unwrap_proto_value(entry["value"])
-      return out
-    elif isinstance(fields_val, dict):
-      if "key" in fields_val and "value" in fields_val:
+    if (
+        isinstance(fields_val, list)
+        and fields_val
+        and all(_is_proto_field_entry(entry) for entry in fields_val)
+    ):
+      return {
+          str(entry["key"]): _unwrap_proto_value(entry["value"])
+          for entry in fields_val
+      }
+    if isinstance(fields_val, dict):
+      if _is_proto_field_entry(fields_val):
         return {
             str(fields_val["key"]): _unwrap_proto_value(fields_val["value"])
         }
-      return {str(k): _unwrap_proto_value(v) for k, v in fields_val.items()}
+      if fields_val and all(
+          _is_proto_value_dict(v) for v in fields_val.values()
+      ):
+        return {str(k): _unwrap_proto_value(v) for k, v in fields_val.items()}
   return {k: _unwrap_proto_struct_fields(v) for k, v in raw.items()}
 
 
@@ -67,7 +102,91 @@ def _unwrap_proto_value(val: Any) -> Any:
       if not isinstance(vals, list):
         vals = [vals]
       return [_unwrap_proto_value(x) for x in vals]
+    if isinstance(lv, dict) and not lv:
+      return []
   return _unwrap_proto_struct_fields(val)
+
+
+def _is_proto_list_value_dict(val: Any) -> bool:
+  """Returns True when `val` matches a textproto `ListValue` wrapper dict."""
+  if not isinstance(val, dict):
+    return False
+  if not val:
+    return True
+  if set(val.keys()) != {"values"}:
+    return False
+  vals = val["values"]
+  if isinstance(vals, list):
+    return all(_is_proto_value_dict(item) for item in vals)
+  return _is_proto_value_dict(vals)
+
+
+def _is_proto_list_entry(entry: Any) -> bool:
+  """Returns True when `entry` is a textproto `map<string, ListValue>` item."""
+  return (
+      isinstance(entry, dict)
+      and set(entry.keys()) == {"key", "value"}
+      and isinstance(entry["key"], str)
+      and _is_proto_list_value_dict(entry["value"])
+  )
+
+
+def _unwrap_proto_list_value(val: dict[str, Any]) -> list[Any]:
+  """Extracts a Python list from a textproto `ListValue` wrapper dict."""
+  if not val:
+    return []
+  vals = val["values"]
+  if not isinstance(vals, list):
+    vals = [vals]
+  return [_unwrap_proto_value(item) for item in vals]
+
+
+def unwrap_proto_list_map(raw: Any) -> dict[str, Any]:
+  """Normalizes `iteration_vars` from YAML/JSON dicts or textproto map entries.
+
+  Disambiguates textproto `iteration_vars { key: "..." value { values { ... } }
+  }` (single entry or repeated list) from YAML mappings that legitimately name
+  variables `"key"` and `"value"` (`key: [...]`, where `raw["key"]` is a list).
+
+  Args:
+    raw: Parsed `iteration_vars` object (dict, list of textproto map entries, or
+      None).
+
+  Returns:
+    Mapping from variable name to its raw value (list when valid).
+
+  Raises:
+    ValueError: If `raw` is neither a mapping nor valid textproto map entries.
+  """
+  if raw is None:
+    return {}
+  if isinstance(raw, dict):
+    if _is_proto_list_entry(raw):
+      return {raw["key"]: _unwrap_proto_list_value(raw["value"])}
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+      if isinstance(v, dict) and v and _is_proto_list_value_dict(v):
+        out[k] = _unwrap_proto_list_value(v)
+      else:
+        out[k] = v
+    return out
+  if isinstance(raw, list):
+    if not raw:
+      return {}
+    if all(_is_proto_list_entry(entry) for entry in raw):
+      out = {}
+      for entry in raw:
+        key = entry["key"]
+        if key in out:
+          raise ValueError(
+              f"Duplicate iteration_vars key '{key}' in repeat_until."
+          )
+        out[key] = _unwrap_proto_list_value(entry["value"])
+      return out
+  raise ValueError(
+      "repeat_until.iteration_vars must be a mapping of variable names to"
+      f" lists, got {type(raw).__name__}."
+  )
 
 
 _TOKEN_RE = re.compile(
@@ -241,7 +360,7 @@ def _strip_yaml_comment_outside_quotes(line: str) -> str:
     if escaped:
       escaped = False
       continue
-    if ch == "\\":
+    if ch == "\\" and in_double:
       escaped = True
       continue
     if ch == "'" and not in_double:
@@ -387,12 +506,172 @@ def _parse_yaml_scalar(val_str: str) -> Any:
 
 
 def _find_yaml_mapping_colon(s: str) -> int:
-  """Returns the index of a YAML mapping `:` separator in an unquoted item."""
+  """Returns the index of a YAML mapping `:` separator outside quotes."""
   n = len(s)
-  for i, ch in enumerate(s):
-    if ch == ":" and (i + 1 == n or s[i + 1] in (" ", "\t")):
+  i = 0
+  if n > 0 and s[0] in ('"', "'"):
+    quote = s[0]
+    i = 1
+    while i < n:
+      ch = s[i]
+      if quote == '"' and ch == "\\" and i + 1 < n:
+        i += 2
+        continue
+      if quote == "'" and ch == "'" and i + 1 < n and s[i + 1] == "'":
+        i += 2
+        continue
+      if ch == quote:
+        i += 1
+        break
+      i += 1
+  while i < n:
+    if s[i] == ":" and (i + 1 == n or s[i + 1] in (" ", "\t")):
       return i
+    i += 1
   return -1
+
+
+def _parse_yaml_mapping_key(raw_key: str) -> str:
+  """Decodes a YAML mapping key (unquoting `'...'` or `"..."` keys)."""
+  k = raw_key.strip()
+  if len(k) >= 2 and (
+      (k[0] == '"' and k[-1] == '"') or (k[0] == "'" and k[-1] == "'")
+  ):
+    return str(_parse_yaml_scalar(k))
+  return k
+
+
+_BLOCK_SCALAR_INDICATORS = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
+
+
+def _finalize_block_scalar(
+    raw_lines: list[tuple[int, str]],
+    indicator: str,
+    *,
+    has_trailing_newline: bool = True,
+) -> str:
+  """Converts captured raw lines of a YAML block scalar to a string.
+
+  Preserves leading/internal blank lines and relative indentation measured from
+  the first non-blank content line. Literal blocks (`|`, `|-`, `|+`) preserve
+  line breaks; folded blocks (`>`, `>-`, `>+`) fold adjacent unindented lines
+  with a single space while keeping paragraph breaks and more-indented lines
+  intact. `|+`/`>+` retain trailing blank lines; `|`/`|-`/`>`/`>-` strip
+  trailing newlines for consistency with existing stdlib-fallback expectations.
+
+  Args:
+    raw_lines: List of `(lineno, raw_line)` tuples inside the block scalar.
+    indicator: One of `|`, `|-`, `|+`, `>`, `>-`, `>+`.
+    has_trailing_newline: Whether the last captured content line ended with a
+      newline (False only at EOF with no trailing newline).
+
+  Returns:
+    The decoded block scalar string.
+
+  Raises:
+    ValueError: If a non-blank content line is indented less than the first
+      non-blank content line.
+  """
+  keep_trailing = indicator.endswith("+")
+  last_non_blank = -1
+  first_non_blank = -1
+  for i, (_, raw) in enumerate(raw_lines):
+    if raw.strip(" "):
+      if first_non_blank == -1:
+        first_non_blank = i
+      last_non_blank = i
+
+  if first_non_blank == -1:
+    return "\n" * len(raw_lines) if keep_trailing else ""
+
+  trailing_blanks = len(raw_lines) - 1 - last_non_blank
+  body_raw = raw_lines[first_non_blank : last_non_blank + 1]
+  base_indent = len(body_raw[0][1]) - len(body_raw[0][1].lstrip(" "))
+
+  dedented: list[str] = []
+  for lineno, raw in body_raw:
+    if not raw.strip(" "):
+      dedented.append("")
+      continue
+    line_indent = len(raw) - len(raw.lstrip(" "))
+    if line_indent < base_indent:
+      raise ValueError(
+          f"line {lineno}: inconsistent indentation inside block scalar"
+          f" (got {line_indent} spaces, expected at least {base_indent})"
+      )
+    dedented.append(raw[base_indent:])
+
+  if indicator.startswith(">"):
+    out: list[str] = []
+    prev_kind: Optional[str] = None
+    blank_run = 0
+    for line in dedented:
+      if not line:
+        blank_run += 1
+        continue
+      kind = "more" if line.startswith((" ", "\t")) else "normal"
+      if prev_kind is not None:
+        if blank_run > 0:
+          if prev_kind == "normal" and kind == "normal":
+            out.append("\n" * blank_run)
+          else:
+            out.append("\n" * (blank_run + 1))
+        elif prev_kind == "normal" and kind == "normal":
+          out.append(" ")
+        else:
+          out.append("\n")
+      out.append(line)
+      prev_kind = kind
+      blank_run = 0
+    text = ("\n" * first_non_blank) + "".join(out)
+  else:
+    text = ("\n" * first_non_blank) + "\n".join(dedented)
+
+  if keep_trailing:
+    extra = (1 if has_trailing_newline else 0) + trailing_blanks
+    return text + ("\n" * extra)
+  return text
+
+
+def _validate_block_scalar_indicator(lineno: int, rhs: str) -> Optional[str]:
+  """Returns `rhs` if it is a supported block indicator, or raises if invalid."""
+  if rhs in _BLOCK_SCALAR_INDICATORS:
+    return rhs
+  if rhs.startswith(("|", ">")):
+    raise ValueError(
+        f"line {lineno}: unsupported YAML block scalar indicator {rhs!r};"
+        " built-in parser supports only |, |-, |+, >, >-, >+"
+    )
+  return None
+
+
+def _detect_block_scalar_header(
+    lineno: int, indent: int, content: str
+) -> Optional[tuple[int, str]]:
+  """Returns `(parent_indent, indicator)` if `content` opens a block scalar."""
+  if content.startswith("- "):
+    item_raw = content[2:]
+    item_stripped = item_raw.strip()
+    ind = _validate_block_scalar_indicator(lineno, item_stripped)
+    if ind is not None:
+      return (indent, ind)
+    if not item_stripped.startswith(("{", "[")):
+      colon_idx = _find_yaml_mapping_colon(item_stripped)
+      if colon_idx >= 0:
+        rhs = item_stripped[colon_idx + 1 :].strip()
+        ind = _validate_block_scalar_indicator(lineno, rhs)
+        if ind is not None:
+          key_indent = indent + 2 + (len(item_raw) - len(item_raw.lstrip(" ")))
+          return (key_indent, ind)
+    return None
+  if not content.startswith(("{", "[")):
+    colon_idx = _find_yaml_mapping_colon(content)
+    if colon_idx >= 0:
+      rhs = content[colon_idx + 1 :].strip()
+      ind = _validate_block_scalar_indicator(lineno, rhs)
+      if ind is not None:
+        return (indent, ind)
+  return None
 
 
 def _parse_simple_yaml(text: str) -> dict[str, Any]:
@@ -400,11 +679,11 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
 
   PyYAML (`yaml.safe_load`) is the supported parser. This fallback covers the
   subset used by Lightflow manifests: nested mappings, block lists, quoted and
-  plain scalars, `#` comments, `|`/`>` block scalars and JSON-style flow
-  collections. Known gaps: blank lines inside block scalars are dropped and
-  relative indentation inside them is not preserved. Anything else
-  (anchors/aliases, tags, YAML-style flow mappings, multi-document streams,
-  multi-line plain scalars) raises rather than being guessed at.
+  plain scalars, `#` comments, `|`/`|-`/`|+`/`>`/`>-`/`>+` block scalars (with
+  blank lines and relative indentation preserved), and JSON-style flow
+  collections. Anything else (anchors/aliases, tags, YAML-style flow mappings,
+  multi-document streams, multi-line plain scalars) raises rather than being
+  guessed at.
 
   Args:
     text: The YAML document.
@@ -417,19 +696,49 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
       is not a mapping at the top level.
   """
   lines: list[tuple[int, str]] = []
+  block_scalars: dict[int, str] = {}
   doc_starts = 0
   doc_ended = False
   block_scalar_indent: Optional[int] = None
+  block_base_indent: Optional[int] = None
+  block_header_idx: int = -1
+  block_indicator: str = ""
+  block_buf: list[tuple[int, str]] = []
+
+  def _flush_block(*, at_eof: bool = False) -> None:
+    nonlocal block_scalar_indent, block_base_indent, block_header_idx
+    nonlocal block_indicator, block_buf
+    if block_scalar_indent is not None:
+      has_nl = (not at_eof) or text.endswith(("\n", "\r"))
+      block_scalars[block_header_idx] = _finalize_block_scalar(
+          block_buf, block_indicator, has_trailing_newline=has_nl
+      )
+      block_scalar_indent = None
+      block_base_indent = None
+      block_header_idx = -1
+      block_indicator = ""
+      block_buf = []
+
   for lineno, raw in enumerate(text.splitlines(), start=1):
     if block_scalar_indent is not None:
-      raw_stripped = raw.strip()
-      if not raw_stripped:
+      if not raw.strip(" "):
+        block_buf.append((lineno, raw))
         continue
       raw_indent = len(raw) - len(raw.lstrip(" "))
       if raw_indent > block_scalar_indent:
-        lines.append((raw_indent, raw_stripped))
-        continue
-      block_scalar_indent = None
+        if (
+            block_base_indent is not None
+            and raw_indent < block_base_indent
+            and raw[raw_indent] == "#"
+        ):
+          _flush_block()
+        else:
+          if block_base_indent is None:
+            block_base_indent = raw_indent
+          block_buf.append((lineno, raw))
+          continue
+      else:
+        _flush_block()
 
     stripped_comment = _strip_yaml_comment_outside_quotes(raw)
     content = stripped_comment.strip()
@@ -452,28 +761,22 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
       doc_ended = True
       continue
     indent = len(stripped_comment) - len(stripped_comment.lstrip(" "))
-    if ":" in content:
-      _, _, rhs = content.partition(":")
-      if rhs.strip() in (">-", ">", "|-", "|"):
-        block_scalar_indent = indent
+    block_header = _detect_block_scalar_header(lineno, indent, content)
+    if block_header is not None:
+      block_scalar_indent, block_indicator = block_header
+      block_base_indent = None
+      block_header_idx = len(lines)
+      block_buf = []
     lines.append((indent, content))
+  _flush_block(at_eof=True)
 
   idx = 0
   n = len(lines)
 
-  def parse_block_scalar(parent_indent: int, indicator: str) -> str:
-    nonlocal idx
-    block_lines: list[str] = []
-    while idx < n and lines[idx][0] > parent_indent:
-      block_lines.append(lines[idx][1])
-      idx += 1
-    joiner = " " if indicator.startswith(">") else "\n"
-    return joiner.join(block_lines).strip()
-
-  def parse_value(parent_indent: int, raw_val: str) -> Any:
+  def parse_value(header_idx: int, parent_indent: int, raw_val: str) -> Any:
+    if header_idx in block_scalars:
+      return block_scalars[header_idx]
     vs = raw_val.strip()
-    if vs in (">-", ">", "|-", "|"):
-      return parse_block_scalar(parent_indent, vs)
     if vs:
       return _parse_yaml_scalar(vs)
     return parse_node(parent_indent + 1, allow_same_indent_list=True)
@@ -486,43 +789,55 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
     if first_indent < min_indent and not (
         allow_same_indent_list
         and first_indent == min_indent - 1
-        and first_content.startswith("- ")
+        and (first_content == "-" or first_content.startswith("- "))
     ):
       return None
 
-    if first_content.startswith("- "):
+    if first_content == "-" or first_content.startswith("- "):
       arr = []
       while (
           idx < n
           and lines[idx][0] == first_indent
-          and lines[idx][1].startswith("- ")
+          and (lines[idx][1] == "-" or lines[idx][1].startswith("- "))
       ):
-        item_str = lines[idx][1][2:].strip()
+        line_idx = idx
+        item_str = (
+            lines[idx][1][2:].strip() if lines[idx][1].startswith("- ") else ""
+        )
         idx += 1
-        if not item_str:
+        if line_idx in block_scalars and item_str in _BLOCK_SCALAR_INDICATORS:
+          arr.append(block_scalars[line_idx])
+        elif not item_str:
           arr.append(parse_node(first_indent + 1))
         elif (
-            not item_str.startswith(('"', "'", "{", "["))
+            not item_str.startswith(("{", "["))
             and (colon_idx := _find_yaml_mapping_colon(item_str)) >= 0
         ):
           k = item_str[:colon_idx]
           v = item_str[colon_idx + 1 :]
           item_dict: dict[str, Any] = {}
-          item_dict[k.strip()] = parse_value(first_indent, v)
+          item_dict[_parse_yaml_mapping_key(k)] = parse_value(
+              line_idx, first_indent, v
+          )
           while (
               idx < n
               and lines[idx][0] > first_indent
               and not lines[idx][1].startswith("- ")
           ):
+            sub_idx = idx
             sub_indent, sub_line = lines[idx]
-            sk, sep, sv = sub_line.partition(":")
-            if not sep:
+            sub_colon = _find_yaml_mapping_colon(sub_line)
+            if sub_colon < 0:
               raise ValueError(
                   f"expected 'key: value', got {sub_line!r} (multi-line"
                   " plain scalars are not supported by the built-in parser)"
               )
+            sk = sub_line[:sub_colon]
+            sv = sub_line[sub_colon + 1 :]
             idx += 1
-            item_dict[sk.strip()] = parse_value(sub_indent, sv)
+            item_dict[_parse_yaml_mapping_key(sk)] = parse_value(
+                sub_idx, sub_indent, sv
+            )
           arr.append(item_dict)
         else:
           arr.append(_parse_yaml_scalar(item_str))
@@ -534,16 +849,19 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
         and lines[idx][0] == first_indent
         and not lines[idx][1].startswith("- ")
     ):
+      line_idx = idx
       _, content = lines[idx]
-      k, sep, v = content.partition(":")
-      if not sep:
+      colon_idx = _find_yaml_mapping_colon(content)
+      if colon_idx < 0:
         raise ValueError(
             f"expected 'key: value', got {content!r} (multi-line plain"
             " scalars are not supported by the built-in parser)"
         )
+      k = content[:colon_idx]
+      v = content[colon_idx + 1 :]
       idx += 1
-      key = k.strip()
-      obj[key] = parse_value(first_indent, v)
+      key = _parse_yaml_mapping_key(k)
+      obj[key] = parse_value(line_idx, first_indent, v)
     return obj
 
   res = parse_node(0)
@@ -709,105 +1027,193 @@ def _json_equal(a: Any, b: Any) -> bool:
   return a == b
 
 
-def _validate_json_schema_stdlib(
-    instance: Any, schema_dict: dict[str, Any], path: str = ""
+_MAX_COLLECTED_SCHEMA_ERRORS = 50
+_MAX_DISPLAYED_SCHEMA_ERRORS = 10
+
+
+def _collect_json_schema_stdlib_errors(
+    instance: Any,
+    schema_dict: dict[str, Any],
+    path: str,
+    errors: list[str],
 ) -> None:
-  """Stdlib fallback validator for JSON Schema when `jsonschema` is absent."""
+  """Collects JSON Schema validation errors in stdlib fallback mode."""
+  cap = _MAX_COLLECTED_SCHEMA_ERRORS + 1
+
+  def _add_err(msg: str) -> bool:
+    if len(errors) < cap:
+      errors.append(msg)
+    return len(errors) >= cap
+
+  if len(errors) >= cap:
+    return
   if not path:
     _check_json_schema_stdlib(schema_dict)
   loc = f" at '{path}'" if path else ""
   expected_type = schema_dict.get("type")
   if isinstance(expected_type, str):
     if not _matches_json_type(instance, expected_type):
-      raise ValueError(
-          f"Expected {expected_type}{loc}, got {type(instance).__name__}"
-      )
+      _add_err(f"Expected {expected_type}{loc}, got {type(instance).__name__}")
+      return
   elif isinstance(expected_type, list):
     if not any(_matches_json_type(instance, t) for t in expected_type):
-      raise ValueError(
+      _add_err(
           f"Expected one of {expected_type!r}{loc}, got"
           f" {type(instance).__name__}"
       )
+      return
   if "const" in schema_dict and not _json_equal(instance, schema_dict["const"]):
-    raise ValueError(
+    if _add_err(
         f"Expected const {schema_dict['const']!r}{loc}, got {instance!r}"
-    )
+    ):
+      return
   if "enum" in schema_dict and isinstance(schema_dict["enum"], list):
     if not any(_json_equal(instance, opt) for opt in schema_dict["enum"]):
-      raise ValueError(
-          f"{instance!r} is not one of {schema_dict['enum']!r}{loc}"
-      )
+      if _add_err(f"{instance!r} is not one of {schema_dict['enum']!r}{loc}"):
+        return
   if isinstance(instance, (int, float)) and not isinstance(instance, bool):
     if "minimum" in schema_dict and instance < schema_dict["minimum"]:
-      raise ValueError(
+      if _add_err(
           f"{instance!r} is less than minimum {schema_dict['minimum']!r}{loc}"
-      )
+      ):
+        return
     if "maximum" in schema_dict and instance > schema_dict["maximum"]:
-      raise ValueError(
+      if _add_err(
           f"{instance!r} is greater than maximum"
           f" {schema_dict['maximum']!r}{loc}"
-      )
+      ):
+        return
   if isinstance(instance, str):
     if "minLength" in schema_dict and len(instance) < schema_dict["minLength"]:
-      raise ValueError(
+      if _add_err(
           f"String length {len(instance)} is less than minLength"
           f" {schema_dict['minLength']}{loc}"
-      )
+      ):
+        return
     if "maxLength" in schema_dict and len(instance) > schema_dict["maxLength"]:
-      raise ValueError(
+      if _add_err(
           f"String length {len(instance)} is greater than maxLength"
           f" {schema_dict['maxLength']}{loc}"
-      )
+      ):
+        return
   if isinstance(instance, dict):
     for req_key in schema_dict.get("required", []):
+      if len(errors) >= cap:
+        return
       if req_key not in instance:
-        raise ValueError(f"'{req_key}' is a required property{loc}")
+        if _add_err(f"'{req_key}' is a required property{loc}"):
+          return
     props = schema_dict.get("properties")
     prop_keys = set(props.keys()) if isinstance(props, dict) else set()
     if isinstance(props, dict):
       for prop_key, prop_schema in props.items():
+        if len(errors) >= cap:
+          return
         if prop_key in instance and isinstance(prop_schema, dict):
           sub_path = f"{path}.{prop_key}" if path else prop_key
-          _validate_json_schema_stdlib(
-              instance[prop_key], prop_schema, sub_path
+          _collect_json_schema_stdlib_errors(
+              instance[prop_key], prop_schema, sub_path, errors
           )
     addl = schema_dict.get("additionalProperties", True)
     if isinstance(addl, bool) and not addl:
       extra = sorted(set(instance.keys()) - prop_keys)
       if extra:
-        raise ValueError(
+        if _add_err(
             f"Additional properties are not allowed ({extra!r} were"
             f" unexpected){loc}"
-        )
+        ):
+          return
     elif isinstance(addl, dict):
-      for k in set(instance.keys()) - prop_keys:
+      for k in sorted(set(instance.keys()) - prop_keys):
+        if len(errors) >= cap:
+          return
         sub_path = f"{path}.{k}" if path else k
-        _validate_json_schema_stdlib(instance[k], addl, sub_path)
+        _collect_json_schema_stdlib_errors(instance[k], addl, sub_path, errors)
   elif isinstance(instance, list):
     if "minItems" in schema_dict and len(instance) < schema_dict["minItems"]:
-      raise ValueError(
+      if _add_err(
           f"Array length {len(instance)} is less than minItems"
           f" {schema_dict['minItems']}{loc}"
-      )
+      ):
+        return
     if "maxItems" in schema_dict and len(instance) > schema_dict["maxItems"]:
-      raise ValueError(
+      if _add_err(
           f"Array length {len(instance)} is greater than maxItems"
           f" {schema_dict['maxItems']}{loc}"
-      )
+      ):
+        return
     items_schema = schema_dict.get("items")
     if isinstance(items_schema, dict):
       for idx, item in enumerate(instance):
+        if len(errors) >= cap:
+          return
         sub_path = f"{path}[{idx}]" if path else f"[{idx}]"
-        _validate_json_schema_stdlib(item, items_schema, sub_path)
+        _collect_json_schema_stdlib_errors(item, items_schema, sub_path, errors)
+
+
+def _validate_json_schema_stdlib(
+    instance: Any, schema_dict: dict[str, Any], path: str = ""
+) -> None:
+  """Stdlib fallback validator for JSON Schema when `jsonschema` is absent."""
+  raw_errors: list[str] = []
+  _collect_json_schema_stdlib_errors(instance, schema_dict, path, raw_errors)
+  if not raw_errors:
+    return
+  truncated = len(raw_errors) > _MAX_COLLECTED_SCHEMA_ERRORS
+  errors = raw_errors[:_MAX_COLLECTED_SCHEMA_ERRORS]
+  if len(errors) == 1 and not truncated:
+    raise ValueError(errors[0])
+  formatted = [f"- {msg}" for msg in errors[:_MAX_DISPLAYED_SCHEMA_ERRORS]]
+  if len(errors) > _MAX_DISPLAYED_SCHEMA_ERRORS or truncated:
+    extra = len(errors) - _MAX_DISPLAYED_SCHEMA_ERRORS
+    suffix = "+" if truncated else ""
+    formatted.append(f"- ... ({extra}{suffix} more error(s))")
+  count_label = f"{len(errors)}+" if truncated else str(len(errors))
+  raise ValueError(
+      f"{count_label} JSON schema validation errors:\n" + "\n".join(formatted)
+  )
+
+
+def _schema_error_sort_key(err: Any) -> tuple[Any, str]:
+  """Deterministic sort key preserving numeric order for array indices."""
+  path_key = tuple(
+      (0, p) if isinstance(p, int) else (1, str(p)) for p in err.absolute_path
+  )
+  return (path_key, err.message)
 
 
 def validate_json_schema(instance: Any, schema_dict: dict[str, Any]) -> None:
   """Validates an instance against a JSON schema dictionary."""
   try:
     import jsonschema as _js  # pylint: disable=g-import-not-at-top
-
-    _js.validate(instance=instance, schema=schema_dict)
-    return
   except ImportError:
-    pass
-  _validate_json_schema_stdlib(instance, schema_dict)
+    _validate_json_schema_stdlib(instance, schema_dict)
+    return
+  _js.Draft7Validator.check_schema(schema_dict)
+  validator = _js.Draft7Validator(schema_dict)
+  raw_errors = list(
+      itertools.islice(
+          validator.iter_errors(instance), _MAX_COLLECTED_SCHEMA_ERRORS + 1
+      )
+  )
+  if not raw_errors:
+    return
+  truncated = len(raw_errors) > _MAX_COLLECTED_SCHEMA_ERRORS
+  errors = sorted(
+      raw_errors[:_MAX_COLLECTED_SCHEMA_ERRORS], key=_schema_error_sort_key
+  )
+  if len(errors) == 1 and not truncated:
+    raise ValueError(str(errors[0])) from errors[0]
+  formatted: list[str] = []
+  for err in errors[:_MAX_DISPLAYED_SCHEMA_ERRORS]:
+    path = ".".join(str(p) for p in err.absolute_path)
+    loc = f" at '{path}'" if path else ""
+    formatted.append(f"- {err.message}{loc}")
+  if len(errors) > _MAX_DISPLAYED_SCHEMA_ERRORS or truncated:
+    extra = len(errors) - _MAX_DISPLAYED_SCHEMA_ERRORS
+    suffix = "+" if truncated else ""
+    formatted.append(f"- ... ({extra}{suffix} more error(s))")
+  count_label = f"{len(errors)}+" if truncated else str(len(errors))
+  raise ValueError(
+      f"{count_label} JSON schema validation errors:\n" + "\n".join(formatted)
+  ) from errors[0]

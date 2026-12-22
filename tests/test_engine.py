@@ -42,11 +42,15 @@ if _OSS_ROOT not in sys.path:
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
+  from ..lightflow import cel_lite
   from ..lightflow import engine
+  from ..lightflow import expander
   from ..lightflow import schema
   from ..lightflow import subagent_runner_template
 except (ImportError, ValueError):
+  from lightflow import cel_lite  # pyrefly: ignore[missing-import]
   from lightflow import engine  # pyrefly: ignore[missing-import]
+  from lightflow import expander  # pyrefly: ignore[missing-import]
   from lightflow import schema  # pyrefly: ignore[missing-import]
   from lightflow import subagent_runner_template  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
@@ -5618,6 +5622,1544 @@ stages:
             engine.parse_expression("payload.outputs.get('prep', {}).field")
         )
     )
+
+  def test_templates_desugaring_bare_ids_and_yaml_schema(self):
+    # 1. Template scanning, emoji safety, $$ escape, JSON container formatting.
+    self.assertEqual(
+        engine.evaluate_cel(
+            engine.template_to_cel(
+                "🤖 Cost $14.2M $${raw} ${payload.items} ${payload.meta}"
+            ),
+            {"items": [1, "b"], "meta": {"b": 2, "a": 1}},
+        ),
+        '🤖 Cost $14.2M ${raw} [1,"b"] {"a":1,"b":2}',
+    )
+    self.assertEqual(
+        engine.evaluate_cel(
+            engine.template_to_cel("${'''don't && stop'''}"), {}
+        ),
+        "don't && stop",
+    )
+    self.assertEqual(
+        engine.evaluate_cel(
+            engine.template_to_cel('''${"""it"s || !ok"""}'''), {}
+        ),
+        'it"s || !ok',
+    )
+    self.assertEqual(
+        engine.evaluate_cel(
+            engine.template_to_cel("${'''it's ? a : b'''}"), {}
+        ),
+        "it's ? a : b",
+    )
+    self.assertEqual(
+        engine.evaluate_cel(engine.template_to_cel("${'''it's ~ ok'''}"), {}),
+        "it's ~ ok",
+    )
+    for bad_tpl in (
+        "Unclosed ${payload.a",
+        "Empty ${}",
+        "Tuple ${payload.a, payload.b}",
+        "Arity ${string(payload.a, payload.b)}",
+    ):
+      with self.assertRaises(SyntaxError):
+        engine.template_to_cel(bad_tpl)
+
+    # 2. YAML parsing (both PyYAML and stdlib fallback) with Markdown block
+    # scalars + all 4 *_template fields.
+    yaml_doc = """
+name: tpl_oss_wf
+strict_expressions: true
+secret_keys: [api_key]
+actions:
+  - id: tick
+    python_import: pkg.tick
+stages:
+  - name: poll
+    polling_policy:
+      condition: "payload.outputs.poll.ready == true"
+      waiting_instructions_template: |
+        Waiting on ${payload.outputs.poll.url}
+
+        Check status:
+          - CI dashboard
+      poll_tick_action:
+        action_id: tick
+  - name: review
+    run_after: [poll]
+    subagent_action:
+      role_template: "Reviewer (${payload.env})"
+      prompt_template: |
+        # Security Audit
+
+        Target: ${payload.outputs.poll.url} (budget $14.2M, $${literal})
+
+        ```python
+        def check():
+            return True
+        ```
+  - name: gate
+    run_after: [review]
+    operator_action:
+      instructions_template: "Approve ${payload.outputs.review.verdict}"
+"""
+    wf_pyyaml = schema.parse_lightflow_text(yaml_doc)
+    with mock.patch.object(schema, "yaml", None):
+      wf_stdlib = schema.parse_lightflow_text(yaml_doc)
+    for label, wf in (("pyyaml", wf_pyyaml), ("stdlib", wf_stdlib)):
+      with self.subTest(parser=label):
+        eng = engine.LightflowEngine(wf)
+        self.assertEqual(eng.compile(), ["poll", "review", "gate"])
+        sa = wf.stages[1].subagent_action
+        assert sa is not None
+        self.assertIn("\n\nTarget:", sa.prompt_template)
+        self.assertIn("    return True", sa.prompt_template)
+        self.assertEqual(
+            sa.to_dict()["role_template"], "Reviewer (${payload.env})"
+        )
+        op_act = wf.stages[2].operator_action
+        assert op_act is not None
+        self.assertNotIn("instructions", op_act.to_dict())
+        self.assertEqual(
+            op_act.to_dict()["instructions_template"],
+            "Approve ${payload.outputs.review.verdict}",
+        )
+
+    # 3. Compile-time bare identifier check & mutual exclusion.
+    with self.assertRaisesRegex(
+        engine.EngineError, r"undefined identifier\(s\) \['Approve'\]"
+    ):
+      engine.LightflowEngine(
+          schema.Lightflow(
+              name="bad_bare",
+              stages=[
+                  schema.Stage(
+                      name="g",
+                      operator_action=schema.OperatorAction(
+                          instructions="Approve"
+                      ),
+                  )
+              ],
+          )
+      ).compile()
+
+    with self.assertRaisesRegex(engine.EngineError, "cannot set both 'prompt'"):
+      engine.LightflowEngine(
+          schema.Lightflow(
+              name="both_prompt",
+              stages=[
+                  schema.Stage(
+                      name="s",
+                      subagent_action=schema.SubagentAction(
+                          prompt="'a'", prompt_template="b"
+                      ),
+                  )
+              ],
+          )
+      ).compile()
+
+    with self.assertRaisesRegex(engine.EngineError, "secret_keys"):
+      engine.LightflowEngine(
+          schema.Lightflow(
+              name="sec_role",
+              secret_keys=["api_key"],
+              stages=[
+                  schema.Stage(
+                      name="s",
+                      subagent_action=schema.SubagentAction(
+                          prompt_template="Audit",
+                          role_template="Role ${payload.api_key}",
+                      ),
+                  )
+              ],
+          )
+      ).compile()
+
+  def test_stage_status_builtins_and_dry_run_output_oss(self):
+    # 1. YAML (PyYAML + stdlib fallback) and textproto parsing of
+    # dry_run_output, including empty {} HasField parity and validation.
+    yaml_doc = """
+name: oss_cl2_dro
+strict_expressions: true
+actions:
+  step: actions.step
+  tick: actions.tick
+stages:
+  - name: s1
+    python_action:
+      action_id: step
+      dry_run_output:
+        count: 3.0
+        tags: [a, b]
+  - name: s_empty
+    run_after: [s1]
+    python_action:
+      action_id: step
+      dry_run_output: {}
+  - name: poll_s
+    run_after: [s_empty]
+    polling_policy:
+      condition: "payload.outputs.poll_s.ready == true && succeeded('s1')"
+      interval_seconds: 1
+      timeout_seconds: 10
+      poll_tick_action:
+        action_id: tick
+        dry_run_output:
+          ready: true
+"""
+    wf_y = schema.parse_lightflow_text(yaml_doc)
+    with mock.patch.object(schema, "yaml", None):
+      wf_fb = schema.parse_lightflow_text(yaml_doc)
+    for label, wf in (("pyyaml", wf_y), ("stdlib", wf_fb)):
+      with self.subTest(parser=label):
+        self.assertEqual(
+            engine.LightflowEngine(wf).compile(), ["s1", "s_empty", "poll_s"]
+        )
+        pa1 = wf.stages[0].python_action
+        assert pa1 is not None
+        self.assertTrue(pa1.HasField("dry_run_output"))
+        self.assertEqual(
+            engine.dry_run_output_dict(pa1), {"count": 3, "tags": ["a", "b"]}
+        )
+        pa_empty = wf.stages[1].python_action
+        assert pa_empty is not None
+        self.assertTrue(pa_empty.HasField("dry_run_output"))
+        self.assertEqual(engine.dry_run_output_dict(pa_empty), {})
+        self.assertEqual(pa_empty.to_dict()["dry_run_output"], {})
+        pp_act = wf.stages[2].polling_policy
+        assert pp_act is not None and pp_act.poll_tick_action is not None
+        self.assertEqual(
+            engine.dry_run_output_dict(pp_act.poll_tick_action), {"ready": True}
+        )
+
+    tp_doc = """
+name: "tp_dro"
+actions { id: "step" python_import: "actions.step" }
+stages {
+  name: "s1"
+  python_action {
+    action_id: "step"
+    dry_run_output {
+      fields { key: "n" value { number_value: 2 } }
+    }
+  }
+}
+"""
+    wf_tp = schema.parse_lightflow_text(tp_doc, fmt="textproto")
+    assert wf_tp.stages[0].python_action is not None
+    self.assertEqual(
+        engine.dry_run_output_dict(wf_tp.stages[0].python_action), {"n": 2}
+    )
+
+    # Non-dict dry_run_output rejected by schema; rollback_action & reserved
+    # 'outputs' rejected by compile().
+    with self.assertRaisesRegex(ValueError, "dry_run_output must be a mapping"):
+      schema.parse_lightflow_text(
+          "name: bad\nactions:\n  s: a.s\nstages:\n  - name: a\n"
+          "    python_action:\n      action_id: s\n      dry_run_output: 123\n"
+      )
+    with self.assertRaisesRegex(
+        engine.EngineError, "rollback_action cannot set dry_run_output"
+    ):
+      engine.LightflowEngine(
+          schema.Lightflow(
+              name="rb_dro",
+              actions=[schema.ActionDefinition(id="s", python_import="a.s")],
+              stages=[
+                  schema.Stage(
+                      name="a",
+                      python_action=schema.PythonAction(action_id="s"),
+                      rollback_action=schema.PythonAction(
+                          action_id="s", dry_run_output={}
+                      ),
+                  )
+              ],
+          )
+      ).compile()
+    with self.assertRaisesRegex(engine.EngineError, "reserved key 'outputs'"):
+      engine.LightflowEngine(
+          schema.Lightflow(
+              name="out_dro",
+              actions=[schema.ActionDefinition(id="s", python_import="a.s")],
+              stages=[
+                  schema.Stage(
+                      name="a",
+                      python_action=schema.PythonAction(
+                          action_id="s", dry_run_output={"outputs": {}}
+                      ),
+                  )
+              ],
+          )
+      ).compile()
+
+    # 2. stage_status/succeeded/skipped/failed compile validation & runtime
+    # across ALL_DONE join, REJECTED -> FAILED, POLL_YIELD -> PENDING, and
+    # SafeCelEvaluator.context isolation.
+    with self.assertRaisesRegex(engine.EngineError, "cannot check its own"):
+      engine.LightflowEngine(
+          schema.Lightflow(
+              name="self_st",
+              actions=[schema.ActionDefinition(id="s", python_import="a.s")],
+              stages=[
+                  schema.Stage(
+                      name="a",
+                      post_condition="succeeded('a')",
+                      python_action=schema.PythonAction(action_id="s"),
+                  )
+              ],
+          )
+      ).compile()
+
+    ev = engine.SafeCelEvaluator(
+        {"payload": {}, "true": True, "false": False, "null": None},
+        strict=True,
+        stage_statuses={"a": "COMPLETED"},
+    )
+    self.assertNotIn("stage_status", ev.context)
+    self.assertTrue(
+        engine.evaluate_cel(
+            "succeeded('a')", {}, stage_statuses={"a": "COMPLETED"}
+        )
+    )
+    st_poll_yield = schema.Stamp(
+        stage_name="p",
+        status=schema.StampStatus.FAILED,
+        reason=schema.StampReason.POLL_YIELD,
+    )
+    self.assertEqual(
+        engine.cel_stage_status_from_stamp(st_poll_yield), "PENDING"
+    )
+    st_rej = schema.Stamp(
+        stage_name="g",
+        status=schema.StampStatus.FAILED,
+        reason=schema.StampReason.REJECTED,
+    )
+    self.assertEqual(engine.cel_stage_status_from_stamp(st_rej), "FAILED")
+
+    wf_rt = schema.Lightflow(
+        name="oss_st_rt",
+        strict_expressions=True,
+        actions=[
+            schema.ActionDefinition(id="ok", python_import="a.ok"),
+            schema.ActionDefinition(id="boom", python_import="a.boom"),
+        ],
+        stages=[
+            schema.Stage(
+                name="ok_s",
+                python_action=schema.PythonAction(action_id="ok"),
+            ),
+            schema.Stage(
+                name="skip_s",
+                run_if="false",
+                python_action=schema.PythonAction(action_id="ok"),
+            ),
+            schema.Stage(
+                name="fail_s",
+                python_action=schema.PythonAction(action_id="boom"),
+            ),
+            schema.Stage(
+                name="join_s",
+                run_after=["ok_s", "skip_s", "fail_s"],
+                trigger_rule=schema.TriggerRule.ALL_DONE,
+                run_if=(
+                    "succeeded('ok_s') && skipped('skip_s') && failed('fail_s')"
+                ),
+                post_condition="stage_status('fail_s') == 'FAILED'",
+                python_action=schema.PythonAction(action_id="ok"),
+            ),
+        ],
+    )
+    eng_rt = engine.LightflowEngine(wf_rt)
+    pp_rt = schema.Passport()
+    with (
+        mock.patch.object(
+            eng_rt,
+            "_resolve_action_callable",
+            side_effect=lambda aid: (
+                (lambda p: (_ for _ in ()).throw(RuntimeError("boom")))
+                if aid == "boom"
+                else (lambda p: ({"v": 1}, "ok"))
+            ),
+        ),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+      eng_rt.execute(pp_rt)
+    self.assertEqual(pp_rt.stamps[-1].stage_name, "join_s")
+    self.assertEqual(pp_rt.stamps[-1].status, schema.StampStatus.COMPLETED)
+
+    # 3. Blind-review High #1 regression: YAML/JSON dicts containing a literal
+    # "fields" key must NOT be corrupted by _unwrap_proto_struct_fields.
+    fields_yaml = """
+name: fields_key_preservation
+actions:
+  step: actions.step
+stages:
+  - name: s_list
+    python_action:
+      action_id: step
+      dry_run_output:
+        fields: [id, name]
+  - name: s_nested
+    python_action:
+      action_id: step
+      dry_run_output:
+        schema:
+          fields: [id, name]
+  - name: s_map
+    python_action:
+      action_id: step
+      dry_run_output:
+        fields:
+          id: 1
+          name: alice
+  - name: s_empty_fields
+    python_action:
+      action_id: step
+      dry_run_output:
+        fields: []
+"""
+    for use_fallback in (False, True):
+      ctx = (
+          mock.patch.object(schema, "yaml", None)
+          if use_fallback
+          else contextlib.nullcontext()
+      )
+      with ctx:
+        wf_f = schema.parse_lightflow_text(fields_yaml)
+      assert wf_f.stages[0].python_action is not None
+      assert wf_f.stages[1].python_action is not None
+      assert wf_f.stages[2].python_action is not None
+      assert wf_f.stages[3].python_action is not None
+      self.assertEqual(
+          engine.dry_run_output_dict(wf_f.stages[0].python_action),
+          {"fields": ["id", "name"]},
+      )
+      self.assertEqual(
+          engine.dry_run_output_dict(wf_f.stages[1].python_action),
+          {"schema": {"fields": ["id", "name"]}},
+      )
+      self.assertEqual(
+          engine.dry_run_output_dict(wf_f.stages[2].python_action),
+          {"fields": {"id": 1, "name": "alice"}},
+      )
+      self.assertEqual(
+          engine.dry_run_output_dict(wf_f.stages[3].python_action),
+          {"fields": []},
+      )
+    # Protobuf textproto Struct with empty list_value still unwraps cleanly.
+    tp_empty_lv = """
+name: "tp_empty_lv"
+actions { id: "step" python_import: "actions.step" }
+stages {
+  name: "s1"
+  python_action {
+    action_id: "step"
+    dry_run_output {
+      fields { key: "items" value { list_value {} } }
+      fields { key: "meta" value { struct_value {} } }
+    }
+  }
+}
+"""
+    wf_lv = schema.parse_lightflow_text(tp_empty_lv, fmt="textproto")
+    assert wf_lv.stages[0].python_action is not None
+    self.assertEqual(
+        engine.dry_run_output_dict(wf_lv.stages[0].python_action),
+        {"items": [], "meta": {}},
+    )
+
+  def test_subagent_redispatch_preserves_repair_budget_and_cli_state_dir(self):
+    pp = schema.Passport()
+    d1 = engine.add_stamp(
+        pp,
+        "rev",
+        schema.StampStatus.PENDING,
+        "Dispatched (dispatch_id=d0001_aaaaaaaaaaaa).",
+        reason=schema.StampReason.SUBAGENT_DISPATCH,
+    )
+    d1.dispatch_id = "d0001_aaaaaaaaaaaa"
+    engine.add_stamp(
+        pp,
+        "rev",
+        schema.StampStatus.PENDING,
+        "Repair 1/2 queued.",
+        reason=schema.StampReason.SUBAGENT_REPAIR,
+    )
+    d2 = engine.add_stamp(
+        pp,
+        "rev",
+        schema.StampStatus.PENDING,
+        "Dispatched (repair 1/2, dispatch_id=d0002_bbbbbbbbbbbb).",
+        reason=schema.StampReason.SUBAGENT_DISPATCH,
+    )
+    d2.dispatch_id = "d0002_bbbbbbbbbbbb"
+    engine.add_stamp(pp, "rev", schema.StampStatus.FAILED, "timeout")
+    engine.add_stamp(
+        pp,
+        "rev",
+        schema.StampStatus.PENDING,
+        "Re-dispatched by tester via --redispatch (previous status: Failed).",
+        reason=schema.StampReason.REARMED,
+    )
+    self.assertEqual(engine.subagent_repair_attempts_used(pp, "rev"), 1)
+    d3 = engine.add_stamp(
+        pp,
+        "rev",
+        schema.StampStatus.PENDING,
+        "Dispatched (dispatch_id=d0003_cccccccccccc).",
+        reason=schema.StampReason.SUBAGENT_DISPATCH,
+    )
+    d3.dispatch_id = "d0003_cccccccccccc"
+    engine.add_stamp(pp, "rev", schema.StampStatus.FAILED, "timeout 2")
+    engine.add_stamp(
+        pp,
+        "rev",
+        schema.StampStatus.PENDING,
+        "Re-dispatched by tester via --redispatch (previous status: Failed).",
+        reason=schema.StampReason.REARMED,
+    )
+    self.assertEqual(engine.subagent_repair_attempts_used(pp, "rev"), 1)
+    engine.add_stamp(
+        pp,
+        "rev",
+        schema.StampStatus.PENDING,
+        "Re-armed for retry by tester (previous status: Failed).",
+        reason=schema.StampReason.REARMED,
+    )
+    self.assertEqual(engine.subagent_repair_attempts_used(pp, "rev"), 0)
+
+    wf = schema.Lightflow(
+        name="inproc_redispatch_budget",
+        stages=[
+            schema.Stage(
+                name="rev",
+                subagent_action=schema.SubagentAction(
+                    prompt="'Check'",
+                    json_schema=(
+                        '{"type": "object", "required": ["ok"], "properties":'
+                        ' {"ok": {"type": "boolean"}}}'
+                    ),
+                    max_repairs=1,
+                ),
+            )
+        ],
+    )
+    calls = {"n": 0}
+
+    def _bad_exec(req):
+      del req
+      calls["n"] += 1
+      return {"wrong": True}
+
+    eng = engine.LightflowEngine(wf, log_id="r1", subagent_executor=_bad_exec)
+    eng.cli_state_dir = "/tmp/my state dir"
+    gate_cmd = eng.build_resume_command(
+        "g", schema.OperatorAction(instructions="'Ok?'")
+    )
+    self.assertIn("--state_dir=", gate_cmd)
+    self.assertIn("my state dir", gate_cmd)
+
+    pp2 = schema.Passport()
+    engine.add_stamp(
+        pp2,
+        "rev",
+        schema.StampStatus.PENDING,
+        "Dispatched (dispatch_id=d0001_aaaaaaaaaaaa).",
+        reason=schema.StampReason.SUBAGENT_DISPATCH,
+    )
+    engine.add_stamp(
+        pp2,
+        "rev",
+        schema.StampStatus.PENDING,
+        "Repair 1/1 queued.",
+        reason=schema.StampReason.SUBAGENT_REPAIR,
+    )
+    engine.add_stamp(
+        pp2,
+        "rev",
+        schema.StampStatus.PENDING,
+        "Dispatched (repair 1/1, dispatch_id=d0002_bbbbbbbbbbbb).",
+        reason=schema.StampReason.SUBAGENT_DISPATCH,
+    )
+    engine.add_stamp(pp2, "rev", schema.StampStatus.FAILED, "transient crash")
+    engine.add_stamp(
+        pp2,
+        "rev",
+        schema.StampStatus.PENDING,
+        "Re-dispatched by tester via --redispatch (previous status: Failed).",
+        reason=schema.StampReason.REARMED,
+    )
+    with contextlib.redirect_stdout(io.StringIO()):
+      eng.execute(pp2)
+    self.assertEqual(calls["n"], 1)
+    self.assertEqual(pp2.stamps[-1].status, schema.StampStatus.FAILED)
+    self.assertTrue(engine.is_subagent_repair_exhausted_stamp(pp2.stamps[-1]))
+
+    # Pure in-process repair followed by transient failure persists
+    # SUBAGENT_REPAIR so --redispatch only grants the remaining budget.
+    wf_ip2 = schema.Lightflow(
+        name="inproc_two_repairs",
+        stages=[
+            schema.Stage(
+                name="rev",
+                subagent_action=schema.SubagentAction(
+                    prompt="'Check'",
+                    json_schema=(
+                        '{"type": "object", "required": ["ok"], "properties":'
+                        ' {"ok": {"type": "boolean"}}}'
+                    ),
+                    max_repairs=2,
+                ),
+            )
+        ],
+    )
+    seq_calls = {"n": 0}
+
+    def _flaky_exec(req):
+      del req
+      seq_calls["n"] += 1
+      if seq_calls["n"] == 1:
+        return {"bad": 1}
+      if seq_calls["n"] == 2:
+        raise RuntimeError("transient blip")
+      return {"still_bad": seq_calls["n"]}
+
+    eng_ip2 = engine.LightflowEngine(wf_ip2, subagent_executor=_flaky_exec)
+    pp_ip2 = schema.Passport()
+    with contextlib.redirect_stdout(io.StringIO()):
+      eng_ip2.execute(pp_ip2)
+    self.assertEqual(seq_calls["n"], 2)
+    engine.add_stamp(
+        pp_ip2,
+        "rev",
+        schema.StampStatus.PENDING,
+        "Re-dispatched by tester via --redispatch (previous status: Failed).",
+        reason=schema.StampReason.REARMED,
+    )
+    self.assertEqual(engine.subagent_repair_attempts_used(pp_ip2, "rev"), 1)
+    with contextlib.redirect_stdout(io.StringIO()):
+      eng_ip2.execute(pp_ip2)
+    self.assertEqual(seq_calls["n"], 4)
+    self.assertTrue(
+        engine.is_subagent_repair_exhausted_stamp(pp_ip2.stamps[-1])
+    )
+
+    # 2-cycle consecutive in-process repair + transient failure never resets
+    # budget across [PENDING(exec), SUBAGENT_REPAIR, FAILED].
+    seq_2c = {"n": 0}
+
+    def _two_cycle_exec(req):
+      del req
+      seq_2c["n"] += 1
+      if seq_2c["n"] in (1, 3):
+        return {"bad": seq_2c["n"]}
+      if seq_2c["n"] in (2, 4):
+        raise RuntimeError(f"transient {seq_2c['n']}")
+      return {"still_bad": seq_2c["n"]}
+
+    eng_2c = engine.LightflowEngine(wf_ip2, subagent_executor=_two_cycle_exec)
+    pp_2c = schema.Passport()
+    with contextlib.redirect_stdout(io.StringIO()):
+      eng_2c.execute(pp_2c)
+    engine.add_stamp(
+        pp_2c,
+        "rev",
+        schema.StampStatus.PENDING,
+        "Re-dispatched by tester via --redispatch (previous status: Failed).",
+        reason=schema.StampReason.REARMED,
+    )
+    self.assertEqual(engine.subagent_repair_attempts_used(pp_2c, "rev"), 1)
+    with contextlib.redirect_stdout(io.StringIO()):
+      eng_2c.execute(pp_2c)
+    engine.add_stamp(
+        pp_2c,
+        "rev",
+        schema.StampStatus.PENDING,
+        "Re-dispatched by tester via --redispatch (previous status: Failed).",
+        reason=schema.StampReason.REARMED,
+    )
+    self.assertEqual(engine.subagent_repair_attempts_used(pp_2c, "rev"), 2)
+    with contextlib.redirect_stdout(io.StringIO()):
+      eng_2c.execute(pp_2c)
+    self.assertEqual(seq_2c["n"], 5)
+    self.assertTrue(engine.is_subagent_repair_exhausted_stamp(pp_2c.stamps[-1]))
+
+  def test_validate_json_schema_multi_error_aggregation_and_max_repairs(
+      self,
+  ) -> None:
+    schema_dict = {
+        "type": "object",
+        "required": ["risk_level", "summary", "findings"],
+        "additionalProperties": False,
+        "properties": {
+            "risk_level": {"type": "string", "enum": ["LOW", "MEDIUM", "HIGH"]},
+            "summary": {"type": "string", "minLength": 5},
+            "findings": {"type": "array", "items": {"type": "string"}},
+        },
+    }
+    bad_obj = {
+        "risk_level": "EXTREME",
+        "summary": "hi",
+        "extra_key": 1,
+    }
+    # Test both installed jsonschema path and zero-dep stdlib fallback.
+    for force_stdlib in (False, True):
+      with self.subTest(force_stdlib=force_stdlib):
+        patch_ctx = (
+            mock.patch.dict(sys.modules, {"jsonschema": None})
+            if force_stdlib
+            else contextlib.nullcontext()
+        )
+        with patch_ctx:
+          # Single error preserves direct message (no multi-error wrapper).
+          with self.assertRaises(ValueError) as single_cm:
+            schema.validate_json_schema(
+                {"risk_level": "LOW", "summary": "ok", "findings": []},
+                schema_dict,
+            )
+          self.assertNotIn(
+              "JSON schema validation errors:", str(single_cm.exception)
+          )
+
+          # Multiple errors are all aggregated in one deterministic string.
+          with self.assertRaises(ValueError) as multi_cm:
+            schema.validate_json_schema(bad_obj, schema_dict)
+          multi_msg = str(multi_cm.exception)
+          self.assertIn("4 JSON schema validation errors:", multi_msg)
+          self.assertIn("findings", multi_msg)
+          self.assertIn("extra_key", multi_msg)
+          self.assertIn("risk_level", multi_msg)
+          self.assertIn("summary", multi_msg)
+
+          # Cap at 10 displayed errors + overflow notice, exact 50 vs 51+,
+          # and numeric ordering for array indices (2 before 10).
+          many_req = [f"k{i:02d}" for i in range(15)]
+          with self.assertRaises(ValueError) as cap_cm:
+            schema.validate_json_schema(
+                {}, {"type": "object", "required": many_req}
+            )
+          self.assertIn(
+              "15 JSON schema validation errors:", str(cap_cm.exception)
+          )
+          self.assertIn("5 more error(s)", str(cap_cm.exception))
+
+          exact_50 = [f"k{i:02d}" for i in range(50)]
+          with self.assertRaises(ValueError) as exact_cm:
+            schema.validate_json_schema(
+                {}, {"type": "object", "required": exact_50}
+            )
+          self.assertIn(
+              "50 JSON schema validation errors:", str(exact_cm.exception)
+          )
+          self.assertNotIn("50+", str(exact_cm.exception))
+          self.assertIn("(40 more error(s))", str(exact_cm.exception))
+
+          over_50 = [f"k{i:02d}" for i in range(50)]
+          with self.assertRaises(ValueError) as over_cm:
+            schema.validate_json_schema(
+                {"unexpected_extra": 1},
+                {
+                    "type": "object",
+                    "required": over_50,
+                    "additionalProperties": False,
+                },
+            )
+          self.assertIn(
+              "50+ JSON schema validation errors:", str(over_cm.exception)
+          )
+          self.assertIn("(40+ more error(s))", str(over_cm.exception))
+
+          arr_bad: list[Any] = [0] * 12
+          arr_bad[2] = "bad2"
+          arr_bad[10] = "bad10"
+          with self.assertRaises(ValueError) as arr_cm:
+            schema.validate_json_schema(
+                arr_bad, {"type": "array", "items": {"type": "integer"}}
+            )
+          arr_msg = str(arr_cm.exception)
+          self.assertLess(arr_msg.index("2"), arr_msg.index("10"))
+
+    # End-to-end max_repairs delivers all schema errors at once and redacts
+    # secret values echoed inside invalid fields.
+    wf = schema.Lightflow(
+        name="multi_err_repair_oss",
+        secret_keys=["api_token"],
+        stages=[
+            schema.Stage(
+                name="review",
+                subagent_action=schema.SubagentAction(
+                    prompt="'Review'",
+                    json_schema=json.dumps(schema_dict),
+                    max_repairs=1,
+                ),
+            )
+        ],
+    )
+    seen_prompts: list[str] = []
+
+    def _exec(req):
+      seen_prompts.append(req.prompt)
+      if len(seen_prompts) == 1:
+        return {"risk_level": "BAD-SECRET-OSS", "summary": "no"}
+      return {
+          "risk_level": "LOW",
+          "summary": "All clean now",
+          "findings": [],
+      }
+
+    eng = engine.LightflowEngine(wf, subagent_executor=_exec)
+    pp = schema.Passport()
+    engine.set_payload(pp.payload, {"api_token": "SECRET-OSS"})
+    with contextlib.redirect_stdout(io.StringIO()):
+      eng.execute(pp)
+    self.assertEqual(len(seen_prompts), 2)
+    self.assertIn("3 JSON schema validation errors:", seen_prompts[1])
+    self.assertIn("findings", seen_prompts[1])
+    self.assertIn("summary", seen_prompts[1])
+    self.assertNotIn("SECRET-OSS", seen_prompts[1])
+    self.assertIn("<redacted>", seen_prompts[1])
+    self.assertEqual(pp.stamps[-1].status, schema.StampStatus.COMPLETED)
+
+  def test_unparse_cel_and_expand_loops_oss(self) -> None:
+    # 1. unparse_cel round-trips CEL syntax without Python leaks.
+    payload = {"a": True, "b": False, "n": 3, "items": ["x"]}
+    for expr in (
+        "payload.a && !payload.b",
+        "!(payload.n == 4)",
+        "0 <= payload.n < 5",
+        "'x' in payload.items && 'y' not in payload.items",
+        "(payload.b ? 1 : 2) + (payload.a ? 3 : 4)",
+        "null == null && true != false",
+        "-5 + payload.n",
+    ):
+      tree = cel_lite.parse_expression(expr)
+      assert tree is not None
+      unparsed = cel_lite.unparse_cel(tree)
+      self.assertNotIn("True", unparsed)
+      self.assertNotIn("False", unparsed)
+      self.assertNotIn("~", unparsed)
+      self.assertEqual(
+          cel_lite.evaluate_cel(unparsed, payload, strict=True),
+          cel_lite.evaluate_cel(expr, payload, strict=True),
+      )
+
+    # 2. All 5 payload.outputs.<inner> forms + outer isolation + typed kwargs.
+    wf = schema.Lightflow.from_dict({
+        "name": "oss_loop_expand",
+        "strict_expressions": True,
+        "actions": [{"id": "fn", "python_import": "m.fn"}],
+        "stages": [
+            {"name": "outer", "python_action": {"action_id": "fn"}},
+            {
+                "name": "lp",
+                "run_after": ["outer"],
+                "repeat_until": {
+                    "max_iterations": 2,
+                    "until": (
+                        "payload.outputs.s1.ok == true &&"
+                        " payload.outputs['s1'].ok == true &&"
+                        " payload.outputs.get('s1', {}).get('ok', false) &&"
+                        " payload.outputs.has('s1') &&"
+                        " 's1' in payload.outputs &&"
+                        " payload.outputs.outer.s1 == 1"
+                    ),
+                    "iteration_vars": {
+                        "samples": [32, 64],
+                        "tag": ["v1", "v2"],
+                    },
+                    "stages": [
+                        {
+                            "name": "s1",
+                            "python_action": {
+                                "action_id": "fn",
+                                "static_kwargs": {
+                                    "n": "${loop.vars.samples}",
+                                    "lbl": "${loop.vars.tag}_${loop.is_last}",
+                                },
+                            },
+                        },
+                        {
+                            "name": "s2",
+                            "run_after": ["s1"],
+                            "subagent_action": {
+                                "toolset": "READ_ONLY",
+                                "prompt_template": (
+                                    "Cost: $$${loop.index} $${raw} "
+                                    "${loop.is_first ? 'first' :"
+                                    " loop.prev['s1'].msg}"
+                                ),
+                            },
+                        },
+                    ],
+                },
+            },
+        ],
+    })
+    expanded, meta = expander.expand_loops(wf)
+    self.assertTrue(meta.has_loops)
+    spec = meta.get_collector("lp")
+    assert spec is not None
+    u1 = spec.until_for_iteration(1)
+    self.assertIn("payload.outputs.lp__1__s1", u1)
+    self.assertIn("payload.outputs['lp__1__s1']", u1)
+    self.assertIn("payload.outputs.get('lp__1__s1'", u1)
+    self.assertIn("payload.outputs.has('lp__1__s1')", u1)
+    self.assertIn("'lp__1__s1' in payload.outputs", u1)
+    # Outer stage attribute named `s1` must NOT be mangled.
+    self.assertIn("payload.outputs.outer.s1", u1)
+
+    by_name = {s.name: s for s in expanded.stages}
+    s1_1_act = by_name["lp__1__s1"].python_action
+    s1_2_act = by_name["lp__2__s1"].python_action
+    assert s1_1_act is not None and s1_2_act is not None
+    sk1 = engine.static_kwargs_dict(s1_1_act)
+    self.assertEqual(sk1, {"n": 32, "lbl": "v1_false"})
+    self.assertIs(type(sk1["n"]), int)
+    sk2 = engine.static_kwargs_dict(s1_2_act)
+    self.assertEqual(sk2, {"n": 64, "lbl": "v2_true"})
+
+    s2_2_sub = by_name["lp__2__s2"].subagent_action
+    assert s2_2_sub is not None
+    pt2 = s2_2_sub.prompt_template
+    self.assertEqual(
+        cel_lite.evaluate_cel(
+            cel_lite.template_to_cel(pt2),
+            {"outputs": {"lp__1__s1": {"msg": "hi"}}},
+            strict=True,
+        ),
+        "Cost: $2 ${raw} hi",
+    )
+
+    # 3. Runtime payload.* / loop.prev.* inside static_kwargs rejected.
+    wf_bad_sk = schema.Lightflow.from_dict({
+        "name": "bad_sk",
+        "stages": [{
+            "name": "lp",
+            "repeat_until": {
+                "max_iterations": 2,
+                "until": "payload.outputs.a.ok == true",
+                "stages": [{
+                    "name": "a",
+                    "python_action": {
+                        "action_id": "fn",
+                        "static_kwargs": {"x": "${payload.secret}"},
+                    },
+                }],
+            },
+        }],
+    })
+    with self.assertRaisesRegex(engine.EngineError, "runtime 'payload"):
+      expander.expand_loops(wf_bad_sk)
+
+    # 4. Hardening: `__` rejected on loop/inner names; outer `run_after` on
+    #    internal loop stage rejected; raw `$$` in static_kwargs preserved;
+    #    BinOp + `.get(...)` fold cleanly on iter 1.
+    for bad_wf, err_pat in (
+        (
+            {
+                "name": "bad_ld",
+                "stages": [{
+                    "name": "my__loop",
+                    "repeat_until": {
+                        "max_iterations": 2,
+                        "until": "true",
+                        "stages": [
+                            {"name": "a", "python_action": {"action_id": "fn"}}
+                        ],
+                    },
+                }],
+            },
+            "cannot contain '__'",
+        ),
+        (
+            {
+                "name": "bad_id",
+                "stages": [{
+                    "name": "lp",
+                    "repeat_until": {
+                        "max_iterations": 2,
+                        "until": "true",
+                        "stages": [{
+                            "name": "s__1",
+                            "python_action": {"action_id": "fn"},
+                        }],
+                    },
+                }],
+            },
+            "cannot contain '__'",
+        ),
+        (
+            {
+                "name": "bad_hijack",
+                "stages": [
+                    {
+                        "name": "lp",
+                        "repeat_until": {
+                            "max_iterations": 2,
+                            "until": "true",
+                            "stages": [{
+                                "name": "a",
+                                "python_action": {"action_id": "fn"},
+                            }],
+                        },
+                    },
+                    {
+                        "name": "hijack",
+                        "run_after": ["lp__1__a"],
+                        "python_action": {"action_id": "fn"},
+                    },
+                ],
+            },
+            "cannot declare run_after on internal expanded",
+        ),
+    ):
+      with self.assertRaisesRegex(engine.EngineError, err_pat):
+        expander.expand_loops(schema.Lightflow.from_dict(bad_wf))
+
+    wf_ok = schema.Lightflow.from_dict({
+        "name": "hardening_ok",
+        "stages": [
+            {"name": "outer__legacy", "python_action": {"action_id": "fn"}},
+            {
+                "name": "lp",
+                "run_after": ["outer__legacy"],
+                "repeat_until": {
+                    "max_iterations": 2,
+                    "until": "payload.outputs.a.ok == true",
+                    "stages": [{
+                        "name": "a",
+                        "run_if": (
+                            "(loop.index - 1) > 0 && loop.prev.a.x > 0"
+                            " || !has(loop.prev.a.get('y'))"
+                        ),
+                        "python_action": {
+                            "action_id": "fn",
+                            "static_kwargs": {
+                                "raw_pw": "pa$$word123",
+                                "tpl": "pass-${loop.index}",
+                            },
+                        },
+                    }],
+                },
+            },
+        ],
+    })
+    exp_ok, _ = expander.expand_loops(wf_ok)
+    ok_by_name = {s.name: s for s in exp_ok.stages}
+    ok_act = ok_by_name["lp__1__a"].python_action
+    assert ok_act is not None
+    self.assertEqual(
+        engine.static_kwargs_dict(ok_act),
+        {"raw_pw": "pa$$word123", "tpl": "pass-1"},
+    )
+    self.assertTrue(
+        cel_lite.evaluate_cel(ok_by_name["lp__1__a"].run_if, {}, strict=True)
+    )
+
+    wf_i2 = schema.Lightflow.from_dict({
+        "name": "iter2_all_done_wf",
+        "actions": [{"id": "fn", "python_import": "mod.fn"}],
+        "stages": [{
+            "name": "lp",
+            "repeat_until": {
+                "max_iterations": 2,
+                "until": "payload.done == true",
+                "stages": [
+                    {"name": "work", "python_action": {"action_id": "fn"}},
+                    {
+                        "name": "cleanup",
+                        "run_after": ["work"],
+                        "trigger_rule": "ALL_DONE",
+                        "python_action": {"action_id": "fn"},
+                    },
+                ],
+            },
+        }],
+    })
+    exp_i2, _ = expander.expand_loops(wf_i2)
+    i2_by_name = {s.name: s for s in exp_i2.stages}
+    cleanup_i2_run_if = i2_by_name["lp__2__cleanup"].run_if
+    self.assertIn("succeeded('lp__2__work')", cleanup_i2_run_if)
+    self.assertTrue(
+        cel_lite.evaluate_cel(
+            cleanup_i2_run_if,
+            {"done": True},
+            strict=True,
+            stage_statuses={
+                "lp__1__work": "COMPLETED",
+                "lp__1__cleanup": "COMPLETED",
+                "lp__2__work": "COMPLETED",
+            },
+        )
+    )
+    self.assertFalse(
+        cel_lite.evaluate_cel(
+            cleanup_i2_run_if,
+            {"done": True},
+            strict=True,
+            stage_statuses={
+                "lp__1__work": "COMPLETED",
+                "lp__1__cleanup": "COMPLETED",
+                "lp__2__work": "SKIPPED",
+            },
+        )
+    )
+
+  def test_cl2_repeat_until_runtime_semantics(self) -> None:
+    calls: list[tuple[str, int, str]] = []
+
+    def act_outer(p):
+      del p
+      return {"shared": "outer_val"}, "outer"
+
+    def act_step(p, pass_idx=0, focus=""):
+      del p
+      calls.append(("step", pass_idx, focus))
+      return {
+          "done": pass_idx >= 2,
+          "note": f"p{pass_idx}_{focus}",
+          "shared": f"loop_{pass_idx}",
+      }, f"step {pass_idx}"
+
+    def act_fix(p, pass_idx=0):
+      del p
+      calls.append(("fix", pass_idx, ""))
+      return {"fixed": True}, f"fix {pass_idx}"
+
+    def act_after(p):
+      lp = p["outputs"]["harden"]
+      return {
+          "iters": lp["iterations_run"],
+          "conv": lp["converged"],
+          "last_fix": lp["last"]["fix"],
+          "hist_len": len(lp["history"]),
+          "top_shared": p.get("shared"),
+      }, "after"
+
+    action_map = {
+        "outer": act_outer,
+        "step": act_step,
+        "fix": act_fix,
+        "after": act_after,
+    }
+
+    wf = schema.Lightflow.from_dict({
+        "name": "oss_loop_runtime",
+        "actions": [
+            {"id": aid, "python_import": f"mods.{aid}"} for aid in action_map
+        ],
+        "stages": [
+            {"name": "outer", "python_action": {"action_id": "outer"}},
+            {
+                "name": "harden",
+                "run_after": ["outer"],
+                "post_condition": (
+                    "payload.outputs.harden.converged == true &&"
+                    " payload.outputs.harden.iterations_run == 2"
+                ),
+                "repeat_until": {
+                    "max_iterations": 4,
+                    "until": "payload.outputs.step.done == true",
+                    "include_history": True,
+                    "iteration_vars": {"focus": ["sec", "conc", "edge", "fin"]},
+                    "stages": [
+                        {
+                            "name": "step",
+                            "python_action": {
+                                "action_id": "step",
+                                "static_kwargs": {
+                                    "pass_idx": "${loop.index}",
+                                    "focus": "${loop.vars.focus}",
+                                },
+                            },
+                        },
+                        {
+                            "name": "fix",
+                            "run_after": ["step"],
+                            "run_if": "payload.outputs.step.done == false",
+                            "python_action": {
+                                "action_id": "fix",
+                                "static_kwargs": {"pass_idx": "${loop.index}"},
+                            },
+                        },
+                    ],
+                },
+            },
+            {
+                "name": "after",
+                "run_after": ["harden"],
+                "python_action": {"action_id": "after"},
+            },
+        ],
+    })
+    eng = engine.LightflowEngine(wf)
+    self.assertEqual(eng.compile(), eng.compile())
+    pp = schema.Passport()
+    with (
+        mock.patch.object(
+            eng, "_resolve_action_callable", side_effect=action_map.__getitem__
+        ),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+      eng.execute(pp)
+    self.assertEqual(
+        calls, [("step", 1, "sec"), ("fix", 1, ""), ("step", 2, "conc")]
+    )
+    pd = engine.payload_to_dict(pp.payload)
+    self.assertEqual(pd["shared"], "outer_val")
+    self.assertEqual(
+        pd["outputs"]["after"],
+        {
+            "iters": 2,
+            "conv": True,
+            "last_fix": None,
+            "hist_len": 2,
+            "top_shared": "outer_val",
+        },
+    )
+
+    # Strict-bool until failure blocks iter 2 before running & redacts secrets.
+    calls.clear()
+    wf_nb = schema.Lightflow.from_dict({
+        "name": "oss_nonbool_until",
+        "secret_keys": ["note"],
+        "actions": [{"id": "step", "python_import": "mods.step"}],
+        "stages": [{
+            "name": "lp",
+            "repeat_until": {
+                "max_iterations": 3,
+                "until": "payload.outputs.step.note",
+                "stages": [{
+                    "name": "step",
+                    "python_action": {
+                        "action_id": "step",
+                        "static_kwargs": {
+                            "pass_idx": "${loop.index}",
+                            "focus": "TOPSECRET",
+                        },
+                    },
+                }],
+            },
+        }],
+    })
+    eng_nb = engine.LightflowEngine(wf_nb)
+    pp_nb = schema.Passport()
+    with (
+        mock.patch.object(
+            eng_nb, "_resolve_action_callable", return_value=act_step
+        ),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+      eng_nb.execute(pp_nb)
+    self.assertEqual(calls, [("step", 1, "TOPSECRET")])
+    st_nb = {s.stage_name: s for s in pp_nb.stamps}
+    self.assertEqual(st_nb["lp__2__step"].status, schema.StampStatus.FAILED)
+    self.assertIn("must evaluate to a boolean", st_nb["lp__2__step"].message)
+    self.assertNotIn("TOPSECRET", st_nb["lp__2__step"].message)
+
+    # on_max_iterations: FAIL with iterations_run == 0 fails cleanly.
+    wf_z = schema.Lightflow.from_dict({
+        "name": "oss_zero_iters",
+        "actions": [{"id": "step", "python_import": "mods.step"}],
+        "stages": [{
+            "name": "lp",
+            "repeat_until": {
+                "max_iterations": 2,
+                "until": "payload.outputs.step.done == true",
+                "on_max_iterations": "FAIL",
+                "stages": [{
+                    "name": "step",
+                    "run_if": "false",
+                    "python_action": {"action_id": "step"},
+                }],
+            },
+        }],
+    })
+    eng_z = engine.LightflowEngine(wf_z)
+    pp_z = schema.Passport()
+    with contextlib.redirect_stdout(io.StringIO()):
+      eng_z.execute(pp_z)
+    st_z = {s.stage_name: s for s in pp_z.stamps}
+    self.assertEqual(st_z["lp"].status, schema.StampStatus.FAILED)
+    self.assertIn("all inner stages in iteration 1", st_z["lp"].message)
+
+    # Parallel mode + inner subagent_action + inner polling_policy isolation.
+    wf_par = schema.Lightflow.from_dict({
+        "name": "oss_par_loop",
+        "max_concurrency": 2,
+        "strict_expressions": True,
+        "actions": [{"id": "tick", "python_import": "mods.tick"}],
+        "stages": [{
+            "name": "lp",
+            "repeat_until": {
+                "max_iterations": 2,
+                "until": "payload.outputs.rev.done == true",
+                "stages": [
+                    {
+                        "name": "rev",
+                        "subagent_action": {
+                            "prompt_template": "Check pass ${loop.index}",
+                        },
+                    },
+                    {
+                        "name": "wait",
+                        "run_after": ["rev"],
+                        "polling_policy": {
+                            "condition": "payload.outputs.wait.ready == true",
+                            "interval_seconds": 1,
+                            "poll_tick_action": {"action_id": "tick"},
+                        },
+                    },
+                ],
+            },
+        }],
+    })
+    eng_par = engine.LightflowEngine(
+        wf_par,
+        subagent_executor=lambda req: {
+            "done": req.stage_name.startswith("lp__2__")
+        },
+    )
+    pp_par = schema.Passport()
+    with (
+        mock.patch.object(
+            eng_par,
+            "_resolve_action_callable",
+            return_value=lambda p: ({"ready": True}, "ok"),
+        ),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+      eng_par.execute(pp_par)
+    pd_par = engine.payload_to_dict(pp_par.payload)
+    self.assertEqual(pd_par["outputs"]["lp"]["iterations_run"], 2)
+    self.assertTrue(pd_par["outputs"]["lp"]["converged"])
+
+    # M1 + H3 + M4: Multi-loop direct execute() fail-fast, completed-loop bump
+    # guard, and compile rollback on invalid re-compile.
+    wf_two = schema.Lightflow.from_dict({
+        "name": "oss_two_loops",
+        "actions": [{"id": "a", "python_import": "mods.a"}],
+        "stages": [
+            {
+                "name": "lp1",
+                "repeat_until": {
+                    "max_iterations": 2,
+                    "until": "payload.outputs.w.ok == true",
+                    "stages": [
+                        {"name": "w", "python_action": {"action_id": "a"}}
+                    ],
+                },
+            },
+            {
+                "name": "lp2",
+                "repeat_until": {
+                    "max_iterations": 2,
+                    "until": "payload.outputs.w.ok == true",
+                    "stages": [
+                        {"name": "w", "python_action": {"action_id": "a"}}
+                    ],
+                },
+            },
+        ],
+    })
+    eng_two = engine.LightflowEngine(wf_two)
+    eng_two.compile()
+    pp_two = schema.Passport()
+    engine.add_stamp(pp_two, "lp2__3__w", schema.StampStatus.COMPLETED)
+    engine.add_stamp(pp_two, "lp1__²__w", schema.StampStatus.COMPLETED)
+    with self.assertRaisesRegex(engine.EngineError, "Loop 'lp2'"):
+      eng_two.execute(pp_two)
+    self.assertFalse(any(s.stage_name == "lp1" for s in pp_two.stamps))
+
+    pp_cmp = schema.Passport()
+    engine.add_stamp(pp_cmp, "lp1__1__w", schema.StampStatus.COMPLETED)
+    engine.add_stamp(pp_cmp, "lp1", schema.StampStatus.COMPLETED)
+    with self.assertRaisesRegex(
+        engine.EngineError, "Loop 'lp1' already completed"
+    ):
+      eng_two.execute(pp_cmp)
+
+    wf_two.max_concurrency = 2
+    with self.assertRaisesRegex(engine.EngineError, "strict_expressions"):
+      eng_two.compile()
+    with self.assertRaisesRegex(engine.EngineError, "strict_expressions"):
+      eng_two.execute(schema.Passport())
+
+    # Outer expression refs to private `L__<i>__<s>` rejected; tampering guards
+    # reject removed inner stages, post-SKIPPED bumps, and retroactive stages;
+    # skipped `run_if` and `gate_briefing` post_condition redact secrets.
+    for expr in (
+        "payload.outputs.lp__1__w.ok == true",
+        "succeeded('lp__1__w')",
+    ):
+      wf_snoop = schema.Lightflow.from_dict({
+          "name": "oss_snoop",
+          "actions": [{"id": "a", "python_import": "mods.a"}],
+          "stages": [
+              {
+                  "name": "lp",
+                  "repeat_until": {
+                      "max_iterations": 2,
+                      "until": "payload.outputs.w.ok == true",
+                      "stages": [
+                          {"name": "w", "python_action": {"action_id": "a"}}
+                      ],
+                  },
+              },
+              {
+                  "name": "after",
+                  "run_after": ["lp"],
+                  "run_if": expr,
+                  "python_action": {"action_id": "a"},
+              },
+          ],
+      })
+      with self.assertRaisesRegex(
+          engine.EngineError, r"internal expanded loop stage '.*lp__1__w'"
+      ):
+        engine.LightflowEngine(wf_snoop).compile()
+
+    wf_ab = schema.Lightflow.from_dict({
+        "name": "oss_compat",
+        "actions": [{"id": "a", "python_import": "mods.a"}],
+        "stages": [{
+            "name": "lp",
+            "repeat_until": {
+                "max_iterations": 3,
+                "until": "payload.outputs.a.ok == true",
+                "stages": [
+                    {"name": "a", "python_action": {"action_id": "a"}},
+                    {
+                        "name": "b",
+                        "run_after": ["a"],
+                        "python_action": {"action_id": "a"},
+                    },
+                ],
+            },
+        }],
+    })
+    eng_ab = engine.LightflowEngine(wf_ab)
+    eng_ab.compile()
+    pp_rem = schema.Passport()
+    engine.add_stamp(pp_rem, "lp__1__old", schema.StampStatus.COMPLETED)
+    with self.assertRaisesRegex(
+        engine.EngineError, "removed/renamed inner stage.*lp__1__old"
+    ):
+      engine.check_loop_manifest_compatibility(eng_ab.loop_metadata, pp_rem)
+
+    pp_sk = schema.Passport()
+    engine.add_stamp(pp_sk, "lp__1__a", schema.StampStatus.SKIPPED)
+    engine.add_stamp(pp_sk, "lp", schema.StampStatus.SKIPPED)
+    with self.assertRaisesRegex(
+        engine.EngineError, "Loop 'lp' already skipped.*lp__1__b"
+    ):
+      engine.check_loop_manifest_compatibility(eng_ab.loop_metadata, pp_sk)
+
+    pp_rt = schema.Passport()
+    engine.add_stamp(pp_rt, "lp__1__a", schema.StampStatus.COMPLETED)
+    engine.add_stamp(pp_rt, "lp__2__a", schema.StampStatus.COMPLETED)
+    engine.add_stamp(
+        pp_rt,
+        "lp",
+        schema.StampStatus.FAILED,
+        "Loop 'lp' reached max_iterations=2 without satisfying until.",
+    )
+    with self.assertRaisesRegex(
+        engine.EngineError, "cannot add new inner stage.*lp__1__b"
+    ):
+      engine.check_loop_manifest_compatibility(eng_ab.loop_metadata, pp_rt)
+
+    # Collector post_condition fail on iter 1 + add `b`, upstream insert
+    # `b -> a` ahead of stamped `a`, and collector post_condition snooping.
+    pp_pcf = schema.Passport()
+    engine.add_stamp(pp_pcf, "lp__1__a", schema.StampStatus.COMPLETED)
+    engine.add_stamp(
+        pp_pcf, "lp", schema.StampStatus.FAILED, "Post-condition failed: x"
+    )
+    with self.assertRaisesRegex(
+        engine.EngineError, "cannot add new inner stage.*lp__1__b"
+    ):
+      engine.check_loop_manifest_compatibility(eng_ab.loop_metadata, pp_pcf)
+
+    wf_ba = schema.Lightflow.from_dict({
+        "name": "oss_upstream_insert",
+        "actions": [{"id": "a", "python_import": "mods.a"}],
+        "stages": [{
+            "name": "lp",
+            "repeat_until": {
+                "max_iterations": 2,
+                "until": "payload.outputs.a.ok == true",
+                "stages": [
+                    {"name": "b", "python_action": {"action_id": "a"}},
+                    {
+                        "name": "a",
+                        "run_after": ["b"],
+                        "python_action": {"action_id": "a"},
+                    },
+                ],
+            },
+        }],
+    })
+    eng_ba = engine.LightflowEngine(wf_ba)
+    eng_ba.compile()
+    pp_up = schema.Passport()
+    engine.add_stamp(pp_up, "lp__1__a", schema.StampStatus.COMPLETED)
+    with self.assertRaisesRegex(
+        engine.EngineError, "cannot add new inner stage.*lp__1__b"
+    ):
+      engine.check_loop_manifest_compatibility(eng_ba.loop_metadata, pp_up)
+
+    wf_cp = schema.Lightflow.from_dict({
+        "name": "oss_col_pc_snoop",
+        "actions": [{"id": "a", "python_import": "mods.a"}],
+        "stages": [{
+            "name": "lp",
+            "post_condition": "payload.outputs.lp__1__a.ok == true",
+            "repeat_until": {
+                "max_iterations": 1,
+                "until": "true",
+                "stages": [{"name": "a", "python_action": {"action_id": "a"}}],
+            },
+        }],
+    })
+    with self.assertRaisesRegex(
+        engine.EngineError, r"internal expanded loop stage '.*lp__1__a'"
+    ):
+      engine.LightflowEngine(wf_cp).compile()
+
+    wf_rs = schema.Lightflow.from_dict({
+        "name": "oss_redact_sg",
+        "secret_keys": ["api_key"],
+        "actions": [{"id": "a", "python_import": "mods.a"}],
+        "stages": [
+            {
+                "name": "skip_me",
+                "run_if": "payload.api_key != 'SKIP_SEC_999'",
+                "python_action": {"action_id": "a"},
+            },
+            {
+                "name": "gate",
+                "post_condition": "payload.outputs.gate.k == 'SKIP_SEC_999'",
+                "operator_action": {"instructions": "'Approve'"},
+            },
+        ],
+    })
+    eng_rs = engine.LightflowEngine(wf_rs)
+    eng_rs.compile()
+    pp_rs = schema.Passport()
+    engine.set_payload(pp_rs.payload, {"api_key": "SKIP_SEC_999"})
+    skip_buf = io.StringIO()
+    with contextlib.redirect_stdout(skip_buf):
+      eng_rs.execute(pp_rs)
+    self.assertNotIn("SKIP_SEC_999", skip_buf.getvalue())
+    self.assertNotIn("SKIP_SEC_999", pp_rs.stamps[0].message)
+    briefing = eng_rs.gate_briefing(
+        "gate",
+        "Approve",
+        "cmd",
+        payload_dict={"api_key": "SKIP_SEC_999"},
+    )
+    self.assertNotIn("SKIP_SEC_999", briefing)
 
 
 if __name__ == "__main__":

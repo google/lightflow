@@ -22,17 +22,19 @@ import math
 import threading
 import time
 import traceback
-from typing import Any, Callable, Collection, Optional, Sequence, TYPE_CHECKING
+from typing import Any, Callable, Collection, Mapping, Optional, Sequence, TYPE_CHECKING
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
   from . import cel_lite
+  from . import compiler as compiler_lib
   from . import executor as executor_lib
   from . import notifications
   from . import payload as payload_lib
   from . import schema
 except ImportError:
   from lightflow import cel_lite  # pyrefly: ignore[missing-import]
+  from lightflow import compiler as compiler_lib  # pyrefly: ignore[missing-import]
   from lightflow import executor as executor_lib  # pyrefly: ignore[missing-import]
   from lightflow import notifications  # pyrefly: ignore[missing-import]
   from lightflow import payload as payload_lib  # pyrefly: ignore[missing-import]
@@ -43,6 +45,9 @@ except ImportError:
 EngineError = cel_lite.EngineError
 StageTimeoutError = cel_lite.StageTimeoutError
 evaluate_cel = cel_lite.evaluate_cel
+effective_waiting_instructions_expr = (
+    compiler_lib.effective_waiting_instructions_expr
+)
 add_stamp = payload_lib.add_stamp
 payload_to_dict = payload_lib.payload_to_dict
 set_payload = payload_lib.set_payload
@@ -106,6 +111,7 @@ class PollingMixin:
     lightflow: schema.Lightflow
     workflow: schema.Lightflow
     _strict_expressions: bool
+    _static_secret_values: tuple[str, ...]
 
     def _redact(self, text: str, payload_dict: dict[str, Any]) -> str:
       ...
@@ -183,6 +189,7 @@ class PollingMixin:
         payload_view: dict[str, Any],
         *,
         extra_redaction_payloads: Sequence[dict[str, Any]] = (),
+        stage_statuses: Optional[Mapping[str, str]] = None,
     ) -> None:
       ...
 
@@ -254,6 +261,7 @@ class PollingMixin:
       on_poll_instructions: Optional[Callable[[str, str], None]] = None,
       max_poll_wait_seconds: Optional[int] = None,
       cancel_event: Optional[threading.Event] = None,
+      ancestor_statuses: Optional[Mapping[str, str]] = None,
   ) -> _StageOutcome:
     """Executes a `polling_policy` stage, coordinating Passport updates via callbacks."""
     policy = stage.polling_policy
@@ -447,7 +455,7 @@ class PollingMixin:
       if tamper_outcome is not None:
         return tamper_outcome
 
-      if self.workflow.secret_keys and message:
+      if (self.workflow.secret_keys or self._static_secret_values) and message:
         redacted_tick_msg = redact_text_multi(
             message,
             (local_payload, *secret_snapshots),
@@ -455,6 +463,7 @@ class PollingMixin:
             stage_outputs=(
                 (new_payload,) if isinstance(new_payload, dict) else ()
             ),
+            extra_secret_values=self._static_secret_values,
         )
       else:
         redacted_tick_msg = message
@@ -471,7 +480,10 @@ class PollingMixin:
       )
       try:
         condition_passed = evaluate_cel(
-            policy.condition, tentative_payload, strict=self._strict_expressions
+            policy.condition,
+            tentative_payload,
+            strict=self._strict_expressions,
+            stage_statuses=ancestor_statuses,
         )
       except Exception as e:  # pylint: disable=broad-exception-caught
         on_poll_tick(stage_name, new_payload, redacted_tick_msg)
@@ -497,6 +509,7 @@ class PollingMixin:
                 stage_name,
                 tentative_payload,
                 extra_redaction_payloads=(local_payload, *secret_snapshots),
+                stage_statuses=ancestor_statuses,
             )
           except ValueError as e:
             return self._fail_outcome(
@@ -543,12 +556,14 @@ class PollingMixin:
       # Evaluate optional waiting guidance so `status` and `POLL_YIELD` surface
       # exact links/actions needed to unblock this poll.
       waiting_instr = ""
-      if policy.waiting_instructions:
+      if policy.waiting_instructions or policy.waiting_instructions_template:
         try:
+          wait_expr = effective_waiting_instructions_expr(policy)
           evaluated_wait = evaluate_cel(
-              policy.waiting_instructions,
+              wait_expr,
               local_payload,
               strict=self._strict_expressions,
+              stage_statuses=ancestor_statuses,
           )
           waiting_instr = (
               str(evaluated_wait).strip() if evaluated_wait is not None else ""
@@ -563,11 +578,14 @@ class PollingMixin:
               cancel_event=cancel_event,
               extra_redaction_payloads=tuple(secret_snapshots),
           )
-        if waiting_instr and self.workflow.secret_keys:
+        if waiting_instr and (
+            self.workflow.secret_keys or self._static_secret_values
+        ):
           waiting_instr = redact_text_multi(
               waiting_instr,
               (local_payload, *secret_snapshots),
               self.workflow.secret_keys,
+              extra_secret_values=self._static_secret_values,
           )
         if waiting_instr != last_waiting_instr:
           last_waiting_instr = waiting_instr
@@ -653,14 +671,20 @@ class PollingMixin:
               " operator/agent. State is preserved."
           )
 
-        if self.workflow.secret_keys:
+        if self.workflow.secret_keys or self._static_secret_values:
           yield_sources = (local_payload, *secret_snapshots)
           err_msg = redact_text_multi(
-              err_msg, yield_sources, self.workflow.secret_keys
+              err_msg,
+              yield_sources,
+              self.workflow.secret_keys,
+              extra_secret_values=self._static_secret_values,
           )
           if waiting_instr:
             waiting_instr = redact_text_multi(
-                waiting_instr, yield_sources, self.workflow.secret_keys
+                waiting_instr,
+                yield_sources,
+                self.workflow.secret_keys,
+                extra_secret_values=self._static_secret_values,
             )
         return _StageOutcome(
             stage_name=stage_name,

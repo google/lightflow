@@ -27,12 +27,16 @@ from typing import Any, Optional
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
   from . import cel_lite
+  from . import expander
   from . import integrity
+  from . import payload as payload_lib
   from . import schema
   from . import subagent_dispatch
 except ImportError:
   from lightflow import cel_lite  # pyrefly: ignore[missing-import]
+  from lightflow import expander  # pyrefly: ignore[missing-import]
   from lightflow import integrity  # pyrefly: ignore[missing-import]
+  from lightflow import payload as payload_lib  # pyrefly: ignore[missing-import]
   from lightflow import schema  # pyrefly: ignore[missing-import]
   from lightflow import subagent_dispatch  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
@@ -40,10 +44,84 @@ except ImportError:
 EngineError = cel_lite.EngineError
 _STAGE_OUTPUTS_KEY = "outputs"
 parse_expression = cel_lite.parse_expression
+scan_template = cel_lite.scan_template
+template_to_cel = cel_lite.template_to_cel
+extract_stage_status_refs = cel_lite.extract_stage_status_refs
+extract_undefined_identifiers = cel_lite.extract_undefined_identifiers
 extract_payload_output_stage_refs = cel_lite.extract_payload_output_stage_refs
 extract_top_level_payload_refs = cel_lite.extract_top_level_payload_refs
 extract_payload_key_refs = cel_lite.extract_payload_key_refs
 has_opaque_payload_access = cel_lite.has_opaque_payload_access
+
+
+def effective_operator_instructions_expr(
+    action: schema.OperatorAction,
+) -> str:
+  """Returns the CEL expression for an `operator_action`'s instructions."""
+  if action.instructions and action.instructions_template:
+    raise EngineError(
+        "operator_action cannot set both 'instructions' and"
+        " 'instructions_template'; choose one."
+    )
+  if action.instructions_template:
+    if not action.instructions_template.strip():
+      raise EngineError(
+          "operator_action.instructions_template must be a non-empty template."
+      )
+    return template_to_cel(action.instructions_template)
+  return action.instructions
+
+
+def effective_waiting_instructions_expr(
+    policy: schema.PollingPolicy,
+) -> str:
+  """Returns the CEL expression for a `polling_policy`'s waiting guidance."""
+  if policy.waiting_instructions and policy.waiting_instructions_template:
+    raise EngineError(
+        "polling_policy cannot set both 'waiting_instructions' and"
+        " 'waiting_instructions_template'; choose one."
+    )
+  if policy.waiting_instructions_template:
+    if not policy.waiting_instructions_template.strip():
+      raise EngineError(
+          "polling_policy.waiting_instructions_template cannot be an empty or"
+          " whitespace-only template."
+      )
+    return template_to_cel(policy.waiting_instructions_template)
+  return policy.waiting_instructions
+
+
+def effective_subagent_prompt_expr(action: schema.SubagentAction) -> str:
+  """Returns the CEL expression for a `subagent_action`'s prompt."""
+  if action.prompt and action.prompt_template:
+    raise EngineError(
+        "subagent_action cannot set both 'prompt' and 'prompt_template';"
+        " choose one."
+    )
+  if action.prompt_template:
+    if not action.prompt_template.strip():
+      raise EngineError(
+          "subagent_action.prompt_template must be a non-empty template."
+      )
+    return template_to_cel(action.prompt_template)
+  return action.prompt
+
+
+def effective_subagent_role_expr(action: schema.SubagentAction) -> str:
+  """Returns the CEL expression for `role_template`, or '' when static."""
+  if action.role and action.role_template:
+    raise EngineError(
+        "subagent_action cannot set both 'role' and 'role_template';"
+        " choose one."
+    )
+  if action.role_template:
+    if not action.role_template.strip():
+      raise EngineError(
+          "subagent_action.role_template cannot be an empty or"
+          " whitespace-only template."
+      )
+    return template_to_cel(action.role_template)
+  return ""
 
 
 def effective_subagent_toolset(action: schema.SubagentAction) -> str:
@@ -364,11 +442,55 @@ def is_outputs_only_lightflow(lightflow: schema.Lightflow) -> bool:
   return effective_max_concurrency(lightflow) > 1
 
 
+def collect_static_secret_values(stages: Any, secret_keys: Any) -> list[str]:
+  """Extracts non-empty secret strings from stage `static_kwargs`/`dry_run_output`."""
+  if not secret_keys:
+    return []
+  values: list[str] = []
+  seen: set[str] = set()
+
+  def _scan(stage_list: Any) -> None:
+    for st in stage_list:
+      actions_to_scan = []
+      if st.HasField("python_action") and st.python_action:
+        actions_to_scan.append(st.python_action)
+      if st.HasField("rollback_action") and st.rollback_action:
+        actions_to_scan.append(st.rollback_action)
+      if (
+          st.HasField("polling_policy")
+          and st.polling_policy
+          and st.polling_policy.HasField("poll_tick_action")
+          and st.polling_policy.poll_tick_action
+      ):
+        actions_to_scan.append(st.polling_policy.poll_tick_action)
+      for act in actions_to_scan:
+        for data_dict in (
+            payload_lib.static_kwargs_dict(act),
+            payload_lib.dry_run_output_dict(act),
+        ):
+          if not data_dict:
+            continue
+          for val in payload_lib.extract_secret_values(
+              data_dict, secret_keys, exempt_outputs_stage_names=False
+          ):
+            if val not in seen:
+              seen.add(val)
+              values.append(val)
+      if st.HasField("repeat_until") and st.repeat_until:
+        _scan(st.repeat_until.stages)
+
+  _scan(stages)
+  return values
+
+
 class CompilerMixin:
   """Mixin providing DAG validation, expression checking, and compilation."""
 
+  _raw_lightflow: schema.Lightflow
   lightflow: schema.Lightflow
   lightflow_path: Optional[str]
+  _loop_metadata: expander.LoopMetadata
+  _static_secret_values: tuple[str, ...]
   _action_imports: dict[str, str]
   _stages_by_name: dict[str, schema.Stage]
   _top_level_keys_read: set[str]
@@ -378,6 +500,57 @@ class CompilerMixin:
   def is_outputs_only_mode(self) -> bool:
     """True when the manifest declares `max_concurrency > 1`."""
     return is_outputs_only_lightflow(self.lightflow)
+
+  @property
+  def loop_metadata(self) -> expander.LoopMetadata:
+    """Compile-time metadata for expanded `repeat_until` loops."""
+    return self._loop_metadata
+
+  def is_loop_collector(self, stage_name: str) -> bool:
+    """True when `stage_name` is a synthetic `repeat_until` collector stage."""
+    return self._loop_metadata.is_collector(stage_name)
+
+  def outputs_only_stage_names(self) -> frozenset[str]:
+    """Returns stages always isolated under `payload.outputs.<stage>`."""
+    subagents = frozenset(
+        name
+        for name, stage in self._stages_by_name.items()
+        if stage.HasField("subagent_action") and bool(stage.subagent_action)
+    )
+    return subagents | self._loop_metadata.all_loop_stage_names()
+
+  def is_stage_outputs_only(self, stage_name: str) -> bool:
+    """True when `stage_name` writes only to `payload.outputs.<stage>`."""
+    if self.is_outputs_only_mode():
+      return True
+    if self._loop_metadata.is_collector(
+        stage_name
+    ) or self._loop_metadata.is_loop_internal(stage_name):
+      return True
+    stage = self._stages_by_name.get(stage_name)
+    return bool(
+        stage is not None
+        and stage.HasField("subagent_action")
+        and stage.subagent_action
+    )
+
+  def _expand_raw_lightflow(self) -> None:
+    """Expands `repeat_until` blocks from `_raw_lightflow` into active indexes."""
+    expanded_wf, loop_meta = expander.expand_loops(self._raw_lightflow)
+    self.lightflow = expanded_wf
+    self._loop_metadata = loop_meta
+    self._action_imports = {
+        action.id: action.python_import for action in self.lightflow.actions
+    }
+    self._stages_by_name = {
+        stage.name: stage for stage in self.lightflow.stages
+    }
+    self._ancestors_by_stage = None
+    self._static_secret_values = tuple(
+        collect_static_secret_values(
+            self.lightflow.stages, self.lightflow.secret_keys
+        )
+    )
 
   @property
   def top_level_keys_read(self) -> frozenset[str]:
@@ -390,7 +563,19 @@ class CompilerMixin:
 
   @workflow.setter
   def workflow(self, value: schema.Lightflow) -> None:
+    self._raw_lightflow = value
     self.lightflow = value
+    self._loop_metadata = expander.LoopMetadata()
+    self._compiled_order = None
+    self._ancestors_by_stage = None
+    self._top_level_keys_read = set()
+    self._action_imports = {
+        action.id: action.python_import for action in value.actions
+    }
+    self._stages_by_name = {stage.name: stage for stage in value.stages}
+    self._static_secret_values = tuple(
+        collect_static_secret_values(value.stages, value.secret_keys)
+    )
 
   @property
   def workflow_path(self) -> Optional[str]:
@@ -482,6 +667,30 @@ class CompilerMixin:
             " string."
         )
 
+  def _validate_dry_run_output(
+      self,
+      stage_name: str,
+      field_label: str,
+      action: schema.PythonAction,
+  ) -> None:
+    """Validates an action's declarative `dry_run_output`, if set."""
+    decl_out = payload_lib.dry_run_output_dict(action)
+    if decl_out is None:
+      return
+    if _STAGE_OUTPUTS_KEY in decl_out:
+      raise EngineError(
+          f"Stage '{stage_name}': {field_label}.dry_run_output cannot contain"
+          f" reserved key '{_STAGE_OUTPUTS_KEY}' (provide the stage's own"
+          " return dict directly)."
+      )
+    try:
+      payload_lib.validate_payload_serializable(decl_out)
+    except Exception as e:
+      raise EngineError(
+          f"Stage '{stage_name}': {field_label}.dry_run_output is not"
+          f" JSON-serializable: {e}"
+      ) from e
+
   def _validate_stage(
       self,
       stage: schema.Stage,
@@ -503,6 +712,9 @@ class CompilerMixin:
             + _did_you_mean(action_id, self._action_imports)
             + f" Defined actions: {list(self._action_imports.keys())}"
         )
+      self._validate_dry_run_output(
+          stage.name, "python_action", stage.python_action
+      )
     if (
         stage.HasField("polling_policy")
         and stage.polling_policy
@@ -516,6 +728,11 @@ class CompilerMixin:
             f" action ID '{action_id}'. Defined actions:"
             f" {list(self._action_imports.keys())}"
         )
+      self._validate_dry_run_output(
+          stage.name,
+          "polling_policy.poll_tick_action",
+          stage.polling_policy.poll_tick_action,
+      )
     if stage.HasField("rollback_action") and stage.rollback_action:
       action_id = stage.rollback_action.action_id
       if action_id not in self._action_imports:
@@ -524,8 +741,14 @@ class CompilerMixin:
             f" '{action_id}'. Defined actions:"
             f" {list(self._action_imports.keys())}"
         )
+      if stage.rollback_action.HasField("dry_run_output"):
+        raise EngineError(
+            f"Stage '{stage.name}': rollback_action cannot set dry_run_output."
+        )
+    is_collector = self.is_loop_collector(stage.name)
     if (
-        not stage.HasField("python_action")
+        not is_collector
+        and not stage.HasField("python_action")
         and not stage.HasField("operator_action")
         and not stage.HasField("subagent_action")
         and not stage.HasField("polling_policy")
@@ -535,6 +758,20 @@ class CompilerMixin:
           " python_action, operator_action, subagent_action, or"
           " polling_policy)."
       )
+    if is_collector:
+      spec = self._loop_metadata.get_collector(stage.name)
+      assert spec is not None
+      for iter_idx, until_expr in spec.until_by_iter:
+        try:
+          until_tree = parse_expression(until_expr)
+        except (SyntaxError, ValueError) as e:
+          raise EngineError(
+              f"Stage '{stage.name}': repeat_until.until (iteration"
+              f" {iter_idx}) is not a parseable expression: {e}"
+          ) from e
+        parsed_expressions.setdefault(stage.name, []).append(
+            (f"repeat_until.until[iter={iter_idx}]", until_tree)
+        )
     if stage.HasField("polling_policy") and stage.polling_policy:
       if stage.HasField("subagent_action") and stage.subagent_action:
         raise EngineError(
@@ -643,7 +880,32 @@ class CompilerMixin:
       parsed_expressions.setdefault(stage.name, []).append(
           ("polling_policy.condition", cond_tree)
       )
-      if policy.waiting_instructions:
+      if policy.waiting_instructions and policy.waiting_instructions_template:
+        raise EngineError(
+            f"Stage '{stage.name}': polling_policy cannot set both"
+            " 'waiting_instructions' and 'waiting_instructions_template';"
+            " choose one."
+        )
+      if policy.waiting_instructions_template:
+        if not policy.waiting_instructions_template.strip():
+          raise EngineError(
+              f"Stage '{stage.name}':"
+              " polling_policy.waiting_instructions_template cannot be an"
+              " empty or whitespace-only template."
+          )
+        try:
+          wait_expr = template_to_cel(policy.waiting_instructions_template)
+          wait_instr_tree = parse_expression(wait_expr)
+        except (SyntaxError, ValueError) as e:
+          raise EngineError(
+              f"Stage '{stage.name}':"
+              " polling_policy.waiting_instructions_template is not a valid"
+              f" template: {e}"
+          ) from e
+        parsed_expressions.setdefault(stage.name, []).append(
+            ("polling_policy.waiting_instructions_template", wait_instr_tree)
+        )
+      elif policy.waiting_instructions:
         if not policy.waiting_instructions.strip():
           raise EngineError(
               f"Stage '{stage.name}': polling_policy.waiting_instructions"
@@ -657,7 +919,8 @@ class CompilerMixin:
             hint = (
                 ". It is evaluated, not emitted verbatim, so a constant has"
                 " to be quoted inside the string -- \"'some text'\" rather"
-                ' than "some text".'
+                ' than "some text" (or use waiting_instructions_template for'
+                " plain text with ${...} interpolation)."
             )
           raise EngineError(
               f"Stage '{stage.name}': polling_policy.waiting_instructions is"
@@ -698,29 +961,54 @@ class CompilerMixin:
             " retry_policy. Retry policies apply only to python_action"
             " stages."
         )
-      expression = stage.operator_action.instructions
-      if not expression or not expression.strip():
+      op_action = stage.operator_action
+      if op_action.instructions and op_action.instructions_template:
         raise EngineError(
-            f"Stage '{stage.name}': operator_action.instructions must be a"
-            " non-empty expression."
+            f"Stage '{stage.name}': operator_action cannot set both"
+            " 'instructions' and 'instructions_template'; choose one."
         )
-      try:
-        instr_tree = parse_expression(expression)
-      except (SyntaxError, ValueError) as e:
-        hint = ""
-        if "exceeds maximum" not in str(e):
-          hint = (
-              ". It is evaluated, not emitted verbatim, so a constant has to"
-              " be quoted inside the string -- \"'some text'\" rather than"
-              ' "some text".'
+      if op_action.instructions_template:
+        if not op_action.instructions_template.strip():
+          raise EngineError(
+              f"Stage '{stage.name}': operator_action.instructions_template"
+              " must be a non-empty template."
           )
-        raise EngineError(
-            f"Stage '{stage.name}': operator_action.instructions is not a"
-            f" parseable expression: {e}{hint}"
-        ) from e
-      parsed_expressions.setdefault(stage.name, []).append(
-          ("operator_action.instructions", instr_tree)
-      )
+        try:
+          instr_expr = template_to_cel(op_action.instructions_template)
+          instr_tree = parse_expression(instr_expr)
+        except (SyntaxError, ValueError) as e:
+          raise EngineError(
+              f"Stage '{stage.name}': operator_action.instructions_template is"
+              f" not a valid template: {e}"
+          ) from e
+        parsed_expressions.setdefault(stage.name, []).append(
+            ("operator_action.instructions_template", instr_tree)
+        )
+      else:
+        expression = op_action.instructions
+        if not expression or not expression.strip():
+          raise EngineError(
+              f"Stage '{stage.name}': operator_action.instructions must be a"
+              " non-empty expression (or set instructions_template)."
+          )
+        try:
+          instr_tree = parse_expression(expression)
+        except (SyntaxError, ValueError) as e:
+          hint = ""
+          if "exceeds maximum" not in str(e):
+            hint = (
+                ". It is evaluated, not emitted verbatim, so a constant has to"
+                " be quoted inside the string -- \"'some text'\" rather than"
+                ' "some text" (or use instructions_template for plain text'
+                " with ${...} interpolation)."
+            )
+          raise EngineError(
+              f"Stage '{stage.name}': operator_action.instructions is not a"
+              f" parseable expression: {e}{hint}"
+          ) from e
+        parsed_expressions.setdefault(stage.name, []).append(
+            ("operator_action.instructions", instr_tree)
+        )
 
     if (
         stage.HasField("operator_action")
@@ -852,10 +1140,26 @@ class CompilerMixin:
       )
     action = stage.subagent_action
     assert action is not None
-    if not action.prompt or not action.prompt.strip():
+    if action.prompt and action.prompt_template:
+      raise EngineError(
+          f"Stage '{stage.name}': subagent_action cannot set both 'prompt' and"
+          " 'prompt_template'; choose one."
+      )
+    if action.role and action.role_template:
+      raise EngineError(
+          f"Stage '{stage.name}': subagent_action cannot set both 'role' and"
+          " 'role_template'; choose one."
+      )
+    if action.prompt_template:
+      if not action.prompt_template.strip():
+        raise EngineError(
+            f"Stage '{stage.name}': subagent_action.prompt_template must be a"
+            " non-empty template."
+        )
+    elif not action.prompt or not action.prompt.strip():
       raise EngineError(
           f"Stage '{stage.name}': subagent_action.prompt must be a non-empty"
-          " expression."
+          " expression (or set prompt_template)."
       )
     if action.json_schema and action.json_schema.strip():
       try:
@@ -886,26 +1190,66 @@ class CompilerMixin:
     effective_subagent_toolset(action)
     effective_subagent_workspace(action)
     effective_subagent_max_repairs(action)
-    try:
-      prompt_tree = parse_expression(action.prompt)
-    except (SyntaxError, ValueError) as e:
-      hint = ""
-      if "exceeds maximum" not in str(e):
-        hint = (
-            ". It is evaluated, not emitted verbatim, so a constant has to"
-            " be quoted inside the string -- \"'some text'\" rather than"
-            ' "some text".'
-        )
-      raise EngineError(
-          f"Stage '{stage.name}': subagent_action.prompt is not a parseable"
-          f" expression: {e}{hint}"
-      ) from e
+    if action.prompt_template:
+      try:
+        prompt_expr = template_to_cel(action.prompt_template)
+        prompt_tree = parse_expression(prompt_expr)
+      except (SyntaxError, ValueError) as e:
+        raise EngineError(
+            f"Stage '{stage.name}': subagent_action.prompt_template is not a"
+            f" valid template: {e}"
+        ) from e
+      prompt_label = "subagent_action.prompt_template"
+    else:
+      try:
+        prompt_tree = parse_expression(action.prompt)
+      except (SyntaxError, ValueError) as e:
+        hint = ""
+        if "exceeds maximum" not in str(e):
+          hint = (
+              ". It is evaluated, not emitted verbatim, so a constant has to"
+              " be quoted inside the string -- \"'some text'\" rather than"
+              ' "some text" (or use prompt_template for plain text with'
+              " ${...} interpolation)."
+          )
+        raise EngineError(
+            f"Stage '{stage.name}': subagent_action.prompt is not a parseable"
+            f" expression: {e}{hint}"
+        ) from e
+      prompt_label = "subagent_action.prompt"
     parsed_expressions.setdefault(stage.name, []).append(
-        ("subagent_action.prompt", prompt_tree)
+        (prompt_label, prompt_tree)
     )
-    self._validate_subagent_secret_expr(
-        stage.name, "subagent_action.prompt", prompt_tree
-    )
+    self._validate_subagent_secret_expr(stage.name, prompt_label, prompt_tree)
+    if action.role_template:
+      if not action.role_template.strip():
+        raise EngineError(
+            f"Stage '{stage.name}': subagent_action.role_template cannot be an"
+            " empty or whitespace-only template."
+        )
+      try:
+        role_chunks = scan_template(action.role_template.strip())
+        role_expr = template_to_cel(action.role_template)
+        role_tree = parse_expression(role_expr)
+      except (SyntaxError, ValueError) as e:
+        raise EngineError(
+            f"Stage '{stage.name}': subagent_action.role_template is not a"
+            f" valid template: {e}"
+        ) from e
+      if any(
+          kind == "text" and ("\n" in chunk or "\r" in chunk)
+          for kind, chunk in role_chunks
+      ):
+        raise EngineError(
+            f"Stage '{stage.name}': subagent_action.role_template must be a"
+            " single-line template (no literal newlines)."
+        )
+      parsed_expressions.setdefault(stage.name, []).append(
+          ("subagent_action.role_template", role_tree)
+      )
+      self._validate_subagent_secret_expr(
+          stage.name, "subagent_action.role_template", role_tree
+      )
     for idx, file_expr in enumerate(action.context_files):
       if not file_expr or not file_expr.strip():
         raise EngineError(
@@ -967,40 +1311,101 @@ class CompilerMixin:
 
   def compile(self) -> list[str]:
     """Sorts the workflow stages topologically and returns execution order."""
-    self._validate_actions_and_stage_names()
-    manifest_mc = effective_max_concurrency(self.lightflow)
-    if manifest_mc > 1 and not self._strict_expressions:
-      raise EngineError(
-          f"Workflow '{self.lightflow.name}' sets"
-          f" max_concurrency={manifest_mc} without `strict_expressions: true`."
-          " Parallel workflows store stage outputs only under"
-          " `payload.outputs.<stage>` and require `strict_expressions: true` so"
-          " accidental top-level `payload.<key>` reads fail loudly instead of"
-          " silently evaluating to null."
-      )
-
-    ts: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
-    parsed_expressions: dict[
-        str, list[tuple[str, Optional[ast.Expression]]]
-    ] = {}
-    for stage in self.workflow.stages:
-      self._validate_stage(stage, parsed_expressions)
-      ts.add(stage.name, *stage.run_after)
-
+    snapshot = (
+        self.lightflow,
+        self._loop_metadata,
+        self._action_imports,
+        self._stages_by_name,
+        self._ancestors_by_stage,
+        self._static_secret_values,
+        self._top_level_keys_read,
+    )
+    self._compiled_order = None
     try:
-      execution_order = list(ts.static_order())
-    except Exception as e:
-      raise EngineError(f"Workflow contains cyclical dependencies: {e}") from e
-
-    self._validate_payload_output_dependencies(parsed_expressions)
-    self._top_level_keys_read = set()
-    for trees in parsed_expressions.values():
-      for _, tree in trees:
-        self._top_level_keys_read.update(
-            extract_top_level_payload_refs(tree, include_optional=True)
+      self._expand_raw_lightflow()
+      self._validate_actions_and_stage_names()
+      manifest_mc = effective_max_concurrency(self.lightflow)
+      if manifest_mc > 1 and not self._strict_expressions:
+        raise EngineError(
+            f"Workflow '{self.lightflow.name}' sets"
+            f" max_concurrency={manifest_mc} without `strict_expressions:"
+            " true`. Parallel workflows store stage outputs only under"
+            " `payload.outputs.<stage>` and require `strict_expressions: true`"
+            " so accidental top-level `payload.<key>` reads fail loudly"
+            " instead of silently evaluating to null."
         )
-    self._compiled_order = list(execution_order)
-    return execution_order
+
+      ts: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
+      parsed_expressions: dict[
+          str, list[tuple[str, Optional[ast.Expression]]]
+      ] = {}
+      for stage in self.workflow.stages:
+        self._validate_stage(stage, parsed_expressions)
+        ts.add(stage.name, *stage.run_after)
+
+      try:
+        execution_order = list(ts.static_order())
+      except Exception as e:
+        raise EngineError(
+            f"Workflow contains cyclical dependencies: {e}"
+        ) from e
+
+      self._validate_expression_identifiers(parsed_expressions)
+      self._validate_payload_output_dependencies(parsed_expressions)
+      self._top_level_keys_read = set()
+      for trees in parsed_expressions.values():
+        for _, tree in trees:
+          self._top_level_keys_read.update(
+              extract_top_level_payload_refs(tree, include_optional=True)
+          )
+      self._compiled_order = list(execution_order)
+      return execution_order
+    except Exception:
+      (
+          self.lightflow,
+          self._loop_metadata,
+          self._action_imports,
+          self._stages_by_name,
+          self._ancestors_by_stage,
+          self._static_secret_values,
+          self._top_level_keys_read,
+      ) = snapshot
+      self._compiled_order = None
+      raise
+
+  def _validate_expression_identifiers(
+      self,
+      parsed_expressions: dict[str, list[tuple[str, Optional[ast.Expression]]]],
+  ) -> None:
+    """Rejects undefined bare identifiers in compiled CEL expressions."""
+    for stage in self.workflow.stages:
+      for field_label, tree in parsed_expressions.get(stage.name, ()):
+        undefined = extract_undefined_identifiers(tree)
+        if not undefined:
+          continue
+        if field_label in (
+            "operator_action.instructions",
+            "subagent_action.prompt",
+            "polling_policy.waiting_instructions",
+        ):
+          hint = (
+              " Did you forget inner quotes for a literal string (\"'...'\")"
+              f" or want '{field_label}_template'?"
+          )
+        elif field_label.startswith("subagent_action.context_files"):
+          hint = (
+              " Wrap literal paths in quotes (e.g. \"'docs/spec.md'\") or"
+              " reference payload.outputs.<stage>.<key>."
+          )
+        else:
+          hint = (
+              " Only 'payload' (and literals true/false/null) are in scope;"
+              " did you forget 'payload.' or inner quotes?"
+          )
+        raise EngineError(
+            f"Stage '{stage.name}' ({field_label}) references undefined"
+            f" identifier(s) {undefined!r}.{hint}"
+        )
 
   def _validate_payload_output_dependencies(
       self,
@@ -1013,7 +1418,20 @@ class CompilerMixin:
 
     for stage in self.workflow.stages:
       ancestors = ancestors_by_stage.get(stage.name, set())
+      stage_loop_info = self._loop_metadata.stage_to_loop.get(stage.name)
+      if stage_loop_info is not None:
+        stage_loop_owner: Optional[str] = stage_loop_info[0]
+      elif self._loop_metadata.is_collector(stage.name):
+        stage_loop_owner = stage.name
+      else:
+        stage_loop_owner = None
+      is_collector_stage = self._loop_metadata.is_collector(stage.name)
       for field_label, tree in parsed_expressions.get(stage.name, ()):
+        effective_owner = (
+            None
+            if (is_collector_stage and field_label == "post_condition")
+            else stage_loop_owner
+        )
         output_refs = extract_payload_output_stage_refs(tree)
         for ref_stage in output_refs:
           if ref_stage not in self._stages_by_name:
@@ -1023,9 +1441,18 @@ class CompilerMixin:
                 " stage in this workflow."
                 f"{_did_you_mean(ref_stage, self._stages_by_name)}"
             )
+          ref_loop_info = self._loop_metadata.stage_to_loop.get(ref_stage)
+          if ref_loop_info is not None and ref_loop_info[0] != effective_owner:
+            raise EngineError(
+                f"Stage '{stage.name}' ({field_label}) cannot directly read"
+                f" internal expanded loop stage 'payload.outputs.{ref_stage}';"
+                f" read 'payload.outputs.{ref_loop_info[0]}.last' or '.history'"
+                " instead."
+            )
           if ref_stage == stage.name and field_label not in (
               "polling_policy.condition",
               "polling_policy.waiting_instructions",
+              "polling_policy.waiting_instructions_template",
               "post_condition",
           ):
             raise EngineError(
@@ -1038,25 +1465,60 @@ class CompilerMixin:
                 f" 'payload.outputs.{ref_stage}', but '{ref_stage}' is not an"
                 " upstream dependency in `run_after`."
             )
-        if outputs_only and field_label == "polling_policy.condition":
+        status_refs = extract_stage_status_refs(tree)
+        for ref_stage in status_refs:
+          if ref_stage not in self._stages_by_name:
+            raise EngineError(
+                f"Stage '{stage.name}' ({field_label}) checks status of"
+                f" '{ref_stage}', which is not a stage in this workflow."
+                f"{_did_you_mean(ref_stage, self._stages_by_name)}"
+            )
+          ref_loop_info = self._loop_metadata.stage_to_loop.get(ref_stage)
+          if ref_loop_info is not None and ref_loop_info[0] != effective_owner:
+            raise EngineError(
+                f"Stage '{stage.name}' ({field_label}) cannot check status of"
+                f" internal expanded loop stage '{ref_stage}'; check loop stage"
+                f" '{ref_loop_info[0]}' instead."
+            )
+          if ref_stage == stage.name:
+            raise EngineError(
+                f"Stage '{stage.name}' ({field_label}) cannot check its own"
+                " status via stage_status/succeeded/skipped/failed."
+            )
+          if ref_stage not in ancestors:
+            raise EngineError(
+                f"Stage '{stage.name}' ({field_label}) checks status of"
+                f" '{ref_stage}', which is not an upstream dependency in"
+                " `run_after`."
+            )
+        if (
+            self.is_stage_outputs_only(stage.name)
+            and field_label == "polling_policy.condition"
+        ):
           top_refs = extract_top_level_payload_refs(tree, include_optional=True)
           if stage.name not in output_refs:
             if top_refs:
+              scope_reason = (
+                  "Under max_concurrency > 1"
+                  if outputs_only
+                  else "Inside a repeat_until loop"
+              )
               raise EngineError(
                   f"Stage '{stage.name}' (polling_policy.condition) reads"
                   f" top-level payload key(s) {sorted(top_refs)!r} without"
-                  f" referencing 'payload.outputs.{stage.name}'. Under"
-                  " max_concurrency > 1, polling ticks write only to"
+                  f" referencing 'payload.outputs.{stage.name}'."
+                  f" {scope_reason}, polling ticks write only to"
                   " `payload.outputs.<stage>`, so top-level keys never change"
                   " between ticks and this poll would wait until timeout. Use"
                   f" `payload.outputs.{stage.name}.<key>` instead."
               )
-            if output_refs:
+            if output_refs or status_refs:
+              upstream_refs = sorted(set(output_refs) | set(status_refs))
               raise EngineError(
                   f"Stage '{stage.name}' (polling_policy.condition) reads only"
-                  f" upstream stage output(s) {sorted(output_refs)!r} without"
+                  f" upstream stage output/status {upstream_refs!r} without"
                   f" referencing 'payload.outputs.{stage.name}'. Upstream"
-                  " stage outputs never change between polling ticks, so this"
-                  " poll cannot converge. Reference"
+                  " stage outputs and statuses never change between polling"
+                  " ticks, so this poll cannot converge. Reference"
                   f" `payload.outputs.{stage.name}.<key>` instead."
               )

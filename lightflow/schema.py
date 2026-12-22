@@ -429,34 +429,60 @@ class PythonAction:
 
   action_id: str = ""
   static_kwargs: StructDict = field(default_factory=StructDict)
+  dry_run_output: Optional[dict[str, Any]] = None
 
   def __post_init__(self) -> None:
     if not isinstance(self.static_kwargs, StructDict):
       self.static_kwargs = StructDict(self.static_kwargs or {})
+    if self.dry_run_output is not None and not isinstance(
+        self.dry_run_output, StructDict
+    ):
+      if not isinstance(self.dry_run_output, dict):
+        raise ValueError(
+            "PythonAction.dry_run_output must be a mapping (dict), got"
+            f" {type(self.dry_run_output).__name__}."
+        )
+      self.dry_run_output = StructDict(self.dry_run_output)
 
   def HasField(self, name: str) -> bool:  # pylint: disable=invalid-name
     if name == "action_id":
       return bool(self.action_id)
     if name == "static_kwargs":
       return bool(self.static_kwargs)
+    if name == "dry_run_output":
+      return self.dry_run_output is not None
     return False
 
   def to_dict(self) -> dict[str, Any]:
     res: dict[str, Any] = {"action_id": self.action_id}
     if self.static_kwargs:
       res["static_kwargs"] = dict(self.static_kwargs)
+    if self.dry_run_output is not None:
+      res["dry_run_output"] = dict(self.dry_run_output)
     return res
 
   @classmethod
   def from_dict(cls, data: dict[str, Any]) -> PythonAction:
     if not data:
       return cls()
-    _reject_unknown_keys(data, {"action_id", "static_kwargs"}, "PythonAction")
+    _reject_unknown_keys(
+        data, {"action_id", "static_kwargs", "dry_run_output"}, "PythonAction"
+    )
     raw_kwargs = data.get("static_kwargs") or {}
     normalized_kwargs = _unwrap_proto_struct_fields(raw_kwargs)
+    dry_run_output: Optional[StructDict] = None
+    if "dry_run_output" in data and data["dry_run_output"] is not None:
+      raw_dry = data["dry_run_output"]
+      if not isinstance(raw_dry, dict):
+        raise ValueError(
+            "PythonAction.dry_run_output must be a mapping (dict), got"
+            f" {type(raw_dry).__name__}."
+        )
+      dry_run_output = StructDict(_unwrap_proto_struct_fields(raw_dry))
     return cls(
         action_id=_str_or_empty(data.get("action_id")),
         static_kwargs=StructDict(normalized_kwargs),
+        dry_run_output=dry_run_output,
     )
 
 
@@ -465,6 +491,7 @@ class OperatorAction:
   """Pauses execution and waits for operator/agent approval and payload."""
 
   instructions: str = ""
+  instructions_template: str = ""
   json_schema: str = ""
 
   def HasField(self, name: str) -> bool:  # pylint: disable=invalid-name
@@ -472,7 +499,11 @@ class OperatorAction:
     return bool(val)
 
   def to_dict(self) -> dict[str, Any]:
-    res: dict[str, Any] = {"instructions": self.instructions}
+    res: dict[str, Any] = {}
+    if self.instructions or not self.instructions_template:
+      res["instructions"] = self.instructions
+    if self.instructions_template:
+      res["instructions_template"] = self.instructions_template
     if self.json_schema:
       res["json_schema"] = self.json_schema
     return res
@@ -482,13 +513,16 @@ class OperatorAction:
     if not data:
       return cls()
     _reject_unknown_keys(
-        data, {"instructions", "json_schema"}, "OperatorAction"
+        data,
+        {"instructions", "instructions_template", "json_schema"},
+        "OperatorAction",
     )
     schema_val = data.get("json_schema")
     if isinstance(schema_val, dict):
       schema_val = json.dumps(schema_val)
     return cls(
         instructions=_str_or_empty(data.get("instructions")),
+        instructions_template=_str_or_empty(data.get("instructions_template")),
         json_schema=_str_or_empty(schema_val),
     )
 
@@ -512,10 +546,12 @@ class SubagentAction:
   SHARE = SubagentWorkspace.SHARE
 
   prompt: str = ""
+  prompt_template: str = ""
   json_schema: str = ""
   context_files: list[str] = field(default_factory=list)
   toolset: SubagentToolset = SubagentToolset.TOOLSET_UNSPECIFIED
   role: str = ""
+  role_template: str = ""
   subagent_type: str = ""
   workspace: SubagentWorkspace = SubagentWorkspace.WORKSPACE_MODE_UNSPECIFIED
   model: str = ""
@@ -538,6 +574,8 @@ class SubagentAction:
     res: dict[str, Any] = {}
     if self.prompt:
       res["prompt"] = self.prompt
+    if self.prompt_template:
+      res["prompt_template"] = self.prompt_template
     if self.json_schema:
       res["json_schema"] = self.json_schema
     if self.context_files:
@@ -546,6 +584,8 @@ class SubagentAction:
       res["toolset"] = SubagentToolset.Name(self.toolset)
     if self.role:
       res["role"] = self.role
+    if self.role_template:
+      res["role_template"] = self.role_template
     if self.subagent_type:
       res["subagent_type"] = self.subagent_type
     if self.workspace != SubagentWorkspace.WORKSPACE_MODE_UNSPECIFIED:
@@ -570,10 +610,12 @@ class SubagentAction:
         data,
         {
             "prompt",
+            "prompt_template",
             "json_schema",
             "context_files",
             "toolset",
             "role",
+            "role_template",
             "subagent_type",
             "workspace",
             "model",
@@ -622,12 +664,14 @@ class SubagentAction:
       )
     return cls(
         prompt=_str_or_empty(data.get("prompt")),
+        prompt_template=_str_or_empty(data.get("prompt_template")),
         json_schema=_str_or_empty(schema_val),
         context_files=context_files,
         toolset=SubagentToolset.from_value(
             data.get("toolset", SubagentToolset.TOOLSET_UNSPECIFIED)
         ),
         role=_str_or_empty(data.get("role")),
+        role_template=_str_or_empty(data.get("role_template")),
         subagent_type=_str_or_empty(data.get("subagent_type")),
         workspace=SubagentWorkspace.from_value(
             data.get("workspace", SubagentWorkspace.WORKSPACE_MODE_UNSPECIFIED)
@@ -697,12 +741,13 @@ class PollingPolicy:
   max_attempts: Optional[int] = None
   poll_tick_action: Optional[PythonAction] = None
   waiting_instructions: str = ""
+  waiting_instructions_template: str = ""
 
   def HasField(self, name: str) -> bool:  # pylint: disable=invalid-name
     val = getattr(self, name, None)
     if name == "poll_tick_action":
       return val is not None and bool(val.action_id)
-    if name == "waiting_instructions":
+    if name in ("waiting_instructions", "waiting_instructions_template"):
       return bool(val)
     return val is not None
 
@@ -718,6 +763,8 @@ class PollingPolicy:
       res["poll_tick_action"] = self.poll_tick_action.to_dict()
     if self.waiting_instructions:
       res["waiting_instructions"] = self.waiting_instructions
+    if self.waiting_instructions_template:
+      res["waiting_instructions_template"] = self.waiting_instructions_template
     return res
 
   @classmethod
@@ -733,6 +780,7 @@ class PollingPolicy:
             "max_attempts",
             "poll_tick_action",
             "waiting_instructions",
+            "waiting_instructions_template",
         },
         "PollingPolicy",
     )
@@ -746,6 +794,176 @@ class PollingPolicy:
             PythonAction.from_dict(tick) if isinstance(tick, dict) else None
         ),
         waiting_instructions=_str_or_empty(data.get("waiting_instructions")),
+        waiting_instructions_template=_str_or_empty(
+            data.get("waiting_instructions_template")
+        ),
+    )
+
+
+class MaxIterationsPolicy(enum.IntEnum):
+  """Behavior when `repeat_until` finishes `max_iterations` without `until`."""
+
+  MAX_ITERATIONS_POLICY_UNSPECIFIED = 0
+  COMPLETE = 1
+  FAIL = 2
+
+  @classmethod
+  def Name(cls, val: int | str) -> str:  # pylint: disable=invalid-name
+    if isinstance(val, str):
+      return val.upper()
+    return cls(val).name
+
+  @classmethod
+  def from_value(cls, val: Any) -> MaxIterationsPolicy:
+    if isinstance(val, MaxIterationsPolicy):
+      return val
+    if val is None or (isinstance(val, str) and not val.strip()):
+      return cls.MAX_ITERATIONS_POLICY_UNSPECIFIED
+    if isinstance(val, int) and not isinstance(val, bool):
+      try:
+        return cls(val)
+      except ValueError:
+        pass
+    if isinstance(val, str):
+      norm = val.strip().upper()
+      if norm in cls.__members__:
+        return cls[norm]
+      if norm.isdigit():
+        try:
+          return cls(int(norm))
+        except ValueError:
+          pass
+    raise ValueError(
+        f"Unknown on_max_iterations policy {val!r}; expected one of"
+        " COMPLETE, FAIL."
+    )
+
+
+@dataclass
+class RepeatUntilBlock:
+  """Bounded compile-time desugared loop block attached to a Stage."""
+
+  MaxIterationsPolicy = MaxIterationsPolicy
+  MAX_ITERATIONS_POLICY_UNSPECIFIED = (
+      MaxIterationsPolicy.MAX_ITERATIONS_POLICY_UNSPECIFIED
+  )
+  COMPLETE = MaxIterationsPolicy.COMPLETE
+  FAIL = MaxIterationsPolicy.FAIL
+
+  max_iterations: int = 0
+  until: str = ""
+  stages: list[Stage] = field(default_factory=list)
+  iteration_vars: dict[str, list[Any]] = field(default_factory=dict)
+  on_max_iterations: MaxIterationsPolicy = (
+      MaxIterationsPolicy.MAX_ITERATIONS_POLICY_UNSPECIFIED
+  )
+  include_history: bool = False
+
+  def HasField(self, name: str) -> bool:  # pylint: disable=invalid-name
+    val = getattr(self, name, None)
+    if name == "include_history":
+      return bool(val)
+    if name == "on_max_iterations":
+      return val != MaxIterationsPolicy.MAX_ITERATIONS_POLICY_UNSPECIFIED
+    return bool(val)
+
+  def to_dict(self) -> dict[str, Any]:
+    res: dict[str, Any] = {}
+    if self.max_iterations:
+      res["max_iterations"] = self.max_iterations
+    if self.until:
+      res["until"] = self.until
+    if self.stages:
+      res["stages"] = [s.to_dict() for s in self.stages]
+    if self.iteration_vars:
+      res["iteration_vars"] = {
+          k: copy.deepcopy(v) for k, v in self.iteration_vars.items()
+      }
+    if (
+        self.on_max_iterations
+        != MaxIterationsPolicy.MAX_ITERATIONS_POLICY_UNSPECIFIED
+    ):
+      res["on_max_iterations"] = MaxIterationsPolicy.Name(
+          self.on_max_iterations
+      )
+    if self.include_history:
+      res["include_history"] = True
+    return res
+
+  @classmethod
+  def from_dict(cls, data: dict[str, Any]) -> RepeatUntilBlock:
+    if not data:
+      return cls()
+    _reject_unknown_keys(
+        data,
+        {
+            "max_iterations",
+            "until",
+            "stages",
+            "iteration_vars",
+            "on_max_iterations",
+            "include_history",
+        },
+        "RepeatUntilBlock",
+    )
+    max_iters = _opt_int(
+        data,
+        "max_iterations",
+        "RepeatUntilBlock",
+        expected="a whole number (an integer)",
+    )
+    raw_stages = data.get("stages")
+    stages_list: list[Stage] = []
+    if raw_stages is not None:
+      if not isinstance(raw_stages, list):
+        raise ValueError(
+            "RepeatUntilBlock.stages must be a list of stages, got"
+            f" {type(raw_stages).__name__}."
+        )
+      for item in raw_stages:
+        if isinstance(item, dict):
+          stages_list.append(Stage.from_dict(item))
+        elif isinstance(item, Stage):
+          stages_list.append(item)
+        else:
+          raise ValueError(
+              "RepeatUntilBlock.stages entries must be stage mappings, got"
+              f" {type(item).__name__}."
+          )
+    raw_vars = parsers.unwrap_proto_list_map(data.get("iteration_vars"))
+    parsed_vars: dict[str, list[Any]] = {}
+    for k, v in raw_vars.items():
+      if not isinstance(k, str):
+        raise ValueError(
+            "RepeatUntilBlock.iteration_vars keys must be strings, got"
+            f" {type(k).__name__}."
+        )
+      if not isinstance(v, list):
+        raise ValueError(
+            f"RepeatUntilBlock.iteration_vars['{k}'] must be a list, got"
+            f" {type(v).__name__}."
+        )
+      parsed_vars[k] = copy.deepcopy(v)
+    raw_hist = data.get("include_history", False)
+    if raw_hist is None:
+      raw_hist = False
+    if not isinstance(raw_hist, bool):
+      raise ValueError(
+          "RepeatUntilBlock.include_history must be a boolean, got"
+          f" {raw_hist!r}."
+      )
+    return cls(
+        max_iterations=0 if max_iters is None else max_iters,
+        until=_parse_opt_str(data.get("until"), "RepeatUntilBlock.until"),
+        stages=stages_list,
+        iteration_vars=parsed_vars,
+        on_max_iterations=MaxIterationsPolicy.from_value(
+            data.get(
+                "on_max_iterations",
+                MaxIterationsPolicy.MAX_ITERATIONS_POLICY_UNSPECIFIED,
+            )
+        ),
+        include_history=raw_hist,
     )
 
 
@@ -761,6 +979,7 @@ class Stage:
   python_action: Optional[PythonAction] = None
   operator_action: Optional[OperatorAction] = None
   subagent_action: Optional[SubagentAction] = None
+  repeat_until: Optional[RepeatUntilBlock] = None
   run_if: str = ""
   trigger_rule: TriggerRule = TriggerRule.ALL_SUCCESS
   retry_policy: Optional[RetryPolicy] = None
@@ -776,7 +995,7 @@ class Stage:
     val = getattr(self, name, None)
     if name in ("python_action", "rollback_action"):
       return val is not None and bool(val.action_id)
-    if name in ("operator_action", "subagent_action"):
+    if name in ("operator_action", "subagent_action", "repeat_until"):
       return val is not None
     if name in ("retry_policy", "polling_policy"):
       return val is not None
@@ -796,6 +1015,8 @@ class Stage:
       res["operator_action"] = self.operator_action.to_dict()
     if self.HasField("subagent_action") and self.subagent_action:
       res["subagent_action"] = self.subagent_action.to_dict()
+    if self.HasField("repeat_until") and self.repeat_until:
+      res["repeat_until"] = self.repeat_until.to_dict()
     if self.run_if:
       res["run_if"] = self.run_if
     if self.trigger_rule != TriggerRule.ALL_SUCCESS:
@@ -831,6 +1052,7 @@ class Stage:
             "python_action",
             "operator_action",
             "subagent_action",
+            "repeat_until",
             "run_if",
             "trigger_rule",
             "retry_policy",
@@ -853,11 +1075,29 @@ class Stage:
     py_act = data.get("python_action")
     op_act = data.get("operator_action")
     sub_act = data.get("subagent_action")
+    rep_block = data.get("repeat_until")
     if sub_act is not None and not isinstance(sub_act, dict):
       raise ValueError(
           f"Stage '{data.get('name', '<unnamed>')}': subagent_action must be a"
           f" mapping, got {type(sub_act).__name__}."
       )
+    if rep_block is not None and not isinstance(rep_block, dict):
+      raise ValueError(
+          f"Stage '{data.get('name', '<unnamed>')}': repeat_until must be a"
+          f" mapping, got {type(rep_block).__name__}."
+      )
+    if rep_block is not None:
+      for other_name, other_val in (
+          ("python_action", py_act),
+          ("operator_action", op_act),
+          ("subagent_action", sub_act),
+      ):
+        if other_val is not None:
+          raise ValueError(
+              f"Stage '{data.get('name', '<unnamed>')}': cannot combine"
+              f" repeat_until with {other_name}; attach actions to inner"
+              " repeat_until.stages."
+          )
     retry = data.get("retry_policy")
     poll = data.get("polling_policy")
     rollback = data.get("rollback_action")
@@ -883,6 +1123,11 @@ class Stage:
         subagent_action=(
             SubagentAction.from_dict(sub_act)
             if isinstance(sub_act, dict)
+            else None
+        ),
+        repeat_until=(
+            RepeatUntilBlock.from_dict(rep_block)
+            if isinstance(rep_block, dict)
             else None
         ),
         run_if=_str_or_empty(data.get("run_if")),

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Sequence
 import dataclasses
 import difflib
 import functools
@@ -114,8 +115,9 @@ def _is_str_only_param(param: Optional[inspect.Parameter]) -> bool:
 class CliWrapper:
   """Wraps a CLI object to parse JSON/boolean flags and print return values."""
 
-  def __init__(self, client: Any):
+  def __init__(self, client: Any, *, suppress_return_print: bool = False):
     self._client = client
+    self._suppress_return_print = suppress_return_print
     if hasattr(client, "__doc__") and client.__doc__:
       self.__doc__ = client.__doc__
 
@@ -176,7 +178,7 @@ class CliWrapper:
             for k, v in kwargs.items()
         }
         res = attr(*parsed_args, **parsed_kwargs)
-        if res is not None:
+        if res is not None and not self._suppress_return_print:
           print(_format_result(res))
         return None
 
@@ -251,6 +253,7 @@ def _render_command_help(cmd_name: str, target: Any) -> str:
         flags.append(f"[--{name}=<value>]")
       else:
         flags.append(f"[--{name}={default}]")
+  flags.append("[--json]")
   usage = f"Usage: lightflow {cmd_name} " + " ".join(flags)
   return f"{usage}\n\n{doc}".strip()
 
@@ -294,7 +297,7 @@ def _dispatch_argv(wrapper: CliWrapper, argv: list[str]) -> None:
     sys.exit(0)
   if not argv or argv[0] in ("-h", "--help", "help"):
     print(
-        f"Usage: lightflow <{'|'.join(commands)}> [--key=value ...]"
+        f"Usage: lightflow <{'|'.join(commands)}> [--key=value ...] [--json]"
         "  (also: --help, --version)"
     )
     client_doc = getattr(getattr(wrapper, "_client", None), "__doc__", "")
@@ -327,6 +330,9 @@ def _dispatch_argv(wrapper: CliWrapper, argv: list[str]) -> None:
     if tok in ("-h", "--help"):
       print(_render_command_help(cmd_name, target))
       sys.exit(0)
+    if tok == "--":
+      pos_args.extend(argv[i + 1 :])
+      break
     if tok.startswith("--"):
       body = tok[2:]
       if "=" in body:
@@ -432,12 +438,137 @@ def _dispatch_argv(wrapper: CliWrapper, argv: list[str]) -> None:
     ) from None
 
 
-def run_cli() -> None:
+def run_cli(argv: Optional[Sequence[str]] = None) -> None:
   """Runs the Lightflow CLI."""
   lib.state_lib._ensure_utf8_stdio()  # pylint: disable=protected-access
   interrupted = False
+  cli_argv = list(sys.argv[1:] if argv is None else argv)
   try:
-    _dispatch_argv(CliWrapper(lib.LightflowRunnerCLI()), sys.argv[1:])
+    no_json_argv, json_mode = lib.state_lib.extract_json_flag(cli_argv)
+  except ValueError as e:
+    print(f"Error: {e}", file=sys.stderr)
+    sys.exit(lib.EXIT_FAILED)
+
+  command = lib.state_lib.extract_cli_command(no_json_argv)
+  cli = lib.LightflowRunnerCLI()
+
+  if json_mode:
+    exit_code = 0
+    should_exit = False
+    default_state = "OK"
+    err_text: Optional[str] = None
+    default_env_note = ""
+    with lib.state_lib.redirect_stdout_to_stderr():
+      try:
+        if no_json_argv and no_json_argv[0] in ("-V", "--version", "version"):
+          cli._last_json_result = {"state": "OK", "version": _VERSION}  # pylint: disable=protected-access
+        elif not command:
+          raise ValueError("Missing subcommand.")
+        else:
+          _dispatch_argv(
+              CliWrapper(cli, suppress_return_print=True), no_json_argv
+          )
+      except SystemExit as e:
+        raw_code = e.code
+        if raw_code in (None, 0):
+          exit_code = 0
+          should_exit = True
+          default_state = "OK"
+        else:
+          exit_code = raw_code if isinstance(raw_code, int) else lib.EXIT_FAILED
+          should_exit = True
+          default_state = "ERROR"
+          err_text = (
+              str(raw_code)
+              if isinstance(raw_code, str) and raw_code.strip()
+              else f"CLI exited with code {exit_code}."
+          )
+      except (
+          engine.OperatorActionSuspended,
+          lib.LightflowAlreadyPausedError,
+      ) as e:
+        if str(e).strip():
+          print(f"\n{e}")
+        exit_code = lib.EXIT_SUSPENDED
+        should_exit = True
+        default_state = "PAUSED"
+      except (
+          engine.SubagentDispatchSuspended,
+          lib.LightflowSubagentDispatchedError,
+      ):
+        exit_code = lib.EXIT_DISPATCHED
+        should_exit = True
+        default_state = "DISPATCHED"
+      except lib.LightflowAlreadyCompletedError:
+        exit_code = 0
+        should_exit = True
+        default_state = "COMPLETED"
+      except lib.LightflowWaitingError as e:
+        exit_code = lib.EXIT_WAITING
+        should_exit = True
+        default_state = "WAITING"
+        default_env_note = getattr(e, "env_note", "") or ""
+      except lib.LightflowRunFailedError as e:
+        exit_code = lib.EXIT_FAILED
+        should_exit = True
+        default_state = "FAILED"
+        err_text = str(e)
+        default_env_note = getattr(e, "env_note", "") or ""
+      except lib.LightflowStateNotFoundError as e:
+        exit_code = lib.EXIT_NO_STATE
+        should_exit = True
+        default_state = "NOT_FOUND"
+        err_text = str(e)
+      except lib.LightflowRunningError as e:
+        exit_code = lib.EXIT_RUNNING
+        should_exit = True
+        default_state = "RUNNING"
+        if not cli._last_json_result:  # pylint: disable=protected-access
+          err_text = str(e)
+      except KeyboardInterrupt:
+        interrupted = True
+        exit_code = 130
+        should_exit = True
+        default_state = "INTERRUPTED"
+        err_text = (
+            "Lightflow interrupted (SIGINT). Saved state is preserved; run"
+            " 'status' or 'resume' to continue."
+        )
+      except Exception as e:  # pylint: disable=broad-except
+        exit_code = lib.EXIT_FAILED
+        should_exit = True
+        default_state = "ERROR"
+        err_text = str(e)
+      finally:
+        if not interrupted:
+          try:
+            engine.wait_for_notifications(timeout=3.0)
+          except KeyboardInterrupt:
+            interrupted = True
+            exit_code = 130
+            should_exit = True
+            default_state = "INTERRUPTED"
+            err_text = (
+                "Lightflow interrupted (SIGINT). Saved state is preserved; run"
+                " 'status' or 'resume' to continue."
+            )
+
+    envelope = lib.state_lib.finalize_json_envelope(
+        cli._last_json_result,  # pylint: disable=protected-access
+        command=command,
+        exit_code=exit_code,
+        default_state=default_state,
+        error=err_text,
+        default_env_note=default_env_note,
+    )
+    sys.stdout.write(lib.state_lib.dumps_json_envelope(envelope) + "\n")
+    sys.stdout.flush()
+    if should_exit:
+      sys.exit(exit_code)
+    return
+
+  try:
+    _dispatch_argv(CliWrapper(cli), no_json_argv)
   except (
       engine.OperatorActionSuspended,
       lib.LightflowAlreadyPausedError,

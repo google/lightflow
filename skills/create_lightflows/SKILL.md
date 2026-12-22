@@ -1,6 +1,6 @@
 ---
 name: create_lightflows
-description: Guides the design, authoring, compilation, and verification of new Python DAG workflows using Lightflow (YAML or JSON), including `python_action`, `operator_action`, `polling_policy`, `subagent_action`, and `max_concurrency`. Use when building a new multi-stage pipeline, authoring `actions.py` and `lightflow.yaml`, or scaffolding a workflow with the `create_lightflow` meta-workflow. For merely running or resuming an existing workflow, use `run_lightflows` instead.
+description: Guides the design, authoring, compilation, and verification of new Python DAG workflows using Lightflow (YAML or JSON), including `python_action`, `operator_action`, `polling_policy`, `subagent_action`, `repeat_until`, and `max_concurrency`. Use when building a new multi-stage pipeline, authoring `actions.py` and `lightflow.yaml`, or scaffolding a workflow with the `create_lightflow` meta-workflow. For merely running or resuming an existing workflow, use `run_lightflows` instead.
 ---
 
 # Creating Lightflow Workflows (`create_lightflows`)
@@ -55,6 +55,7 @@ A step that…                                                                  
 ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------- | -------
 runs a command, calls an API, transforms data, writes a file                         | `python_action`                                                                  | deterministic, testable, retryable; the agent never re-derives it
 needs isolated subagent reasoning (review, draft, fan-out) with scoped files & tools | `subagent_action` (`prompt`, optional `context_files`, `toolset`, `json_schema`) | runs in a fresh isolated subagent (`exit 6`) with controlled toolset, schema validation, and secret redaction
+iteratively builds, tests, reviews, and fixes until a check passes                   | `repeat_until` (`max_iterations`, `until`, `stages`)                             | unrolls bounded passes statically with resumable checkpoints, early exit, and a typed collector summary
 needs a human decision or main-thread operator sign-off                              | `operator_action` whose `instructions` say who/what must be confirmed            | pauses with `exit 2` and records who decided and from which session
 
 Worked example. A skill that reads:
@@ -95,7 +96,7 @@ stages:
       toolset: NONE
       context_files:
         - "payload.outputs.group_by_service.grouped_path"
-      prompt: "'Draft a 5-line summary of the ' + string(payload.outputs.group_by_service.count) + ' attached incidents grouped by service.'"
+      prompt_template: "Draft a 5-line summary of the ${payload.outputs.group_by_service.count} attached incidents grouped by service."
       json_schema:
         type: object
         required: [summary_md]
@@ -105,7 +106,7 @@ stages:
   - name: lead_confirms                         # step 3: a person decides
     run_after: [draft_summary]
     operator_action:
-      instructions: "'Ask the on-call lead to confirm this summary before it is posted: ' + payload.outputs.draft_summary.summary_md"
+      instructions_template: "Ask the on-call lead to confirm this summary before it is posted: ${payload.outputs.draft_summary.summary_md}"
   - name: post_to_channel                       # step 4: mechanical
     run_after: [lead_confirms]
     python_action:
@@ -133,8 +134,9 @@ strict_expressions: true
 # max_concurrency: 4
 # Optional: payload keys (any depth) shown as <redacted> in the visualizer,
 # status --verbose, dry-run output, and subagent_action dispatches (and rejected
-# at compile time in subagent_action.prompt, context_files, and repair-enabled
-# post_condition). passport.json keeps the real values.
+# at compile time in subagent_action.prompt/_template, role_template,
+# context_files, and repair-enabled post_condition). passport.json keeps the
+# active values.
 secret_keys: [api_token]
 
 actions:
@@ -164,8 +166,7 @@ stages:
     description: Operator approval gate
     run_after: [fetch]
     operator_action:
-      # CEL-like expression: string literals MUST be quoted inside the string.
-      instructions: "'Ready to publish: ' + payload.outputs.fetch.summary"
+      instructions_template: "Ready to publish: ${payload.outputs.fetch.summary}"
       json_schema:
         type: object
         required: [approved]
@@ -214,11 +215,13 @@ def fetch_metrics(
     so untouched pass-through keys are omitted from `payload.outputs.<stage>`);
     avoid shallow copies like `{**payload, "k": v}`.
 3.  **Cross-Check `payload.outputs.<stage>` Against `run_after`**: Any stage
-    whose `run_if`, `post_condition`, `instructions`, `waiting_instructions`,
-    `subagent_action.prompt`, or `subagent_action.context_files` reads
+    whose `run_if`, `post_condition`, `instructions[_template]`,
+    `waiting_instructions[_template]`, `subagent_action.prompt[_template]`,
+    `subagent_action.role_template`, or `subagent_action.context_files` reads
     `payload.outputs.<upstream>.<key>` must list `<upstream>` (directly or
     transitively) in `run_after` (`post_condition` may also read
-    `payload.outputs.<self>`).
+    `payload.outputs.<self>`). `compile()` also rejects undefined bare
+    identifiers and invalid built-in arity before the run starts.
 4.  **Timeouts, Polling & Resilience**: Set stage-level `timeout_seconds`
     (`0`–`86400`; `0` disables the bound) on a stage to bound a `python_action`
     (or individual poll tick); for long-running external jobs, prefer
@@ -228,6 +231,11 @@ def fetch_metrics(
     progress. Use `retry_policy` for transient errors and `rollback_action` /
     `trigger_rule: ALL_DONE` for cleanup; keep cleanup stages idempotent, since
     an `ALL_DONE` stage that ran on a failure path runs again after `resume`.
+    When you want `dry_run` to trace downstream branches without adding a
+    `dry_run=True` branch inside `actions.py`, set declarative `dry_run_output`
+    on `python_action` or `poll_tick_action` (precedence: `--payload`
+    `outputs.<stage>` seed > `dry_run_output` > `dry_run=True` callable;
+    disallowed on `rollback_action`, cannot contain reserved key `"outputs"`).
 
     A polling stage in YAML (prefer `poll_tick_action`; setting both
     `poll_tick_action` and stage-level `python_action` is rejected, while
@@ -238,7 +246,7 @@ def fetch_metrics(
       run_after: [submit_job]
       polling_policy:
         condition: "payload.outputs.await_job.status == 'READY'"
-        waiting_instructions: "'Check job status at ' + payload.outputs.await_job.url"
+        waiting_instructions_template: "Check job status at ${payload.outputs.await_job.url}"
         interval_seconds: 5
         timeout_seconds: 600        # or max_attempts: 120
         poll_tick_action:
@@ -256,24 +264,29 @@ def fetch_metrics(
     both must set `trigger_rule: NONE_FAILED` to run (the default `ALL_SUCCESS`
     skips it because an upstream was skipped; `ALL_DONE` would also run it after
     an upstream *failure*, which is only right for cleanup stages). `dry_run`
-    points this out when it sees it.
+    points this out when it sees it. Use `stage_status('s')`, `succeeded('s')`,
+    `skipped('s')`, or `failed('s')` (literal transitive `run_after` ancestors
+    only, never self) to inspect upstream outcomes in join or cleanup
+    expressions (e.g. `succeeded('opt') && payload.outputs.opt.score > 0`).
 6.  **Optional Keys with `has(...)`**: Under `strict_expressions`, read a key
     that may be absent (e.g. an optional gate field) as
     `!has(payload.outputs.gate.note) || payload.outputs.gate.note != 'skip'`.
     `has()` never raises.
 7.  **Strict Expressions \& Explicit Namespaces**: Set top-level
     `strict_expressions: true` on new lightflows so a misspelled or
-    not-yet-populated key in `run_if` / `post_condition` / `condition` /
-    `waiting_instructions` / `instructions` / `subagent_action.prompt` /
-    `subagent_action.context_files` fails the stage instead of silently
-    evaluating to `null` (guard optional keys with `has(...)`). Read upstream
-    values as `payload.outputs.<stage>.<key>`: in sequential
-    (`max_concurrency: 1`) workflows the top-level mirror is last-writer-wins
-    across stages (and the engine warns when a stage overwrites a top-level key
-    that an expression reads); in parallel (`max_concurrency > 1`) workflows
-    stages write strictly to `payload.outputs.<stage>`. `outputs` is a reserved
-    top-level key (`start --payload` may not set it; `dry_run --payload` may
-    seed `outputs.<stage>` to simulate downstream branches).
+    not-yet-populated key in `run_if` / `post_condition` / `repeat_until.until`
+    / `condition` / `waiting_instructions[_template]` /
+    `instructions[_template]` / `subagent_action.prompt[_template]` /
+    `subagent_action.role_template` / `subagent_action.context_files` fails the
+    stage instead of silently evaluating to `null` (guard optional keys with
+    `has(...)`). Read upstream values as `payload.outputs.<stage>.<key>`: in
+    sequential (`max_concurrency: 1`) workflows the top-level mirror is
+    last-writer-wins across stages (and the engine warns when a stage overwrites
+    a top-level key that an expression reads); in parallel
+    (`max_concurrency > 1`) workflows stages write strictly to
+    `payload.outputs.<stage>`. `outputs` is a reserved top-level key
+    (`start --payload` may not set it; `dry_run --payload` may seed
+    `outputs.<stage>` to simulate downstream branches).
 8.  **Parallel Fan-Out (`max_concurrency`)**: Set `max_concurrency` (`2`–`64`,
     default `1`) with `strict_expressions: true` to run independent branches on
     bounded worker threads with serialized `Passport` commits. Parallel
@@ -284,26 +297,30 @@ def fetch_metrics(
     deltas; pass `--max_concurrency=<1..N>` to throttle down (e.g. `1` to debug
     sequentially; values above the manifest ceiling are rejected). See
     `examples/parallel_release_checks/`.
-9.  **Isolated Subagents (`subagent_action`)**: Delegate judgment-heavy stages
-    to isolated subagents with a CEL `prompt` (**even static prompts must be
-    quoted as CEL string literals**, e.g. `"'Summarize the attached file.'"`),
+9.  **Isolated Subagents (`subagent_action`) & `${...}` Templates**: Delegate
+    judgment-heavy stages to isolated subagents with a required
+    `prompt_template` (plain text / Markdown `|` block with `${...}` CEL
+    interpolation — bare `$14.2M` is literal, `$$` escapes `${`, no inner quotes
+    needed; mutually exclusive with raw CEL `prompt`; `instructions_template`,
+    `waiting_instructions_template`, and `role_template` work the same way),
     optional `json_schema` (defaults to `{"type": "object"}`), optional
     `context_files` (list of CEL expressions resolving to file path `str` or
     `list[str]` so large artifacts stay out of `passport.json`), and `toolset`
     (`READ_WRITE` default, `READ_ONLY`, or `NONE`, which pre-validates UTF-8 &
     128 KiB total before exit 6, inlines `context_files`, and instructs the
-    subagent not to invoke tools). Optional fields: `role`, `subagent_type`
-    (explicit host override, e.g. `research`, `self`, `Explore`), `workspace`
-    (`INHERIT`/`inherit`, `BRANCH`/`branch`, `SHARE`/`share`; `branch`/`share`
-    are ephemeral — commit/push or return patches in JSON output), `model`,
-    `inherit_context` (`false` default; set `true` to forward bounded parent
-    context), and `max_repairs` (`0`–`10`, default `0`: automatic exit-6
-    re-dispatch with redacted failure feedback when `json_schema`,
-    serialization, or `post_condition` fails). Subagent outputs are always
-    written strictly to `payload.outputs.<stage>` (even when
-    `max_concurrency: 1`). Supports stage-level `timeout_seconds`,
-    `post_condition`, `protected_paths`, `effects`, and `rollback_action` (not
-    `retry_policy`); `secret_keys` are rejected in `prompt`, `context_files`,
+    subagent not to invoke tools). Optional fields: `role` or `role_template`
+    (single-line dynamic title), `subagent_type` (explicit host override, e.g.
+    `research`, `self`, `Explore`), `workspace` (`INHERIT`/`inherit`,
+    `BRANCH`/`branch`, `SHARE`/`share`; `branch`/`share` are ephemeral —
+    commit/push or return patches in JSON output), `model`, `inherit_context`
+    (`false` default; set `true` to forward bounded parent context), and
+    `max_repairs` (`0`–`10`, default `0`: automatic exit-6 re-dispatch with
+    redacted failure feedback when `json_schema`, serialization, or
+    `post_condition` fails). Subagent outputs are always written strictly to
+    `payload.outputs.<stage>` (even when `max_concurrency: 1`). Supports
+    stage-level `timeout_seconds`, `post_condition`, `protected_paths`,
+    `effects`, and `rollback_action` (not `retry_policy`); `secret_keys` are
+    rejected in `prompt`/`prompt_template`, `role_template`, `context_files`,
     and repair-enabled `post_condition` at compile time and redacted at runtime.
     Exits with code `6` (`DISPATCHED`). Use `operator_action` (`exit 2`) when
     you need the main agent or a human with full conversation context; use
@@ -319,9 +336,9 @@ def fetch_metrics(
         role: Breaking Change Auditor
         context_files:
           - "payload.outputs.prepare_inputs.changelog_path"
-        prompt: >-
-          'Inspect the attached changelog for ' + payload.outputs.prepare_inputs.version +
-          ' and list any breaking API changes. Return strict JSON.'
+        prompt_template: >-
+          Inspect the attached changelog for ${payload.outputs.prepare_inputs.version}
+          and list any breaking API changes. Return strict JSON.
         json_schema:
           type: object
           additionalProperties: false
@@ -367,7 +384,7 @@ def fetch_metrics(
         subagent_action:
           toolset: NONE
           max_repairs: 2
-          prompt: "'Synthesize verdict from reviews. Return strict JSON.'"
+          prompt_template: "Synthesize verdict from reviews. Return strict JSON."
       - name: publish_report
         run_after: [synthesize_verdict]
         effects:
@@ -375,6 +392,80 @@ def fetch_metrics(
           - "notify: release channel"   # quote strings containing ": "
         python_action:
           action_id: publish_review_report
+    ```
+11. **Bounded Refinement Loops (`repeat_until`)**: Declare a stage with
+    `repeat_until:` to unroll a bounded refinement loop (`max_iterations`
+    `1`–`25`) statically at compile time into ordinary stages
+    `<loop>__<i>__<inner>` plus a synthetic collector stage `<loop>`. Loop and
+    inner stage names cannot start with `_` or contain `__` (outer stages cannot
+    start with `<loop>__` or depend on/read internal `<loop>__<i>__<inner>`
+    stages, inner names cannot collide with outer stages, and nested
+    `repeat_until` is disallowed). Place `effects`, `protected_paths` (or
+    top-level `protected_paths`), `timeout_seconds`, `retry_policy`,
+    `polling_policy`, and `rollback_action` on inner stages, not on the outer
+    `repeat_until` stage (optional `post_condition` is allowed on the outer
+    collector). Set a strict-boolean `until` CEL expression over the iteration's
+    outputs, `on_max_iterations` (`COMPLETE` default or `FAIL`), optional
+    `include_history: true`, and optional `iteration_vars` (mapping of variable
+    names to lists of exact length `max_iterations`; no keys may match
+    `secret_keys` at any depth). Inside the loop body and `until`, reference
+    `loop.index` (`1..N`), `loop.is_first`, `loop.is_last`,
+    `loop.max_iterations`, `loop.vars.<k>`, `loop.prev.<inner>.<field>` (guard
+    on pass 1 with `!loop.is_first`, `loop.is_first ? ... : ...`, or
+    `has(loop.prev.<inner>.<field>)`), and `payload.outputs.<inner>` (never
+    `loop.*` outside the loop). Inner stages and collector `<loop>` always write
+    outputs-only (`payload.outputs.<stage>`); inside Python `actions.py`, read
+    sibling or prior-pass inner outputs under expanded keys
+    `payload["outputs"][f"<loop>__{pass_idx}__<inner>"]` (pass
+    `pass_idx: "${loop.index}"` in `static_kwargs`). For an `operator_action`
+    inside `repeat_until`, resolve with `--resolution=APPROVE` plus a
+    verdict/score field checked by `until` (`--resolution=REJECT` fails the
+    stage and stops the loop). Downstream stages depend on `<loop>` and read
+    `payload.outputs.<loop>.converged`, `iterations_run`, `max_iterations`,
+    `last.<inner>`, and `history`. After `on_max_iterations: FAIL`, bumping
+    `max_iterations` (and extending `iteration_vars`) and running `resume`
+    continues from pass `N+1` without repeating completed passes. See
+    `examples/adversarial_code_hardening/`:
+
+    ```yaml
+    - name: harden_loop
+      run_after: [seed_code]
+      repeat_until:
+        max_iterations: 3
+        until: "payload.outputs.audit.rating >= 9 && size(payload.outputs.audit.blockers) == 0"
+        on_max_iterations: FAIL
+        include_history: true
+        iteration_vars:
+          focus:
+            - correctness
+            - edge_cases
+            - polish
+        stages:
+          - name: patch
+            python_action:
+              action_id: apply_patch
+              static_kwargs:
+                pass_idx: "${loop.index}"
+                focus: "${loop.vars.focus}"
+          - name: audit
+            run_after: [patch]
+            subagent_action:
+              toolset: READ_ONLY
+              role_template: "Adversarial Reviewer (Pass ${loop.index}/${loop.max_iterations}: ${loop.vars.focus})"
+              prompt_template: "Audit ${payload.outputs.patch.artifact_path} (${loop.vars.focus}). Prior blockers: ${loop.is_first ? 'none' : string(loop.prev.audit.blockers)}. Return strict JSON."
+              json_schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - rating
+                  - blockers
+                properties:
+                  rating:
+                    type: integer
+                  blockers:
+                    type: array
+                    items:
+                      type: string
     ```
 
 ## 4. Validating Your New Workflow

@@ -29,26 +29,31 @@ and `cleanup` need only `--log_id`; if the manifest file moved, pass
 `--lightflow=<new path>` once to `status` or `resume` and it is re-recorded.
 
 ```bash
-lightflow start --lightflow=<dir_or_manifest> --log_id=<run_id> [--payload='{...}' | --payload=@file.json] [--max_concurrency=<1..64>] [--max_poll_wait_seconds=<N>]
-lightflow dry_run --lightflow=<dir_or_manifest> [--payload='{...}'] [--max_concurrency=<1..64>]  # preview DAG, expressions, schemas, and outputs-only isolation (or `start ... --dry_run`)
+lightflow start --lightflow=<dir_or_manifest> --log_id=<run_id> [--state_dir=<dir>] [--payload='{...}' | --payload=@file.json] [--max_concurrency=<1..64>] [--max_poll_wait_seconds=<N>]
+lightflow dry_run --lightflow=<dir_or_manifest> [--state_dir=<dir>] [--payload='{...}'] [--max_concurrency=<1..64>]  # preview DAG, expressions, schemas, and outputs-only isolation (or `start ... --dry_run`)
 
 # Resolve a paused gate once its Instructions are satisfied (APPROVE sets approved=true itself;
 # pass --max_concurrency=<1..N> on parallel manifests to throttle down, 1 to serialize; cannot exceed manifest ceiling)
 lightflow resume --log_id=<id> --stage=<gate_stage> --resolution=APPROVE [--payload='{...}' | --payload=@file.json] [--max_concurrency=<1..64>]
 lightflow resume --log_id=<id> --stage=<gate_stage> --resolution=REJECT --comment="..."   # runs rollback_action; dependents are blocked
 
-# Submit a dispatched (or failed) subagent_action stage manually (advances automatically), report failure, or run bare `resume` after receipts are written
+# Submit a dispatched (or failed) subagent_action stage manually (advances automatically), report failure, re-dispatch a failed receipt in one step, or run bare `resume` after receipts are written
 lightflow resume --log_id=<id> --stage=<subagent_stage> --payload=@result.json   # preferred when JSON contains quotes; --payload='{...}' also works
 lightflow resume --log_id=<id> --stage=<subagent_stage> --status=FAILED --error='reason'
+lightflow resume --log_id=<id> --stage=<subagent_stage> --redispatch             # ingests ready receipts (preserving siblings) and re-dispatches in one call
 
-# After fixing a failed stage or re-probing a waiting poll (--max_poll_wait_seconds=0 runs 1 tick and yields exit 5 if unmet)
-lightflow resume --log_id=<id> [--payload='{...}'] [--max_concurrency=<1..64>] [--max_poll_wait_seconds=<N>]
+# After fixing a failed stage or re-probing a waiting poll (pass --state_dir=<dir> on stateful verbs to relocate state without env vars)
+lightflow resume --log_id=<id> [--state_dir=<dir>] [--payload='{...}'] [--max_concurrency=<1..64>] [--max_poll_wait_seconds=<N>]
 
-lightflow status --log_id=<id>     # one line per stage + any paused gate's Instructions, Schema, resume command; --verbose adds payload + stamp log
-lightflow list                     # every saved run: log ID, lightflow, state, last activity, manifest
-lightflow visualize --log_id=<id> --output=viz.html
-lightflow cleanup --log_id=<id>    # deletes saved state and local subagent dispatch bundles; workflow artifacts on disk are untouched
+lightflow status --log_id=<id> [--state_dir=<dir>] [--json]  # one line per stage + receipt status ([COMPLETED]/[FAILED]/[CORRUPT]) + paused gate Instructions/Schema; --verbose adds payload + stamp log
+lightflow list [--state_dir=<dir>] [--json]            # every saved run: log ID, lightflow, state, last activity, manifest
+lightflow visualize --log_id=<id> [--state_dir=<dir>] --output=viz.html
+lightflow cleanup --log_id=<id> [--state_dir=<dir>]    # deletes saved state and local subagent dispatch bundles; workflow artifacts on disk are untouched
 ```
+
+> Append `--json` to any subcommand to emit a single secret-redacted JSON
+> envelope (`schema_version: 1`) on `stdout` while routing human banners and
+> action stdout to `stderr` (exit codes `0`–`6` and `130` unchanged).
 
 ## 2. Exit Codes & Governance
 
@@ -58,15 +63,24 @@ lightflow cleanup --log_id=<id>    # deletes saved state and local subagent disp
     Never run `run_<id>.py` with `python3` (use `run_workflow` on Antigravity;
     on Claude Code / Codex / other hosts read `dispatch_<id>.json`, spawn
     isolated subagent(s) honoring `toolset`, `context_files`, `workspace`, and
-    `inherit_context`, and write atomic `result_<stage>.json` receipts or submit
-    via `--stage=<name> --payload=@result.json` / `--payload='{...}'`), then run
+    `inherit_context`, and write atomic `<batch_dir>/result_<stage>.json`
+    receipts (`{"dispatch_id": "...", "stage_name": "...", "status":
+    "COMPLETED"|"FAILED", "output": {...}|"error": "..."}`) or submit via
+    `--stage=<name> --payload=@result.json` / `--payload='{...}'`), then run
     bare `lightflow resume --log_id=<id>` (bare `resume` is only needed after
     receipts or `run_workflow`; `--stage=... --payload=...` advances
     automatically). If a stage declares `max_repairs > 0` and a receipt fails
     `json_schema` or `post_condition`, `resume` automatically re-dispatches with
     feedback and exits `6` again until valid or exhausted (`protected_paths`
     tamper failures fail immediately with exit `1` and are never auto-repaired).
-    See
+    If a receipt failed externally (`status` marks it `[FAILED: ...]`),
+    re-dispatch in one step with
+    `lightflow resume --log_id=<id> --stage=<name> --redispatch` (preserves
+    sibling `COMPLETED` receipts; aborts on missing receipts, `protected_paths`
+    tamper, failed/skipped rollback, or exhausted `max_repairs`). Pass
+    `--state_dir=<dir>` on stateful verbs (`start`, `resume`, `status`, `list`,
+    `cleanup`, `dry_run`, `visualize`) instead of `LIGHTFLOW_STATE_DIR` to embed
+    the state path directly in printed resume commands. See
     [docs/reference.md](https://github.com/google/lightflow/blob/main/docs/reference.md)
     for details.
 -   **`2` SUSPENDED at an `operator_action`**: follow the printed
@@ -90,3 +104,10 @@ lightflow cleanup --log_id=<id>    # deletes saved state and local subagent disp
     and `resume` once it holds (use `--max_poll_wait_seconds=0` to probe once
     without blocking). Use `--verbose` only when you need the payload, stamp
     log, or Mermaid diagram.
+-   **Bounded loops (`repeat_until`)**: Loops expand into stages named
+    `<loop>__<i>__<inner>` plus a collector `<loop>` (default `status` collapses
+    trailing skipped passes; use `--verbose` or `--json` for every expanded
+    stage). If a loop exits `1` because `on_max_iterations: FAIL` was reached,
+    increase `max_iterations` (and add matching `iteration_vars` entries if
+    used) in the manifest and run `lightflow resume --log_id=<id>` to continue
+    from pass `N+1` without re-running completed passes.

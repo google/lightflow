@@ -25,13 +25,14 @@ import sys
 import threading
 import time
 import traceback
-from typing import Any, Callable, Collection, Optional, Sequence
+from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
   from . import cel_lite
   from . import compiler as compiler_lib
   from . import executor as executor_lib
+  from . import expander
   from . import integrity
   from . import notifications
   from . import parallel as parallel_lib
@@ -44,6 +45,7 @@ except ImportError:
   from lightflow import cel_lite  # pyrefly: ignore[missing-import]
   from lightflow import compiler as compiler_lib  # pyrefly: ignore[missing-import]
   from lightflow import executor as executor_lib  # pyrefly: ignore[missing-import]
+  from lightflow import expander  # pyrefly: ignore[missing-import]
   from lightflow import integrity  # pyrefly: ignore[missing-import]
   from lightflow import notifications  # pyrefly: ignore[missing-import]
   from lightflow import parallel as parallel_lib  # pyrefly: ignore[missing-import]
@@ -74,6 +76,10 @@ SubagentDispatchSuspended = cel_lite.SubagentDispatchSuspended
 ManualGateSuspended = cel_lite.ManualGateSuspended
 
 parse_expression = cel_lite.parse_expression
+scan_template = cel_lite.scan_template
+template_to_cel = cel_lite.template_to_cel
+extract_stage_status_refs = cel_lite.extract_stage_status_refs
+extract_undefined_identifiers = cel_lite.extract_undefined_identifiers
 extract_payload_output_stage_refs = cel_lite.extract_payload_output_stage_refs
 extract_top_level_payload_refs = cel_lite.extract_top_level_payload_refs
 extract_payload_key_refs = cel_lite.extract_payload_key_refs
@@ -115,7 +121,12 @@ is_rearmed_stamp = payload_lib.is_rearmed_stamp
 is_poll_resume_stamp = payload_lib.is_poll_resume_stamp
 is_subagent_dispatch_stamp = payload_lib.is_subagent_dispatch_stamp
 is_subagent_repair_stamp = payload_lib.is_subagent_repair_stamp
+is_subagent_redispatch_stamp = payload_lib.is_subagent_redispatch_stamp
+is_subagent_repair_exhausted_stamp = (
+    payload_lib.is_subagent_repair_exhausted_stamp
+)
 is_protected_path_failure_stamp = payload_lib.is_protected_path_failure_stamp
+cel_stage_status_from_stamp = payload_lib.cel_stage_status_from_stamp
 is_program_changed_stamp = payload_lib.is_program_changed_stamp
 subagent_repair_attempts_used = payload_lib.subagent_repair_attempts_used
 latest_subagent_repair_feedback = payload_lib.latest_subagent_repair_feedback
@@ -127,6 +138,7 @@ PASSPORT_FORMAT_VERSION = payload_lib.PASSPORT_FORMAT_VERSION
 passport_to_json = payload_lib.passport_to_json
 passport_from_json = payload_lib.passport_from_json
 static_kwargs_dict = payload_lib.static_kwargs_dict
+dry_run_output_dict = payload_lib.dry_run_output_dict
 effective_retry_policy = payload_lib.effective_retry_policy
 
 # ------------------- COMPILER & EXECUTOR HELPERS -------------------
@@ -137,10 +149,22 @@ MAX_CONCURRENCY_LIMIT = compiler_lib.MAX_CONCURRENCY_LIMIT
 effective_max_concurrency = compiler_lib.effective_max_concurrency
 effective_subagent_toolset = compiler_lib.effective_subagent_toolset
 effective_subagent_workspace = compiler_lib.effective_subagent_workspace
+effective_operator_instructions_expr = (
+    compiler_lib.effective_operator_instructions_expr
+)
+effective_waiting_instructions_expr = (
+    compiler_lib.effective_waiting_instructions_expr
+)
+effective_subagent_prompt_expr = compiler_lib.effective_subagent_prompt_expr
+effective_subagent_role_expr = compiler_lib.effective_subagent_role_expr
 MAX_SUBAGENT_REPAIRS = compiler_lib.MAX_SUBAGENT_REPAIRS
 effective_subagent_max_repairs = compiler_lib.effective_subagent_max_repairs
 effective_stage_protected_paths = compiler_lib.effective_stage_protected_paths
 is_outputs_only_lightflow = compiler_lib.is_outputs_only_lightflow
+collect_static_secret_values = compiler_lib.collect_static_secret_values
+expand_loops = expander.expand_loops
+LoopCollectorSpec = expander.LoopCollectorSpec
+LoopMetadata = expander.LoopMetadata
 PROGRAM_AUDIT_STAGE = integrity.PROGRAM_AUDIT_STAGE
 compute_program_digests = integrity.compute_program_digests
 diff_program_digests = integrity.diff_program_digests
@@ -174,6 +198,176 @@ _PrepKind = executor_lib._PrepKind
 _PreparedStage = executor_lib._PreparedStage
 _DeferredSubagentDispatch = executor_lib._DeferredSubagentDispatch
 _StageOutcome = executor_lib._StageOutcome
+
+
+def check_shrunk_loop_orphans(
+    loop_metadata: expander.LoopMetadata,
+    passport: Optional[schema.Passport],
+    *,
+    loop_name: Optional[str] = None,
+) -> None:
+  """Raises `EngineError` if `passport` has stamps beyond `max_iterations`."""
+  if (
+      passport is None
+      or not isinstance(loop_metadata, expander.LoopMetadata)
+      or not loop_metadata.has_loops
+  ):
+    return
+  sep = expander._LOOP_STAGE_SEPARATOR
+  if loop_name is not None:
+    spec_only = loop_metadata.get_collector(loop_name)
+    targets = [(loop_name, spec_only)] if spec_only is not None else []
+  else:
+    targets = list(loop_metadata.collectors.items())
+  for cur_loop_name, spec in targets:
+    prefix = f"{cur_loop_name}{sep}"
+    body_set = frozenset(spec.body_stage_names)
+    orphan_iters: set[int] = set()
+    orphan_stages: set[str] = set()
+    removed_inner_stages: set[str] = set()
+    for stamp in passport.stamps:
+      if is_program_changed_stamp(stamp):
+        continue
+      s_name = stamp.stage_name
+      if not s_name.startswith(prefix):
+        continue
+      rest = s_name[len(prefix) :]
+      parts = rest.split(sep, 1)
+      if (
+          len(parts) == 2
+          and parts[0].isascii()
+          and parts[0].isdigit()
+          and not (len(parts[0]) > 1 and parts[0].startswith("0"))
+          and bool(parts[1])
+      ):
+        iter_num = int(parts[0])
+        if iter_num > spec.max_iterations:
+          orphan_iters.add(iter_num)
+          orphan_stages.add(s_name)
+        elif parts[1] not in body_set:
+          removed_inner_stages.add(s_name)
+    if orphan_iters:
+      min_needed = max(orphan_iters)
+      raise EngineError(
+          f"Loop '{cur_loop_name}' has recorded passport stamp(s) for"
+          f" iteration(s) {sorted(orphan_iters)} beyond current"
+          f" max_iterations={spec.max_iterations}"
+          f" ({', '.join(sorted(orphan_stages))}). Restore max_iterations >="
+          f" {min_needed} in the manifest to continue, or run 'start --force'"
+          " to restart."
+      )
+    if removed_inner_stages:
+      raise EngineError(
+          f"Loop '{cur_loop_name}' has recorded passport stamp(s) for"
+          " removed/renamed inner stage(s)"
+          f" ({', '.join(sorted(removed_inner_stages))}) no longer present in"
+          " the manifest. Restore the previous loop body in the manifest to"
+          " continue, or run 'start --force' to restart."
+      )
+
+
+def check_loop_manifest_compatibility(
+    loop_metadata: expander.LoopMetadata,
+    passport: Optional[schema.Passport],
+    *,
+    loop_name: Optional[str] = None,
+) -> None:
+  """Rejects shrunk, orphaned, retroactive, or post-terminal loop edits."""
+  if (
+      passport is None
+      or not isinstance(loop_metadata, expander.LoopMetadata)
+      or not loop_metadata.has_loops
+  ):
+    return
+  check_shrunk_loop_orphans(loop_metadata, passport, loop_name=loop_name)
+  latest_status: dict[str, int] = {}
+  latest_stamp: dict[str, schema.Stamp] = {}
+  for stamp in passport.stamps:
+    if is_program_changed_stamp(stamp):
+      continue
+    latest_status[stamp.stage_name] = stamp.status
+    latest_stamp[stamp.stage_name] = stamp
+  if loop_name is not None:
+    spec_only = loop_metadata.get_collector(loop_name)
+    targets = [(loop_name, spec_only)] if spec_only is not None else []
+  else:
+    targets = list(loop_metadata.collectors.items())
+  for cur_loop_name, spec in targets:
+    col_status = latest_status.get(cur_loop_name)
+    if col_status in (_COMPLETED, _SKIPPED):
+      missing_stages: list[str] = []
+      for k in range(1, spec.max_iterations + 1):
+        for inner_name in spec.body_stage_names:
+          exp_name = spec.expanded_stage_name(k, inner_name)
+          if exp_name not in latest_status:
+            missing_stages.append(exp_name)
+      if missing_stages:
+        preview = ", ".join(missing_stages[:6])
+        if len(missing_stages) > 6:
+          preview += f", ... (+{len(missing_stages) - 6} more)"
+        state_verb = "completed" if col_status == _COMPLETED else "skipped"
+        raise EngineError(
+            f"Loop '{cur_loop_name}' already {state_verb}, but the current"
+            f" manifest introduces unstarted loop stage(s) ({preview};"
+            f" max_iterations={spec.max_iterations}). Restore the previous loop"
+            " definition in the manifest to continue, or run 'start --force' to"
+            " restart."
+        )
+      continue
+
+    started_iters = [
+        k
+        for k in range(1, spec.max_iterations + 1)
+        if any(
+            spec.expanded_stage_name(k, inner_name) in latest_status
+            for inner_name in spec.body_stage_names
+        )
+    ]
+    if not started_iters:
+      continue
+    max_started_iter = max(started_iters)
+    col_stamp = latest_stamp.get(cur_loop_name)
+    collector_ran = (
+        col_stamp is not None
+        and col_stamp.status == _FAILED
+        and col_stamp.reason != schema.Stamp.UPSTREAM_FAILED
+        and (col_stamp.message or "") != UPSTREAM_FAILED_MESSAGE
+    )
+    retroactive_stages: list[str] = []
+    for k in started_iters:
+      iter_has_non_terminal = any(
+          latest_status[exp_name] not in (_COMPLETED, _SKIPPED)
+          for inner_name in spec.body_stage_names
+          if (exp_name := spec.expanded_stage_name(k, inner_name))
+          in latest_status
+      )
+      is_closed = (k < max_started_iter) or (
+          collector_ran and not iter_has_non_terminal
+      )
+      if is_closed:
+        for inner_name in spec.body_stage_names:
+          exp_name = spec.expanded_stage_name(k, inner_name)
+          if exp_name not in latest_status:
+            retroactive_stages.append(exp_name)
+        continue
+      for inner_name, deps in spec.body_run_after:
+        exp_child = spec.expanded_stage_name(k, inner_name)
+        if exp_child not in latest_status:
+          continue
+        for dep in deps:
+          exp_dep = spec.expanded_stage_name(k, dep)
+          if exp_dep not in latest_status and exp_dep not in retroactive_stages:
+            retroactive_stages.append(exp_dep)
+    if retroactive_stages:
+      preview = ", ".join(retroactive_stages[:6])
+      if len(retroactive_stages) > 6:
+        preview += f", ... (+{len(retroactive_stages) - 6} more)"
+      raise EngineError(
+          f"Loop '{cur_loop_name}' cannot add new inner stage(s) ({preview})"
+          " to already-started or finished iteration(s). Restore the previous"
+          " loop body in the manifest to continue, or run 'start --force' to"
+          " restart."
+      )
 
 
 def _print_merge_collisions(
@@ -263,7 +457,9 @@ class LightflowEngine(
     resolved_lightflow = lightflow if lightflow is not None else workflow
     if resolved_lightflow is None:
       raise ValueError("LightflowEngine requires a `lightflow` definition.")
+    self._raw_lightflow = resolved_lightflow
     self.lightflow = resolved_lightflow
+    self._loop_metadata: expander.LoopMetadata = expander.LoopMetadata()
     self.lightflow_path = (
         lightflow_path if lightflow_path is not None else workflow_path
     )
@@ -283,6 +479,11 @@ class LightflowEngine(
     self._stages_by_name: dict[str, schema.Stage] = {
         stage.name: stage for stage in self.lightflow.stages
     }
+    self._static_secret_values: tuple[str, ...] = tuple(
+        collect_static_secret_values(
+            self.lightflow.stages, self.lightflow.secret_keys
+        )
+    )
     # Top-level payload keys some expression in this lightflow reads as
     # `payload.<key>`; filled in by `compile()`. Overwrites of any other
     # key cannot change what an expression sees, so they are not warned
@@ -291,6 +492,7 @@ class LightflowEngine(
     self._ancestors_by_stage: Optional[dict[str, set[str]]] = None
     self._compiled_order: Optional[list[str]] = None
     self.state_dir: Optional[str] = None
+    self.cli_state_dir: Optional[str] = None
 
   def stage_payload_view(
       self,
@@ -340,9 +542,7 @@ class LightflowEngine(
       outputs-only mode).
     """
     if outputs_only is None:
-      use_outputs_only = self.is_outputs_only_mode() or _is_subagent_stage(
-          self._stages_by_name.get(stage_name)
-      )
+      use_outputs_only = self.is_stage_outputs_only(stage_name)
     else:
       use_outputs_only = outputs_only
     if use_outputs_only:
@@ -357,7 +557,7 @@ class LightflowEngine(
         payload_dict,
         stage_name,
         stage_output,
-        exclude_stages=self.subagent_stage_names(),
+        exclude_stages=self.outputs_only_stage_names(),
     )
     if warn_collisions:
       _print_merge_collisions(stage_name, collisions, self._top_level_keys_read)
@@ -384,7 +584,7 @@ class LightflowEngine(
     }
     if comment:
       stage_output["comment"] = comment
-    if self.is_outputs_only_mode():
+    if self.is_stage_outputs_only(stage_name):
       payload_dict["operator"] = operator
       record_stage_outputs(payload_dict, stage_name, stage_output, replace=True)
       return
@@ -409,9 +609,29 @@ class LightflowEngine(
         stage_name,
         stage_output,
         stage_order=effective_order,
-        exclude_stages=self.subagent_stage_names(),
+        exclude_stages=self.outputs_only_stage_names(),
     )
     payload_dict["operator"] = operator
+
+  def ancestor_stage_statuses(
+      self,
+      passport: Optional[schema.Passport],
+      stage_name: str,
+  ) -> dict[str, str]:
+    """Returns canonical CEL status for transitive `run_after` ancestors."""
+    ancestors = self.get_ancestors(stage_name)
+    if not ancestors:
+      return {}
+    latest: dict[str, Any] = {}
+    if passport is not None:
+      for stamp in passport.stamps:
+        if is_program_changed_stamp(stamp):
+          continue
+        if stamp.stage_name in ancestors:
+          latest[stamp.stage_name] = stamp
+    return {
+        anc: cel_stage_status_from_stamp(latest.get(anc)) for anc in ancestors
+    }
 
   def apply_gate_decision(
       self,
@@ -423,6 +643,7 @@ class LightflowEngine(
       comment: Optional[str],
       operator: str,
       stage_order: Optional[Sequence[str]] = None,
+      stage_statuses: Optional[Mapping[str, str]] = None,
   ) -> None:
     """Records a gate APPROVE/REJECT decision into `payload_dict`."""
     stage = self.get_stage(stage_name)
@@ -444,6 +665,7 @@ class LightflowEngine(
           stage_name,
           scoped_view,
           extra_redaction_payloads=(payload_dict, tentative),
+          stage_statuses=stage_statuses,
       )
     self._apply_gate_decision_unchecked(
         payload_dict,
@@ -649,6 +871,7 @@ class LightflowEngine(
       *,
       extra_redaction_payloads: Sequence[dict[str, Any]] = (),
       extra_secret_values: Collection[str] = (),
+      stage_statuses: Optional[Mapping[str, str]] = None,
   ) -> None:
     """Evaluates `stage.post_condition`, raising `ValueError` when unmet."""
     stage = self.get_stage(stage_name)
@@ -658,17 +881,23 @@ class LightflowEngine(
     secret_keys = self.workflow.secret_keys
 
     def _redact_pc(text: str) -> str:
-      if not secret_keys and not extra_secret_values:
+      merged_extra = (*self._static_secret_values, *extra_secret_values)
+      if not secret_keys and not merged_extra:
         return text
       return redact_text_multi(
           text,
           (payload_view, *extra_redaction_payloads),
           secret_keys,
-          extra_secret_values=extra_secret_values,
+          extra_secret_values=merged_extra,
       )
 
     try:
-      passed = evaluate_cel(expr, payload_view, strict=self._strict_expressions)
+      passed = evaluate_cel(
+          expr,
+          payload_view,
+          strict=self._strict_expressions,
+          stage_statuses=stage_statuses,
+      )
     except Exception as e:  # pylint: disable=broad-exception-caught
       msg = _redact_pc(f"Post-condition evaluation failed ({expr}): {e}")
       if secret_keys or extra_secret_values:
@@ -696,6 +925,7 @@ class LightflowEngine(
       *,
       outputs_only: Optional[bool] = None,
       redact_base: bool = False,
+      stage_statuses: Optional[Mapping[str, str]] = None,
   ) -> None:
     """Evaluates `stage.post_condition` on a tentative copy with `stage_output`."""
     stage = self.get_stage(stage_name)
@@ -712,6 +942,7 @@ class LightflowEngine(
         stage_name,
         scoped_view,
         extra_redaction_payloads=(base_payload, tentative),
+        stage_statuses=stage_statuses,
     )
 
   def scrub_passport_stamps(
@@ -737,6 +968,42 @@ class LightflowEngine(
             lambda _: REDACTED, stamp.resume_command
         )
 
+  def scrub_lost_secrets(
+      self,
+      passport: schema.Passport,
+      pre_payload: dict[str, Any],
+      post_payload: dict[str, Any],
+  ) -> None:
+    """Scrubs rotated or overwritten secrets from stamps and non-secret fields."""
+    secret_keys = self.lightflow.secret_keys
+    if not secret_keys:
+      return
+    pre_vals = set(payload_lib.extract_secret_values(pre_payload, secret_keys))
+    if not pre_vals:
+      return
+    post_vals = set(
+        payload_lib.extract_secret_values(post_payload, secret_keys)
+    )
+    lost = sorted(pre_vals - post_vals, key=len, reverse=True)
+    if not lost:
+      return
+    pattern = payload_lib._compile_secret_pattern(lost)
+    if pattern is not None:
+      for stamp in passport.stamps:
+        if stamp.message:
+          stamp.message = pattern.sub(lambda _: REDACTED, stamp.message)
+        if stamp.instructions:
+          stamp.instructions = pattern.sub(
+              lambda _: REDACTED, stamp.instructions
+          )
+        if stamp.resume_command:
+          stamp.resume_command = pattern.sub(
+              lambda _: REDACTED, stamp.resume_command
+          )
+    payload_lib.scrub_non_secret_payload_strings(
+        post_payload, secret_keys, lost
+    )
+
   def clear_stage_outputs(
       self,
       passport: schema.Passport,
@@ -749,6 +1016,9 @@ class LightflowEngine(
     if not stage_list:
       return
     payload_dict = payload_to_dict(passport.payload)
+    pre_payload = (
+        copy.deepcopy(payload_dict) if self.lightflow.secret_keys else None
+    )
     if self.is_outputs_only_mode():
       outputs = payload_dict.get(STAGE_OUTPUTS_KEY)
       if not isinstance(outputs, dict):
@@ -758,6 +1028,8 @@ class LightflowEngine(
       self.scrub_passport_stamps(passport, payload_dict)
       for name in stage_list:
         outputs.pop(name, None)
+      if pre_payload is not None:
+        self.scrub_lost_secrets(passport, pre_payload, payload_dict)
       set_payload(passport.payload, payload_dict)
       return
 
@@ -767,10 +1039,10 @@ class LightflowEngine(
         if stage_order is not None
         else (self._compiled_order or None)
     )
-    subagent_stages = self.subagent_stage_names()
+    isolated_stages = self.outputs_only_stage_names()
     outputs = payload_dict.get(STAGE_OUTPUTS_KEY)
     for name in stage_list:
-      if name in subagent_stages:
+      if name in isolated_stages:
         if isinstance(outputs, dict):
           outputs.pop(name, None)
         continue
@@ -779,8 +1051,10 @@ class LightflowEngine(
           name,
           {},
           stage_order=effective_order,
-          exclude_stages=subagent_stages,
+          exclude_stages=isolated_stages,
       )
+    if pre_payload is not None:
+      self.scrub_lost_secrets(passport, pre_payload, payload_dict)
     set_payload(passport.payload, payload_dict)
 
   def _notify(self, title: str, message: str) -> None:
@@ -871,9 +1145,15 @@ class LightflowEngine(
     args = [
         "resume",
         f"--log_id={payload_lib._quote_cli_arg(self.log_id)}",
+    ]
+    if self.cli_state_dir:
+      args.append(
+          f"--state_dir={payload_lib._quote_cli_arg(self.cli_state_dir)}"
+      )
+    args.extend([
         f"--stage={payload_lib._quote_cli_arg(stage_name)}",
         "--resolution=APPROVE",
-    ]
+    ])
     placeholder = compiler_lib._payload_placeholder(operator_action.json_schema)
     if placeholder:
       args.append(placeholder)
@@ -1023,15 +1303,18 @@ class LightflowEngine(
         live_workers=live_workers,
         pending_notifications=rb_notifications,
         extra_redaction_payloads=extra_rb_sources,
+        extra_secret_values=self._static_secret_values,
     )
     if rollback_payload is not None:
       self.scrub_passport_stamps(passport, payload_dict)
       self.apply_stage_result(
           payload_dict, stage_name, rollback_payload, replace=False
       )
+      if pre_rb_payload is not None:
+        self.scrub_lost_secrets(passport, pre_rb_payload, payload_dict)
       set_payload(passport.payload, payload_dict)
     if note:
-      if self.workflow.secret_keys:
+      if self.workflow.secret_keys or self._static_secret_values:
         extra_outputs = tuple(
             d
             for d in (tentative_stage_output, rollback_payload)
@@ -1043,6 +1326,7 @@ class LightflowEngine(
             rb_sources,
             self.workflow.secret_keys,
             stage_outputs=extra_outputs,
+            extra_secret_values=self._static_secret_values,
         )
       failed_stamp.message += note
     if pending_notifications is None:
@@ -1066,11 +1350,12 @@ class LightflowEngine(
     _raise_if_cancelled(cancel_event)
     outcome_notifications: list[tuple[str, str]] = []
     redaction_sources = (payload_dict, *extra_redaction_payloads)
+    merged_extra_secrets = (*self._static_secret_values, *extra_secret_values)
     redacted_fail_msg = redact_text_multi(
         fail_msg,
         redaction_sources,
         self.workflow.secret_keys,
-        extra_secret_values=extra_secret_values,
+        extra_secret_values=merged_extra_secrets,
     )
     self._announce_failure(
         stage_name,
@@ -1086,18 +1371,18 @@ class LightflowEngine(
           cancel_event=cancel_event,
           pending_notifications=outcome_notifications,
           extra_redaction_payloads=extra_redaction_payloads,
-          extra_secret_values=extra_secret_values,
+          extra_secret_values=merged_extra_secrets,
       )
     else:
       rb_payload, rb_note = None, ""
-    if self.workflow.secret_keys or extra_secret_values:
+    if self.workflow.secret_keys or merged_extra_secrets:
       rb_outputs = (rb_payload,) if isinstance(rb_payload, dict) else ()
       stored_msg = redacted_fail_msg + redact_text_multi(
           rb_note,
           redaction_sources,
           self.workflow.secret_keys,
           stage_outputs=rb_outputs,
-          extra_secret_values=extra_secret_values,
+          extra_secret_values=merged_extra_secrets,
       )
     else:
       stored_msg = fail_msg + rb_note
@@ -1117,6 +1402,7 @@ class LightflowEngine(
       input_snapshot: dict[str, Any],
       *,
       cancel_event: Optional[threading.Event] = None,
+      ancestor_statuses: Optional[Mapping[str, str]] = None,
   ) -> _StageOutcome:
     """Executes a `python_action` stage with retries/rollback without Passport mutation."""
     python_action = stage.python_action
@@ -1209,9 +1495,12 @@ class LightflowEngine(
                   tentative,
                   *retry_secret_snapshots,
               ),
+              stage_statuses=ancestor_statuses,
           )
           post_condition_failed = False
-        if self.workflow.secret_keys and message and retry_secret_snapshots:
+        if (
+            self.workflow.secret_keys or self._static_secret_values
+        ) and message:
           message = redact_text_multi(
               message,
               (input_snapshot, *retry_secret_snapshots),
@@ -1219,6 +1508,7 @@ class LightflowEngine(
               stage_outputs=(
                   (new_payload,) if isinstance(new_payload, dict) else ()
               ),
+              extra_secret_values=self._static_secret_values,
           )
         if attempts > 1:
           completed_msg = (
@@ -1267,6 +1557,7 @@ class LightflowEngine(
                 str(e),
                 (input_snapshot, *retry_secret_snapshots),
                 self.workflow.secret_keys,
+                extra_secret_values=self._static_secret_values,
             )
             notifications.safe_print(
                 f"  Attempt {attempts} timed out for stage '{stage_name}':"
@@ -1353,6 +1644,7 @@ class LightflowEngine(
             str(e),
             (failure_payload, *extra_redaction),
             self.workflow.secret_keys,
+            extra_secret_values=self._static_secret_values,
         )
         notifications.safe_print(
             f"  Attempt {attempts} failed for stage '{stage_name}':"
@@ -1370,16 +1662,20 @@ class LightflowEngine(
       passport: schema.Passport,
       payload_dict: dict[str, Any],
       pending_notifications: Optional[list[tuple[str, str]]] = None,
+      *,
+      ancestor_statuses: Optional[Mapping[str, str]] = None,
   ) -> schema.Passport:
     """Suspends execution at an `operator_action` gate."""
     operator_action = stage.operator_action
     assert operator_action is not None
     try:
+      instr_expr = effective_operator_instructions_expr(operator_action)
       instructions = str(
           evaluate_cel(
-              operator_action.instructions,
+              instr_expr,
               payload_dict,
               strict=self._strict_expressions,
+              stage_statuses=ancestor_statuses,
           )
       )
       if not instructions.strip():
@@ -1424,8 +1720,263 @@ class LightflowEngine(
             stage_name,
             redacted_instructions,
             resume_command,
+            payload_dict=payload_dict,
         )
         + GATE_FOOTER
+    )
+
+  def _check_loop_until_guard(
+      self,
+      stage_name: str,
+      passport: schema.Passport,
+      payload_dict: dict[str, Any],
+      run_if_view: dict[str, Any],
+      ancestor_statuses: Mapping[str, str],
+      *,
+      pending_notifications: Optional[list[tuple[str, str]]] = None,
+  ) -> bool:
+    """Enforces strict-boolean `until` evaluation before `C_i` runs."""
+    until_guard = self._loop_metadata.until_guard_for_stage(stage_name)
+    if until_guard is None:
+      return True
+    guard_loop_name, prev_iter = until_guard
+    guard_spec = self._loop_metadata.get_collector(guard_loop_name)
+    if guard_spec is None:
+      return True
+    prev_barriers = [
+        guard_spec.expanded_stage_name(prev_iter, b)
+        for b in guard_spec.barrier_stage_names
+    ]
+    prev_stages = guard_spec.stages_for_iteration(prev_iter)
+    if any(ancestor_statuses.get(b) == "FAILED" for b in prev_barriers):
+      return True
+    if not any(ancestor_statuses.get(s) == "COMPLETED" for s in prev_stages):
+      return True
+    prev_until_expr = guard_spec.until_for_iteration(prev_iter)
+    try:
+      until_val = evaluate_cel(
+          prev_until_expr,
+          run_if_view,
+          strict=self._strict_expressions,
+          stage_statuses=ancestor_statuses,
+      )
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      if stage_name in passport.protected_path_snapshots:
+        del passport.protected_path_snapshots[stage_name]
+      failed_stamp = add_stamp(passport, stage_name, _FAILED)
+      failed_stamp.message = self._redact(
+          f"Loop '{guard_loop_name}' until evaluation failed after iteration"
+          f" {prev_iter}: {e}\n{traceback.format_exc()}",
+          payload_dict,
+      )
+      self._announce_failure(
+          stage_name,
+          failed_stamp.message,
+          pending_notifications,
+      )
+      return False
+    if not isinstance(until_val, bool):
+      if stage_name in passport.protected_path_snapshots:
+        del passport.protected_path_snapshots[stage_name]
+      failed_stamp = add_stamp(passport, stage_name, _FAILED)
+      failed_stamp.message = self._redact(
+          f"Loop '{guard_loop_name}' until expression '{guard_spec.raw_until}'"
+          f" (after iteration {prev_iter}) must evaluate to a boolean, got"
+          f" {type(until_val).__name__} ({until_val!r}).",
+          payload_dict,
+      )
+      self._announce_failure(
+          stage_name,
+          failed_stamp.message,
+          pending_notifications,
+      )
+      return False
+    return True
+
+  def _execute_loop_collector_stage(
+      self,
+      stage_name: str,
+      stage: schema.Stage,
+      passport: schema.Passport,
+      payload_dict: dict[str, Any],
+      run_if_view: dict[str, Any],
+      ancestor_statuses: Mapping[str, str],
+      *,
+      pending_notifications: Optional[list[tuple[str, str]]] = None,
+  ) -> None:
+    """Executes a synthetic `repeat_until` collector stage `{L}` inline."""
+    spec = self._loop_metadata.get_collector(stage_name)
+    if spec is None:
+      raise EngineError(f"Missing loop metadata for collector '{stage_name}'.")
+    try:
+      check_loop_manifest_compatibility(
+          self._loop_metadata, passport, loop_name=stage_name
+      )
+    except EngineError as e:
+      failed_stamp = add_stamp(passport, stage_name, _FAILED)
+      failed_stamp.message = self._redact(str(e), payload_dict)
+      self._announce_failure(
+          stage_name,
+          failed_stamp.message,
+          pending_notifications,
+      )
+      raise
+
+    latest_stamps: dict[str, schema.Stamp] = {}
+    for st in passport.stamps:
+      if is_program_changed_stamp(st):
+        continue
+      latest_stamps[st.stage_name] = st
+
+    outputs_ns = payload_dict.get(STAGE_OUTPUTS_KEY)
+    outputs_map = outputs_ns if isinstance(outputs_ns, dict) else {}
+    executed_iters: list[int] = []
+    iter_snapshots: list[dict[str, Any]] = []
+    for k in range(1, spec.max_iterations + 1):
+      iter_had_completed = False
+      snap: dict[str, Any] = {}
+      for inner_name in spec.body_stage_names:
+        exp_name = spec.expanded_stage_name(k, inner_name)
+        st = latest_stamps.get(exp_name)
+        if st is not None and st.status == _COMPLETED:
+          iter_had_completed = True
+          raw_out = outputs_map.get(exp_name)
+          snap[inner_name] = (
+              copy.deepcopy(raw_out) if isinstance(raw_out, dict) else {}
+          )
+        else:
+          snap[inner_name] = None
+      if iter_had_completed:
+        executed_iters.append(k)
+        iter_snapshots.append(snap)
+
+    iterations_run = len(executed_iters)
+    if iterations_run == 0:
+      converged = False
+      last_snap: dict[str, Any] = {name: None for name in spec.body_stage_names}
+    else:
+      last_k = executed_iters[-1]
+      last_snap = iter_snapshots[-1]
+      last_until_expr = spec.until_for_iteration(last_k)
+      try:
+        until_val = evaluate_cel(
+            last_until_expr,
+            run_if_view,
+            strict=self._strict_expressions,
+            stage_statuses=ancestor_statuses,
+        )
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        failed_stamp = add_stamp(passport, stage_name, _FAILED)
+        failed_stamp.message = self._redact(
+            f"Loop '{stage_name}' until evaluation failed after iteration"
+            f" {last_k}: {e}\n{traceback.format_exc()}",
+            payload_dict,
+        )
+        self._announce_failure(
+            stage_name,
+            failed_stamp.message,
+            pending_notifications,
+        )
+        return
+      if not isinstance(until_val, bool):
+        failed_stamp = add_stamp(passport, stage_name, _FAILED)
+        failed_stamp.message = self._redact(
+            f"Loop '{stage_name}' until expression '{spec.raw_until}' (after"
+            f" iteration {last_k}) must evaluate to a boolean, got"
+            f" {type(until_val).__name__} ({until_val!r}).",
+            payload_dict,
+        )
+        self._announce_failure(
+            stage_name,
+            failed_stamp.message,
+            pending_notifications,
+        )
+        return
+      converged = until_val
+
+    if not converged and spec.on_max_iterations == "FAIL":
+      if iterations_run == 0:
+        err_msg = (
+            f"Loop '{stage_name}' did not converge: all inner stages in"
+            f" iteration 1 were skipped (0/{spec.max_iterations} iterations"
+            " ran). Adjust inner run_if conditions or on_max_iterations in the"
+            " manifest and run 'resume', or run 'start --force' to restart."
+        )
+      else:
+        err_msg = (
+            f"Loop '{stage_name}' did not converge after"
+            f" {iterations_run}/{spec.max_iterations} iteration(s)"
+            f" (until: {spec.raw_until}). Increase max_iterations (or relax"
+            " until) in the manifest and run 'resume', or run 'start --force'"
+            " to restart."
+        )
+      failed_stamp = add_stamp(passport, stage_name, _FAILED)
+      failed_stamp.message = self._redact(err_msg, payload_dict)
+      self._announce_failure(
+          stage_name,
+          failed_stamp.message,
+          pending_notifications,
+      )
+      return
+
+    collector_output: dict[str, Any] = {
+        "iterations_run": iterations_run,
+        "max_iterations": spec.max_iterations,
+        "converged": converged,
+        "last": last_snap,
+    }
+    if spec.include_history:
+      collector_output["history"] = iter_snapshots
+
+    if stage.post_condition:
+      try:
+        self.check_stage_post_condition(
+            stage_name,
+            payload_dict,
+            collector_output,
+            outputs_only=True,
+            stage_statuses=ancestor_statuses,
+        )
+      except ValueError as e:
+        failed_stamp = add_stamp(passport, stage_name, _FAILED)
+        failed_stamp.message = self._redact(str(e), payload_dict)
+        self._announce_failure(
+            stage_name,
+            failed_stamp.message,
+            pending_notifications,
+        )
+        return
+
+    pre_payload = (
+        copy.deepcopy(payload_dict) if self.workflow.secret_keys else None
+    )
+    self.scrub_passport_stamps(passport, payload_dict)
+    self.apply_stage_result(
+        payload_dict,
+        stage_name,
+        collector_output,
+        replace=True,
+        warn_collisions=False,
+        outputs_only=True,
+    )
+    if pre_payload is not None:
+      self.scrub_lost_secrets(passport, pre_payload, payload_dict)
+    set_payload(passport.payload, payload_dict)
+    status_word = "converged" if converged else "max_iterations reached"
+    summary_msg = (
+        f"Loop '{stage_name}' {status_word} after"
+        f" {iterations_run}/{spec.max_iterations} iteration(s)."
+    )
+    add_stamp(passport, stage_name, _COMPLETED, summary_msg)
+    notifications.safe_print(
+        f"  🔁 [{stage_name}] {status_word} after"
+        f" {iterations_run}/{spec.max_iterations} iteration(s)",
+        flush=True,
+    )
+    self._emit_notification(
+        f"Stage Completed: {stage_name}",
+        f"✅ {stage_name}: completed",
+        pending_notifications,
     )
 
   def _prepare_stage(
@@ -1484,7 +2035,7 @@ class LightflowEngine(
         return _PrepKind.DEFERRED, None
 
       if is_rearmed_entry:
-        if self.is_outputs_only_mode() or is_subagent:
+        if self.is_stage_outputs_only(stage_name):
           self.clear_stage_outputs(passport, (stage_name,))
         if stage_name in passport.protected_path_snapshots:
           del passport.protected_path_snapshots[stage_name]
@@ -1522,7 +2073,7 @@ class LightflowEngine(
       return _PrepKind.TERMINAL, None
 
     if is_rearmed_entry:
-      if self.is_outputs_only_mode() or is_subagent:
+      if self.is_stage_outputs_only(stage_name):
         self.clear_stage_outputs(passport, (stage_name,))
       if stage_name in passport.protected_path_snapshots:
         del passport.protected_path_snapshots[stage_name]
@@ -1531,12 +2082,26 @@ class LightflowEngine(
     run_if_view = self.stage_payload_view(
         payload_dict, stage_name, include_self=False
     )
+    ancestor_statuses = self.ancestor_stage_statuses(passport, stage_name)
+
+    if not self._check_loop_until_guard(
+        stage_name,
+        passport,
+        payload_dict,
+        run_if_view,
+        ancestor_statuses,
+        pending_notifications=pending_notifications,
+    ):
+      return _PrepKind.TERMINAL, None
 
     # 1. Evaluate skip condition if set
     if stage.run_if:
       try:
         should_run = evaluate_cel(
-            stage.run_if, run_if_view, strict=self._strict_expressions
+            stage.run_if,
+            run_if_view,
+            strict=self._strict_expressions,
+            stage_statuses=ancestor_statuses,
         )
       except Exception as e:  # pylint: disable=broad-exception-caught
         if stage_name in passport.protected_path_snapshots:
@@ -1556,14 +2121,15 @@ class LightflowEngine(
       if not should_run:
         if stage_name in passport.protected_path_snapshots:
           del passport.protected_path_snapshots[stage_name]
+        shown_run_if = self._redact(stage.run_if, payload_dict)
         add_stamp(
             passport,
             stage_name,
             _SKIPPED,
-            f"Skipped via condition: {stage.run_if}",
+            f"Skipped via condition: {shown_run_if}",
         )
         notifications.safe_print(
-            f"  ⏭️ [{stage_name}] skipped: run_if is false ({stage.run_if})",
+            f"  ⏭️ [{stage_name}] skipped: run_if is false ({shown_run_if})",
             flush=True,
         )
         self._emit_notification(
@@ -1590,8 +2156,12 @@ class LightflowEngine(
     # Capture any pending SUBAGENT_REPAIR feedback before appending PENDING.
     in_proc_repair_attempt = 0
     in_proc_repair_feedback = ""
+    in_proc_prior_repairs = 0
     existing_repair_stamp: Optional[schema.Stamp] = None
     if is_subagent:
+      in_proc_prior_repairs = subagent_repair_attempts_used(
+          passport, stage_name
+      )
       in_proc_repair_attempt, in_proc_repair_feedback = (
           latest_subagent_repair_feedback(passport, stage_name)
       )
@@ -1617,6 +2187,18 @@ class LightflowEngine(
         pending_notifications,
     )
 
+    if self.is_loop_collector(stage_name):
+      self._execute_loop_collector_stage(
+          stage_name,
+          stage,
+          passport,
+          payload_dict,
+          run_if_view,
+          ancestor_statuses,
+          pending_notifications=pending_notifications,
+      )
+      return _PrepKind.TERMINAL, None
+
     if is_gate:
       # Raises OperatorActionSuspended on pause; returns only if instructions
       # evaluation failed (recording a FAILED stamp).
@@ -1626,6 +2208,7 @@ class LightflowEngine(
           passport,
           run_if_view,
           pending_notifications=pending_notifications,
+          ancestor_statuses=ancestor_statuses,
       )
       return _PrepKind.TERMINAL, None
 
@@ -1639,6 +2222,7 @@ class LightflowEngine(
           pending_stamp,
           in_proc_repair_attempt=in_proc_repair_attempt,
           in_proc_repair_feedback=in_proc_repair_feedback,
+          prior_repair_attempts=in_proc_prior_repairs,
           pending_notifications=pending_notifications,
       )
 
@@ -1649,7 +2233,9 @@ class LightflowEngine(
           else run_if_view
       )
       return _PrepKind.READY, _PreparedStage(
-          pending_stamp=pending_stamp, input_snapshot=stage_input
+          pending_stamp=pending_stamp,
+          input_snapshot=stage_input,
+          ancestor_statuses=ancestor_statuses,
       )
 
     err_msg = f"Stage '{stage_name}' has no defined action rule."
@@ -1672,6 +2258,7 @@ class LightflowEngine(
       initial_repair_attempt: int = 0,
       secret_redaction_values: Collection[str] = (),
       initial_protected_baseline: Optional[dict[str, str]] = None,
+      ancestor_statuses: Optional[Mapping[str, str]] = None,
       on_poll_tick: Optional[Callable[[str, dict[str, Any], str], None]] = None,
       on_poll_instructions: Optional[Callable[[str, str], None]] = None,
       max_poll_wait_seconds: Optional[int] = None,
@@ -1691,6 +2278,7 @@ class LightflowEngine(
           initial_repair_attempt=initial_repair_attempt,
           secret_redaction_values=secret_redaction_values,
           initial_protected_baseline=initial_protected_baseline,
+          ancestor_statuses=ancestor_statuses,
           cancel_event=cancel_event,
       )
     if _is_polling_stage(stage):
@@ -1703,10 +2291,15 @@ class LightflowEngine(
           on_poll_instructions=on_poll_instructions,
           max_poll_wait_seconds=max_poll_wait_seconds,
           cancel_event=cancel_event,
+          ancestor_statuses=ancestor_statuses,
       )
     if _is_python_stage(stage):
       return self._run_python_worker(
-          stage_name, stage, input_snapshot, cancel_event=cancel_event
+          stage_name,
+          stage,
+          input_snapshot,
+          cancel_event=cancel_event,
+          ancestor_statuses=ancestor_statuses,
       )
     raise EngineError(f"Stage '{stage_name}' has no defined action rule.")
 
@@ -1738,6 +2331,8 @@ class LightflowEngine(
           warn_collisions=not is_subagent,
           outputs_only=True if is_subagent else None,
       )
+      if pre_payload is not None:
+        self.scrub_lost_secrets(passport, pre_payload, payload_dict)
       set_payload(passport.payload, payload_dict)
 
     commit_sources = (
@@ -1745,9 +2340,14 @@ class LightflowEngine(
         if pre_payload is not None
         else (payload_dict,)
     )
-    if self.workflow.secret_keys and outcome.message:
+    if (
+        self.workflow.secret_keys or self._static_secret_values
+    ) and outcome.message:
       commit_msg = redact_text_multi(
-          outcome.message, commit_sources, self.workflow.secret_keys
+          outcome.message,
+          commit_sources,
+          self.workflow.secret_keys,
+          extra_secret_values=self._static_secret_values,
       )
     else:
       commit_msg = outcome.message
@@ -1764,11 +2364,31 @@ class LightflowEngine(
 
     if stage_name in passport.protected_path_snapshots:
       del passport.protected_path_snapshots[stage_name]
+    for rep_msg in outcome.repair_stamps:
+      if self.workflow.secret_keys or self._static_secret_values:
+        redacted_rep = redact_text_multi(
+            rep_msg,
+            commit_sources,
+            self.workflow.secret_keys,
+            extra_secret_values=self._static_secret_values,
+        )
+      else:
+        redacted_rep = rep_msg
+      add_stamp(
+          passport,
+          stage_name,
+          _PENDING,
+          redacted_rep,
+          reason=schema.Stamp.SUBAGENT_REPAIR,
+      )
     add_stamp(passport, stage_name, outcome.status, commit_msg)
     if outcome.status == _COMPLETED:
       if outcome.info_message:
         shown_info = redact_text_multi(
-            outcome.info_message, commit_sources, self.workflow.secret_keys
+            outcome.info_message,
+            commit_sources,
+            self.workflow.secret_keys,
+            extra_secret_values=self._static_secret_values,
         )
         notifications.safe_print(f"  ℹ️ [{stage_name}] {shown_info}")
       self._emit_notification(
@@ -1923,6 +2543,7 @@ class LightflowEngine(
         self.lightflow, max_concurrency
     )
     compiled = self._ensure_compiled()
+    check_loop_manifest_compatibility(self._loop_metadata, passport)
     result = passport
     self._deferred_subagent_dispatches.clear()
     self._verified_repair_baselines.clear()
@@ -1996,6 +2617,7 @@ class LightflowEngine(
         initial_repair_attempt=prepared.initial_repair_attempt,
         secret_redaction_values=prepared.secret_redaction_values,
         initial_protected_baseline=prepared.initial_protected_baseline,
+        ancestor_statuses=prepared.ancestor_statuses,
         on_poll_tick=on_poll_tick,
         on_poll_instructions=on_poll_instructions,
         max_poll_wait_seconds=max_poll_wait_seconds,
@@ -2006,6 +2628,16 @@ class LightflowEngine(
     if outcome.error is not None:
       raise outcome.error
     return passport
+
+  def _ensure_expanded(self) -> None:
+    """Expands `repeat_until` blocks if not yet expanded (for `execute_stage`)."""
+    if self._compiled_order is not None or self._loop_metadata.has_loops:
+      return
+    if any(
+        s.HasField("repeat_until") and s.repeat_until
+        for s in self._raw_lightflow.stages
+    ):
+      self._expand_raw_lightflow()
 
   def execute_stage(
       self,
@@ -2030,6 +2662,7 @@ class LightflowEngine(
     Returns:
       The updated `passport`.
     """
+    self._ensure_expanded()
     self._deferred_subagent_dispatches.clear()
     self._verified_repair_baselines.clear()
     try:
@@ -2067,7 +2700,12 @@ class LightflowEngine(
       self._verified_repair_baselines.clear()
 
   def gate_briefing(
-      self, stage_name: str, instructions: str, resume_command: str
+      self,
+      stage_name: str,
+      instructions: str,
+      resume_command: str,
+      *,
+      payload_dict: Optional[dict[str, Any]] = None,
   ) -> str:
     """Renders what an operator needs to resolve a paused gate."""
     stage = self.get_stage(stage_name)
@@ -2080,7 +2718,13 @@ class LightflowEngine(
     if json_schema:
       briefing += f"\n\nPayload Schema:\n{json_schema}"
     if stage and stage.post_condition:
-      briefing += f"\n\nPost-condition:\n{stage.post_condition}"
+      shown_pc = redact_text_multi(
+          stage.post_condition,
+          (payload_dict,) if payload_dict is not None else (),
+          self.workflow.secret_keys,
+          extra_secret_values=self._static_secret_values,
+      )
+      briefing += f"\n\nPost-condition:\n{shown_pc}"
     if resume_command:
       briefing += f"\n\nResume with:\n{resume_command}"
       briefing += f"\n  {resume_note(json_schema)}"

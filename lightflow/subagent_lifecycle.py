@@ -16,13 +16,14 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import json
 import queue
 import threading
 import time
 import traceback
-from typing import Any, Callable, Collection, Optional, Sequence, TYPE_CHECKING
+from typing import Any, Callable, Collection, Mapping, Optional, Sequence, TYPE_CHECKING
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -69,6 +70,8 @@ _FAILED = payload_lib._FAILED
 effective_subagent_toolset = compiler_lib.effective_subagent_toolset
 effective_subagent_workspace = compiler_lib.effective_subagent_workspace
 effective_subagent_max_repairs = compiler_lib.effective_subagent_max_repairs
+effective_subagent_prompt_expr = compiler_lib.effective_subagent_prompt_expr
+effective_subagent_role_expr = compiler_lib.effective_subagent_role_expr
 effective_stage_protected_paths = compiler_lib.effective_stage_protected_paths
 validate_json_schema = compiler_lib.validate_json_schema
 _RunCancelledError = executor_lib._RunCancelledError
@@ -138,6 +141,7 @@ class SubagentLifecycleMixin:
     lightflow_path: Optional[str]
     state_dir: Optional[str]
     _strict_expressions: bool
+    _static_secret_values: tuple[str, ...]
     _stages_by_name: dict[str, schema.Stage]
     _subagent_executor: Optional[
         Callable[[subagent_dispatch.SubagentDispatchRequest], dict[str, Any]]
@@ -239,6 +243,14 @@ class SubagentLifecycleMixin:
     def validate_stage_protected_paths(self, stage_name: str) -> None:
       ...
 
+    def scrub_lost_secrets(
+        self,
+        passport: schema.Passport,
+        pre_payload: dict[str, Any],
+        post_payload: dict[str, Any],
+    ) -> None:
+      ...
+
     def snapshot_stage_protected_paths(self, stage_name: str) -> dict[str, str]:
       ...
 
@@ -279,6 +291,13 @@ class SubagentLifecycleMixin:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
       ...
 
+    def ancestor_stage_statuses(
+        self,
+        passport: Optional[schema.Passport],
+        stage_name: str,
+    ) -> dict[str, str]:
+      ...
+
     def evaluate_stage_post_condition(
         self,
         stage_name: str,
@@ -286,6 +305,7 @@ class SubagentLifecycleMixin:
         *,
         extra_redaction_payloads: Sequence[dict[str, Any]] = (),
         extra_secret_values: Collection[str] = (),
+        stage_statuses: Optional[Mapping[str, str]] = None,
     ) -> None:
       ...
 
@@ -297,6 +317,7 @@ class SubagentLifecycleMixin:
         *,
         outputs_only: Optional[bool] = None,
         redact_base: bool = False,
+        stage_statuses: Optional[Mapping[str, str]] = None,
     ) -> None:
       ...
 
@@ -320,6 +341,7 @@ class SubagentLifecycleMixin:
       repair_feedback: str = "",
       extra_redaction_payloads: Sequence[dict[str, Any]] = (),
       extra_secret_values: Collection[str] = (),
+      stage_statuses: Optional[Mapping[str, str]] = None,
   ) -> subagent_dispatch.SubagentDispatchRequest:
     """Builds a scoped, secret-redacted dispatch request for `subagent_action`."""
     stage = self._stages_by_name.get(stage_name)
@@ -328,11 +350,12 @@ class SubagentLifecycleMixin:
     action = stage.subagent_action
     assert action is not None
     secret_keys = self.workflow.secret_keys
+    merged_extra_secrets = (*self._static_secret_values, *extra_secret_values)
     redacted_full = redact_payload(
         payload_dict,
         secret_keys,
         extra_payloads=extra_redaction_payloads,
-        extra_secret_values=extra_secret_values,
+        extra_secret_values=merged_extra_secrets,
     )
     safe_view = self.stage_payload_view(
         redacted_full, stage_name, include_self=False
@@ -345,10 +368,12 @@ class SubagentLifecycleMixin:
     timeout_s = 0
     if stage.HasField("timeout_seconds") and stage.timeout_seconds is not None:
       timeout_s = int(stage.timeout_seconds)
+    prompt_expr = effective_subagent_prompt_expr(action)
     raw_prompt = evaluate_cel(
-        action.prompt,
+        prompt_expr,
         safe_view,
         strict=self._strict_expressions,
+        stage_statuses=stage_statuses,
     )
     if not isinstance(raw_prompt, str):
       raise ValueError(
@@ -365,14 +390,14 @@ class SubagentLifecycleMixin:
         raw_prompt,
         redaction_sources,
         secret_keys,
-        extra_secret_values=extra_secret_values,
+        extra_secret_values=merged_extra_secrets,
     )
     if repair_feedback:
       safe_feedback = redact_text_multi(
           repair_feedback,
           redaction_sources,
           secret_keys,
-          extra_secret_values=extra_secret_values,
+          extra_secret_values=merged_extra_secrets,
       )
       attempt_label = (
           f"repair attempt {repair_attempt} of {repair_max}"
@@ -393,7 +418,12 @@ class SubagentLifecycleMixin:
       )
     toolset = effective_subagent_toolset(action)
     evaluated_files = [
-        evaluate_cel(expr, safe_view, strict=self._strict_expressions)
+        evaluate_cel(
+            expr,
+            safe_view,
+            strict=self._strict_expressions,
+            stage_statuses=stage_statuses,
+        )
         for expr in action.context_files
     ]
     if evaluated_files:
@@ -411,13 +441,38 @@ class SubagentLifecycleMixin:
         )
     else:
       context_files = ()
+    role_expr = effective_subagent_role_expr(action)
+    if role_expr:
+      raw_role = evaluate_cel(
+          role_expr,
+          safe_view,
+          strict=self._strict_expressions,
+          stage_statuses=stage_statuses,
+      )
+      if not isinstance(raw_role, str) or not raw_role.strip():
+        raise ValueError(
+            "Subagent action role_template must evaluate to a non-empty string."
+        )
+      role_text = redact_text_multi(
+          raw_role,
+          redaction_sources,
+          secret_keys,
+          extra_secret_values=merged_extra_secrets,
+      ).strip()
+      if not role_text or "\n" in role_text or "\r" in role_text:
+        raise ValueError(
+            "Subagent action role_template must evaluate to a non-empty"
+            " single-line string (no newlines)."
+        )
+    else:
+      role_text = action.role or ""
     return subagent_dispatch.SubagentDispatchRequest(
         stage_name=stage_name,
         prompt=prompt_text,
         json_schema=schema_dict,
         context_files=context_files,
         toolset=toolset,
-        role=action.role or "",
+        role=role_text,
         subagent_type=action.subagent_type or "",
         workspace=effective_subagent_workspace(action),
         model=action.model or "",
@@ -447,6 +502,7 @@ class SubagentLifecycleMixin:
       elapsed_seconds: Optional[float] = None,
       actor: str = "",
       allow_repair: bool = True,
+      audit_note: str = "",
       pending_notifications: Optional[list[tuple[str, str]]] = None,
   ) -> bool:
     """Validates and commits an external `subagent_action` outcome onto `passport`."""
@@ -468,6 +524,7 @@ class SubagentLifecycleMixin:
           (payload_dict,),
           secret_keys,
           stage_outputs=(output,) if isinstance(output, dict) else (),
+          extra_secret_values=self._static_secret_values,
       )
 
     def _fail_subagent(
@@ -615,6 +672,7 @@ class SubagentLifecycleMixin:
               output,
               outputs_only=True,
               redact_base=effective_subagent_max_repairs(action) > 0,
+              stage_statuses=self.ancestor_stage_statuses(passport, stage_name),
           )
         except ValueError as e:
           repairable_error = str(e)
@@ -660,6 +718,9 @@ class SubagentLifecycleMixin:
         if self.workflow.secret_keys and isinstance(raw_outputs, dict)
         else None
     )
+    pre_payload = (
+        copy.deepcopy(payload_dict) if self.workflow.secret_keys else None
+    )
     self.scrub_passport_stamps(passport, payload_dict)
     self.apply_stage_result(
         payload_dict,
@@ -669,6 +730,8 @@ class SubagentLifecycleMixin:
         warn_collisions=False,
         outputs_only=True,
     )
+    if pre_payload is not None:
+      self.scrub_lost_secrets(passport, pre_payload, payload_dict)
     set_payload(passport.payload, payload_dict)
     details: list[str] = []
     if repairs_used > 0:
@@ -679,6 +742,8 @@ class SubagentLifecycleMixin:
       details.append(f"conversations: {', '.join(conversation_ids)}")
     if actor:
       details.append(f"submitted by {actor}")
+    if audit_note:
+      details.append(_redact_msg(audit_note))
     msg = (
         f"Completed subagent_action ({'; '.join(details)})."
         if details
@@ -692,7 +757,10 @@ class SubagentLifecycleMixin:
         else (payload_dict,)
     )
     preview = _format_subagent_output_preview(
-        output, self.workflow.secret_keys, payload_sources=sources
+        output,
+        self.workflow.secret_keys,
+        payload_sources=sources,
+        extra_secret_values=self._static_secret_values,
     )
     notifications.safe_print(f"    Output: {preview}", flush=True)
     self._emit_notification(
@@ -781,13 +849,14 @@ class SubagentLifecycleMixin:
       initial_repair_attempt: int = 0,
       secret_redaction_values: Collection[str] = (),
       initial_protected_baseline: Optional[dict[str, str]] = None,
+      ancestor_statuses: Optional[Mapping[str, str]] = None,
       cancel_event: Optional[threading.Event] = None,
   ) -> _StageOutcome:
     """Executes a `subagent_action` stage in-process via `_subagent_executor`."""
     _raise_if_cancelled(cancel_event)
     assert stage.subagent_action is not None
     max_repairs = effective_subagent_max_repairs(stage.subagent_action)
-    extra_secrets: set[str] = set()
+    extra_secrets: set[str] = set(self._static_secret_values)
     if self.workflow.secret_keys:
       extra_secrets.update(
           v for v in secret_redaction_values if isinstance(v, str) and v
@@ -841,6 +910,13 @@ class SubagentLifecycleMixin:
 
     current_request = request
     max_attempt = max(max_repairs, initial_repair_attempt)
+    in_proc_repairs: list[str] = []
+
+    def _with_repairs(outcome: _StageOutcome) -> _StageOutcome:
+      if in_proc_repairs:
+        outcome.repair_stamps = tuple(in_proc_repairs)
+      return outcome
+
     for attempt in range(initial_repair_attempt, max_attempt + 1):
       _raise_if_cancelled(cancel_event)
       live_workers: list[threading.Thread] = []
@@ -854,40 +930,47 @@ class SubagentLifecycleMixin:
         if e.worker is not None:
           live_workers.append(e.worker)
         prot_note = _protected_failure_note()
-        return self._fail_outcome(
-            stage_name,
-            stage,
-            input_snapshot,
-            f"{e}{prot_note}",
-            live_workers=live_workers,
-            error=e,
-            cancel_event=cancel_event,
-            extra_secret_values=extra_secrets,
+        return _with_repairs(
+            self._fail_outcome(
+                stage_name,
+                stage,
+                input_snapshot,
+                f"{e}{prot_note}",
+                live_workers=live_workers,
+                error=e,
+                cancel_event=cancel_event,
+                extra_secret_values=extra_secrets,
+            )
         )
       except EngineError as e:
         if cancel_event is not None and cancel_event.is_set():
           raise _RunCancelledError() from None
         prot_note = _protected_failure_note()
-        return self._fail_outcome(
-            stage_name,
-            stage,
-            input_snapshot,
-            f"Subagent action failed: {e}{prot_note}",
-            error=e,
-            cancel_event=cancel_event,
-            extra_secret_values=extra_secrets,
+        return _with_repairs(
+            self._fail_outcome(
+                stage_name,
+                stage,
+                input_snapshot,
+                f"Subagent action failed: {e}{prot_note}",
+                error=e,
+                cancel_event=cancel_event,
+                extra_secret_values=extra_secrets,
+            )
         )
       except Exception as e:  # pylint: disable=broad-exception-caught
         if cancel_event is not None and cancel_event.is_set():
           raise _RunCancelledError() from None
         prot_note = _protected_failure_note()
-        return self._fail_outcome(
-            stage_name,
-            stage,
-            input_snapshot,
-            f"Subagent action failed: {e}{prot_note}\n{traceback.format_exc()}",
-            cancel_event=cancel_event,
-            extra_secret_values=extra_secrets,
+        return _with_repairs(
+            self._fail_outcome(
+                stage_name,
+                stage,
+                input_snapshot,
+                "Subagent action failed:"
+                f" {e}{prot_note}\n{traceback.format_exc()}",
+                cancel_event=cancel_event,
+                extra_secret_values=extra_secrets,
+            )
         )
       if self.workflow.secret_keys and isinstance(result, dict):
         extra_secrets.update(
@@ -903,26 +986,30 @@ class SubagentLifecycleMixin:
       if prot_msg:
         if inspect.iscoroutine(result):
           result.close()
-        return self._fail_outcome(
-            stage_name,
-            stage,
-            input_snapshot,
-            prot_msg,
-            error=prot_err,
-            cancel_event=cancel_event,
-            extra_secret_values=extra_secrets,
+        return _with_repairs(
+            self._fail_outcome(
+                stage_name,
+                stage,
+                input_snapshot,
+                prot_msg,
+                error=prot_err,
+                cancel_event=cancel_event,
+                extra_secret_values=extra_secrets,
+            )
         )
       if inspect.isawaitable(result):
         if inspect.iscoroutine(result):
           result.close()
-        return self._fail_outcome(
-            stage_name,
-            stage,
-            input_snapshot,
-            "Subagent executor must be synchronous and return a dict, got an"
-            f" awaitable ({type(result).__name__}).",
-            cancel_event=cancel_event,
-            extra_secret_values=extra_secrets,
+        return _with_repairs(
+            self._fail_outcome(
+                stage_name,
+                stage,
+                input_snapshot,
+                "Subagent executor must be synchronous and return a dict, got"
+                f" an awaitable ({type(result).__name__}).",
+                cancel_event=cancel_event,
+                extra_secret_values=extra_secrets,
+            )
         )
 
       repairable_error = ""
@@ -981,6 +1068,7 @@ class SubagentLifecycleMixin:
                 post_view,
                 extra_redaction_payloads=(input_snapshot,),
                 extra_secret_values=extra_secrets,
+                stage_statuses=ancestor_statuses,
             )
           except ValueError as e:
             repairable_error = redact_text_multi(
@@ -1009,6 +1097,10 @@ class SubagentLifecycleMixin:
               f" {next_attempt}/{max_repairs}): {summarise(feedback)}",
               flush=True,
           )
+          in_proc_repairs.append(
+              f"In-process repair {next_attempt}/{max_repairs} triggered:"
+              f" {summarise(feedback)}"
+          )
           try:
             current_request = self.build_subagent_dispatch_request(
                 stage_name,
@@ -1017,6 +1109,7 @@ class SubagentLifecycleMixin:
                 repair_max=max_repairs,
                 repair_feedback=feedback,
                 extra_secret_values=extra_secrets,
+                stage_statuses=ancestor_statuses,
             )
           except Exception as e:  # pylint: disable=broad-exception-caught
             fail_payload = input_snapshot
@@ -1024,14 +1117,16 @@ class SubagentLifecycleMixin:
               fail_payload, _ = self._build_post_condition_view(
                   stage_name, input_snapshot, result, outputs_only=True
               )
-            return self._fail_outcome(
-                stage_name,
-                stage,
-                fail_payload,
-                f"Subagent action repair preparation failed: {e}",
-                cancel_event=cancel_event,
-                extra_redaction_payloads=(input_snapshot,),
-                extra_secret_values=extra_secrets,
+            return _with_repairs(
+                self._fail_outcome(
+                    stage_name,
+                    stage,
+                    fail_payload,
+                    f"Subagent action repair preparation failed: {e}",
+                    cancel_event=cancel_event,
+                    extra_redaction_payloads=(input_snapshot,),
+                    extra_secret_values=extra_secrets,
+                )
             )
           continue
         suffix = (
@@ -1044,14 +1139,16 @@ class SubagentLifecycleMixin:
           fail_payload, _ = self._build_post_condition_view(
               stage_name, input_snapshot, result, outputs_only=True
           )
-        return self._fail_outcome(
-            stage_name,
-            stage,
-            fail_payload,
-            repairable_error + suffix,
-            cancel_event=cancel_event,
-            extra_redaction_payloads=(input_snapshot,),
-            extra_secret_values=extra_secrets,
+        return _with_repairs(
+            self._fail_outcome(
+                stage_name,
+                stage,
+                fail_payload,
+                repairable_error + suffix,
+                cancel_event=cancel_event,
+                extra_redaction_payloads=(input_snapshot,),
+                extra_secret_values=extra_secrets,
+            )
         )
 
       preview = _format_subagent_output_preview(
@@ -1065,12 +1162,14 @@ class SubagentLifecycleMixin:
           if attempt > 0
           else "Completed subagent_action."
       )
-      return _StageOutcome(
-          stage_name=stage_name,
-          status=_COMPLETED,
-          message=completed_msg,
-          stage_output=result,
-          info_message=f"subagent_action completed | Output: {preview}",
+      return _with_repairs(
+          _StageOutcome(
+              stage_name=stage_name,
+              status=_COMPLETED,
+              message=completed_msg,
+              stage_output=result,
+              info_message=f"subagent_action completed | Output: {preview}",
+          )
       )
     raise EngineError(
         f"Stage '{stage_name}' subagent repair loop exited unexpectedly."
@@ -1218,6 +1317,7 @@ class SubagentLifecycleMixin:
             pending_notifications,
         )
         return _PrepKind.TERMINAL, None
+    ancestor_statuses = self.ancestor_stage_statuses(passport, stage_name)
     try:
       subagent_req = self.build_subagent_dispatch_request(
           stage_name,
@@ -1225,6 +1325,7 @@ class SubagentLifecycleMixin:
           repair_attempt=repair_attempt,
           repair_max=repair_max,
           repair_feedback=repair_feedback,
+          stage_statuses=ancestor_statuses,
       )
     except Exception as e:  # pylint: disable=broad-exception-caught
       err_msg = self._redact(
@@ -1282,6 +1383,7 @@ class SubagentLifecycleMixin:
       *,
       in_proc_repair_attempt: int,
       in_proc_repair_feedback: str,
+      prior_repair_attempts: int = 0,
       pending_notifications: Optional[list[tuple[str, str]]] = None,
   ) -> tuple[_PrepKind, Optional[_PreparedStage]]:
     """Prepares an in-process `subagent_action` stage for worker execution."""
@@ -1319,6 +1421,7 @@ class SubagentLifecycleMixin:
             pending_notifications,
         )
         return _PrepKind.TERMINAL, None
+    ancestor_statuses = self.ancestor_stage_statuses(passport, stage_name)
     try:
       subagent_req = self.build_subagent_dispatch_request(
           stage_name,
@@ -1326,6 +1429,7 @@ class SubagentLifecycleMixin:
           repair_attempt=in_proc_repair_attempt,
           repair_max=repair_max if in_proc_repair_attempt > 0 else 0,
           repair_feedback=in_proc_repair_feedback,
+          stage_statuses=ancestor_statuses,
       )
     except Exception as e:  # pylint: disable=broad-exception-caught
       err_msg = self._redact(
@@ -1365,9 +1469,12 @@ class SubagentLifecycleMixin:
         pending_stamp=pending_stamp,
         input_snapshot=run_if_view,
         subagent_request=subagent_req,
-        initial_repair_attempt=in_proc_repair_attempt,
+        initial_repair_attempt=max(
+            in_proc_repair_attempt, prior_repair_attempts
+        ),
         secret_redaction_values=secret_redaction_values,
         initial_protected_baseline=persisted_baseline,
+        ancestor_statuses=ancestor_statuses,
     )
 
   def _commit_or_fail_deferred_subagents(

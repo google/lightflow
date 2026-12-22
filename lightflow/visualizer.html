@@ -75,10 +75,12 @@
     .py-1\.5 { padding-top: 0.375rem; padding-bottom: 0.375rem; }
     .py-2 { padding-top: 0.5rem; padding-bottom: 0.5rem; }
     .py-3 { padding-top: 0.75rem; padding-bottom: 0.75rem; }
+    .pb-2 { padding-bottom: 0.5rem; }
     .pb-3 { padding-bottom: 0.75rem; }
     .mb-1 { margin-bottom: 0.25rem; }
     .mb-3 { margin-bottom: 0.75rem; }
     .mb-4 { margin-bottom: 1rem; }
+    .mr-1 { margin-right: 0.25rem; }
     .mt-0\.5 { margin-top: 0.125rem; }
     .mt-1 { margin-top: 0.25rem; }
     .rounded { border-radius: 0.25rem; }
@@ -131,7 +133,9 @@
     .bg-amber-500\/80 { background-color: rgba(245, 158, 11, 0.8); }
     .bg-sky-500\/80 { background-color: rgba(14, 165, 233, 0.8); }
     .bg-violet-500\/80 { background-color: rgba(139, 92, 246, 0.8); }
+    .bg-cyan-500\/80 { background-color: rgba(6, 182, 212, 0.8); }
     .border-violet-400 { border-color: #a78bfa; }
+    .border-cyan-400 { border-color: #22d3ee; }
     .inspector-open #view-timeline, .inspector-open #view-payload, .inspector-open #view-raw { padding-right: 1.5rem; }
     @media (min-width: 640px) { .inspector-open #view-timeline, .inspector-open #view-payload, .inspector-open #view-raw { padding-right: calc(380px + 1.5rem); } }
     @media (min-width: 768px) { .inspector-open #view-timeline, .inspector-open #view-payload, .inspector-open #view-raw { padding-right: calc(420px + 1.5rem); } }
@@ -199,22 +203,52 @@
     .border-amber-500\/40 { border-color: rgba(245, 158, 11, 0.4); }
     .border-sky-500\/40 { border-color: rgba(14, 165, 233, 0.4); }
     .border-violet-500\/40 { border-color: rgba(139, 92, 246, 0.4); }
+    .border-cyan-500\/40 { border-color: rgba(6, 182, 212, 0.4); }
     .text-amber-200 { color: #fde68a; }
     .text-amber-300 { color: #fcd34d; }
     .text-indigo-400 { color: #818cf8; }
     .text-sky-200 { color: #bae6fd; }
     .text-violet-200 { color: #ddd6fe; }
     .text-violet-300 { color: #c4b5fd; }
+    .text-cyan-200 { color: #a5f3fc; }
+    .text-cyan-300 { color: #67e8f9; }
+    .text-cyan-400 { color: #22d3ee; }
     .text-slate-400 { color: #94a3b8; }
     .text-slate-500 { color: #64748b; }
     .bg-emerald-500\/15 { background-color: rgba(16, 185, 129, 0.15); }
     .bg-amber-500\/15 { background-color: rgba(245, 158, 11, 0.15); }
     .bg-sky-500\/15 { background-color: rgba(14, 165, 233, 0.15); }
     .bg-violet-500\/15 { background-color: rgba(139, 92, 246, 0.15); }
+    .bg-cyan-500\/15 { background-color: rgba(6, 182, 212, 0.15); }
     .border-emerald-500\/30 { border-color: rgba(16, 185, 129, 0.3); }
     .border-amber-500\/30 { border-color: rgba(245, 158, 11, 0.3); }
     .border-sky-500\/30 { border-color: rgba(14, 165, 233, 0.3); }
     .border-violet-500\/30 { border-color: rgba(139, 92, 246, 0.3); }
+    .border-cyan-500\/30 { border-color: rgba(6, 182, 212, 0.3); }
+    .loop-pill {
+      padding: 0.125rem 0.5rem;
+      border-radius: 9999px;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      border: 1px solid #334155;
+      background-color: #0f172a;
+      color: #cbd5e1;
+      transition: all 150ms ease;
+    }
+    .loop-pill:hover { border-color: #22d3ee; color: #f1f5f9; }
+    .loop-pill.active {
+      background-color: rgba(6, 182, 212, 0.22);
+      border-color: #22d3ee;
+      color: #a5f3fc;
+      font-weight: 600;
+    }
+    .loop-pill[data-iter-status="COMPLETED"] { border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; }
+    .loop-pill[data-iter-status="FAILED"], .loop-pill[data-iter-status="REJECTED"] { border-color: rgba(244, 63, 94, 0.6); color: #fda4af; }
+    .loop-pill[data-iter-status="PAUSED"], .loop-pill[data-iter-status="WAITING"], .loop-pill[data-iter-status="REPAIR"] { border-color: rgba(245, 158, 11, 0.55); color: #fcd34d; }
+    .loop-pill[data-iter-status="DISPATCHED"] { border-color: rgba(139, 92, 246, 0.6); color: #ddd6fe; }
+    .loop-pill[data-iter-status="REARMED"] { border-style: dashed; border-color: #475569; color: #cbd5e1; }
+    .loop-pill[data-iter-status="SKIPPED"], .loop-pill[data-iter-status="BLOCKED"] { border-style: dashed; color: #64748b; }
+    .loop-pill.active[data-iter-status] { background-color: rgba(6, 182, 212, 0.25); border-color: #22d3ee; color: #ecfeff; }
     .focus\:ring-0:focus { outline: none; }
     .hover\:shadow-2xl:hover { box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.6); }
     .hover\:scale-\[1\.03\]:hover { transform: scale(1.03); }
@@ -235,6 +269,7 @@
     .text-slate-300 { color: #cbd5e1; }
     .text-sky-300 { color: #7dd3fc; }
     .text-sky-400 { color: #38bdf8; }
+    .text-emerald-300 { color: #6ee7b7; }
     .text-emerald-400 { color: #34d399; }
     .text-amber-400 { color: #fbbf24; }
     .text-rose-400 { color: #fb7185; }
@@ -394,6 +429,9 @@
         <div id="wf-effects-list" class="flex items-center gap-2 flex-wrap font-mono text-[11px] text-slate-300"></div>
       </div>
 
+      <!-- Collapsible Loop Controls Bar (hidden unless workflow contains repeat_until loops) -->
+      <div id="wf-loops-bar" class="hidden px-4 py-2 border-b border-[var(--app-border,#334155)] bg-slate-950/40 text-xs flex flex-col gap-1.5 shrink-0"></div>
+
       <!-- Workspace Body (Full Width Canvas + Overlay Drawer) -->
       <div class="flex-1 relative overflow-hidden flex min-h-0">
         
@@ -410,7 +448,11 @@
                 <marker id="arrow-cond" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b" />
                 </marker>
+                <marker id="arrow-loop" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#22d3ee" />
+                </marker>
               </defs>
+              <g id="loop-containers-group"></g>
               <g id="edges-group"></g>
               <g id="edge-labels-group"></g>
             </svg>
@@ -435,6 +477,7 @@
             <div class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded bg-amber-500/80 border border-amber-400"></span> <span>Operator Action</span></div>
             <div class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded bg-violet-500/80 border border-violet-400"></span> <span>Subagent Action</span></div>
             <div class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded bg-sky-500/80 border border-sky-400"></span> <span>Polling Policy</span></div>
+            <div id="legend-loop" class="hidden flex items-center gap-2"><span class="w-2.5 h-2.5 rounded bg-cyan-500/80 border border-cyan-400"></span> <span>Loop Collector</span></div>
           </div>
         </div>
 
@@ -553,6 +596,256 @@
     let nodePositions = new Map();
     let graphBounds = { minX: 0, maxX: 1000, minY: 0, maxY: 800 };
     let inspectorVisible = false;
+    const loopViewState = new Map();
+    const loopIterCache = new Map();
+
+    function getLoopMeta() {
+      const meta = WORKFLOW_DATA && WORKFLOW_DATA.loop_metadata;
+      if (!meta || typeof meta !== "object" || !meta.collectors || typeof meta.collectors !== "object") {
+        return null;
+      }
+      return Object.keys(meta.collectors).length > 0 ? meta : null;
+    }
+
+    function isLoopCollector(stageName) {
+      const meta = getLoopMeta();
+      return !!(meta && Object.prototype.hasOwnProperty.call(meta.collectors, stageName));
+    }
+
+    function getStageLoopInfo(stageName) {
+      const meta = getLoopMeta();
+      if (
+        !meta ||
+        !meta.stage_to_loop ||
+        typeof meta.stage_to_loop !== "object" ||
+        !Object.prototype.hasOwnProperty.call(meta.stage_to_loop, stageName)
+      ) {
+        return null;
+      }
+      return meta.stage_to_loop[stageName];
+    }
+
+    function getLoopCollectorSpec(loopName) {
+      const meta = getLoopMeta();
+      if (!meta || !Object.prototype.hasOwnProperty.call(meta.collectors, loopName)) {
+        return null;
+      }
+      return meta.collectors[loopName];
+    }
+
+    function computeLoopIterationStates(loopName, spec) {
+      const maxIters = Number(spec.max_iterations || 0);
+      const bodyStages = Array.isArray(spec.body_stage_names) ? spec.body_stage_names : [];
+      const iterStatuses = new Map();
+      for (let k = 1; k <= maxIters; k++) {
+        const statuses = bodyStages.map(inner => getStageStatus(`${loopName}__${k}__${inner}`));
+        let agg = "";
+        if (statuses.some(s => s === "FAILED" || s === "REJECTED")) agg = "FAILED";
+        else if (statuses.some(s => s === "DISPATCHED")) agg = "DISPATCHED";
+        else if (statuses.some(s => s === "PAUSED")) agg = "PAUSED";
+        else if (statuses.some(s => s === "REPAIR")) agg = "REPAIR";
+        else if (statuses.some(s => s === "WAITING")) agg = "WAITING";
+        else if (statuses.some(s => s === "PENDING")) agg = "PENDING";
+        else if (statuses.some(s => s === "REARMED")) agg = "REARMED";
+        else if (statuses.some(s => s === "COMPLETED")) agg = "COMPLETED";
+        else if (statuses.length > 0 && statuses.every(s => s === "SKIPPED")) agg = "SKIPPED";
+        else if (statuses.some(s => s === "BLOCKED")) agg = "BLOCKED";
+        iterStatuses.set(k, agg);
+      }
+      const trailingSkipped = new Set();
+      for (let k = maxIters; k >= 1; k--) {
+        if (iterStatuses.get(k) === "SKIPPED") {
+          trailingSkipped.add(k);
+        } else {
+          break;
+        }
+      }
+      return { iterStatuses, trailingSkipped, maxIters };
+    }
+
+    function initLoopControls() {
+      loopViewState.clear();
+      loopIterCache.clear();
+      const meta = getLoopMeta();
+      if (!meta) return;
+      Object.keys(meta.collectors).forEach(loopName => {
+        const spec = meta.collectors[loopName];
+        const info = computeLoopIterationStates(loopName, spec);
+        loopIterCache.set(loopName, info);
+        if (info.trailingSkipped.size > 0 && info.trailingSkipped.size < info.maxIters) {
+          loopViewState.set(loopName, "active");
+        } else if (info.trailingSkipped.size > 0 && info.trailingSkipped.size === info.maxIters) {
+          loopViewState.set(loopName, "collapsed");
+        } else {
+          loopViewState.set(loopName, "all");
+        }
+      });
+    }
+
+    function setLoopViewMode(loopName, mode) {
+      loopViewState.set(loopName, mode);
+      renderLoopsBar();
+      renderDag();
+      if (selectedStageName && !nodePositions.has(selectedStageName)) {
+        selectedStageName = null;
+        setInspector(false);
+      }
+      applyFilters();
+      setTimeout(() => fitView(), 30);
+    }
+
+    const ITER_STATUS_ICONS = new Map([
+      ["COMPLETED", "✓"],
+      ["FAILED", "✗"],
+      ["REJECTED", "✗"],
+      ["DISPATCHED", "🤖"],
+      ["PAUSED", "⏸"],
+      ["WAITING", "⏳"],
+      ["REPAIR", "🔧"],
+      ["REARMED", "↻"],
+      ["PENDING", "●"],
+      ["SKIPPED", "⏭"],
+      ["BLOCKED", "⛔"],
+    ]);
+
+    function renderLoopsBar() {
+      const bar = document.getElementById("wf-loops-bar");
+      if (!bar) return;
+      const meta = getLoopMeta();
+      if (!meta) {
+        bar.classList.add("hidden");
+        bar.innerHTML = "";
+        return;
+      }
+      bar.innerHTML = "";
+      Object.keys(meta.collectors).forEach(loopName => {
+        const spec = meta.collectors[loopName];
+        const info = loopIterCache.get(loopName) || computeLoopIterationStates(loopName, spec);
+        const mode = loopViewState.get(loopName) || "all";
+        const isCollapsed = mode === "collapsed";
+        const hasTrailingSkip = info.trailingSkipped.size > 0 && info.trailingSkipped.size < info.maxIters;
+        const defaultExpanded = hasTrailingSkip ? "active" : "all";
+
+        const row = document.createElement("div");
+        row.className = "flex items-center gap-1.5 flex-wrap";
+
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "font-semibold text-cyan-300 hover:text-white font-mono flex items-center gap-1 mr-1";
+        toggleBtn.textContent = `${isCollapsed ? "▸" : "▾"} 🔁 ${loopName} (max ${info.maxIters})`;
+        toggleBtn.title = `Toggle loop '${loopName}' (until: ${spec.until || ""})`;
+        toggleBtn.addEventListener("click", () => {
+          setLoopViewMode(loopName, isCollapsed ? defaultExpanded : "collapsed");
+        });
+        row.appendChild(toggleBtn);
+
+        const allBtn = document.createElement("button");
+        allBtn.type = "button";
+        allBtn.className = `loop-pill${mode === "all" ? " active" : ""}`;
+        allBtn.textContent = "All";
+        allBtn.addEventListener("click", () => setLoopViewMode(loopName, "all"));
+        row.appendChild(allBtn);
+
+        if (hasTrailingSkip) {
+          const activeBtn = document.createElement("button");
+          activeBtn.type = "button";
+          activeBtn.className = `loop-pill${mode === "active" ? " active" : ""}`;
+          const lastActive = info.maxIters - info.trailingSkipped.size;
+          activeBtn.textContent = lastActive === 1 ? "Active (1)" : `Active (1..${lastActive})`;
+          activeBtn.title = "Hide trailing skipped iterations";
+          activeBtn.addEventListener("click", () => setLoopViewMode(loopName, "active"));
+          row.appendChild(activeBtn);
+        }
+
+        for (let k = 1; k <= info.maxIters; k++) {
+          const st = info.iterStatuses.get(k) || "";
+          const sym = ITER_STATUS_ICONS.get(st) || "○";
+          const iterBtn = document.createElement("button");
+          iterBtn.type = "button";
+          iterBtn.className = `loop-pill${mode === k ? " active" : ""}`;
+          if (st) iterBtn.dataset.iterStatus = st;
+          iterBtn.textContent = `Iter ${k} ${sym}`;
+          iterBtn.title = st ? `Iteration ${k}: ${st}` : `Iteration ${k}: not started`;
+          iterBtn.addEventListener("click", () => {
+            setLoopViewMode(loopName, mode === k ? defaultExpanded : k);
+          });
+          row.appendChild(iterBtn);
+        }
+
+        const colBtn = document.createElement("button");
+        colBtn.type = "button";
+        colBtn.className = `loop-pill${isCollapsed ? " active" : ""}`;
+        colBtn.textContent = "Collapsed";
+        colBtn.title = "Show only the loop collector summary card";
+        colBtn.addEventListener("click", () => setLoopViewMode(loopName, "collapsed"));
+        row.appendChild(colBtn);
+
+        bar.appendChild(row);
+      });
+      bar.classList.remove("hidden");
+    }
+
+    function getVisibleStagesAndEdges() {
+      const allStages = WORKFLOW_DATA.stages || [];
+      const meta = getLoopMeta();
+      if (!meta) {
+        const parentsByStage = new Map();
+        allStages.forEach(s => {
+          parentsByStage.set(
+            s.name,
+            Array.from(new Set(s.run_after || [])).map(p => ({ parentName: p, bridged: false }))
+          );
+        });
+        return { visibleStages: allStages, parentsByStage };
+      }
+
+      const stageMap = new Map(allStages.map(s => [s.name, s]));
+      const visibleSet = new Set();
+      const visibleStages = [];
+      allStages.forEach(s => {
+        const info = getStageLoopInfo(s.name);
+        if (info) {
+          const mode = loopViewState.get(info.loop) || "all";
+          const cache = loopIterCache.get(info.loop);
+          if (mode === "collapsed") return;
+          if (mode === "active" && cache && cache.trailingSkipped.has(info.iteration)) return;
+          if (typeof mode === "number" && info.iteration !== mode) return;
+        }
+        visibleSet.add(s.name);
+        visibleStages.push(s);
+      });
+
+      const parentsByStage = new Map();
+      visibleStages.forEach(s => {
+        const resolved = new Map();
+        const queue = Array.from(new Set(s.run_after || [])).map(p => ({ name: p, bridged: false }));
+        const visited = new Set();
+        while (queue.length > 0) {
+          const cur = queue.shift();
+          if (visibleSet.has(cur.name)) {
+            if (!resolved.has(cur.name) || (!cur.bridged && resolved.get(cur.name))) {
+              resolved.set(cur.name, cur.bridged);
+            }
+            continue;
+          }
+          if (visited.has(cur.name)) continue;
+          visited.add(cur.name);
+          const hiddenStage = stageMap.get(cur.name);
+          if (hiddenStage && Array.isArray(hiddenStage.run_after)) {
+            hiddenStage.run_after.forEach(up => {
+              if (!visited.has(up)) {
+                queue.push({ name: up, bridged: true });
+              }
+            });
+          }
+        }
+        parentsByStage.set(
+          s.name,
+          Array.from(resolved.entries()).map(([parentName, bridged]) => ({ parentName, bridged }))
+        );
+      });
+      return { visibleStages, parentsByStage };
+    }
 
     function escapeHtml(str) {
       if (str === null || str === undefined) return "";
@@ -565,7 +858,9 @@
     }
 
     function initApp() {
+      initLoopControls();
       renderHeader();
+      renderLoopsBar();
       renderDag();
       renderTimeline();
       renderPayload();
@@ -598,13 +893,41 @@
         s => Array.isArray(s.effects) && s.effects.length > 0
       );
       if (effectsBar && effectsList && effectStages.length > 0) {
-        effectsList.innerHTML = effectStages
+        const seenLoopEffects = new Set();
+        const effectItems = [];
+        effectStages.forEach(s => {
+          const info = getStageLoopInfo(s.name);
+          if (info) {
+            const key = `${info.loop}::${info.inner}`;
+            if (seenLoopEffects.has(key)) return;
+            seenLoopEffects.add(key);
+            const spec = getLoopCollectorSpec(info.loop);
+            const maxIters = spec ? spec.max_iterations : 1;
+            effectItems.push(`${info.loop} → ${info.inner} (×${maxIters} max): ${s.effects.join(", ")}`);
+          } else {
+            effectItems.push(`${s.name}: ${s.effects.join(", ")}`);
+          }
+        });
+        effectsList.innerHTML = effectItems
           .map(
-            s =>
-              `<span class="px-2 py-0.5 rounded bg-slate-800 border border-slate-700">${escapeHtml(s.name)}: ${escapeHtml(s.effects.join(", "))}</span>`
+            label =>
+              `<span class="px-2 py-0.5 rounded bg-slate-800 border border-slate-700">${escapeHtml(label)}</span>`
           )
           .join("");
         effectsBar.classList.remove("hidden");
+      }
+
+      if (getLoopMeta()) {
+        const typeSelect = document.getElementById("type-filter");
+        if (typeSelect && !document.getElementById("type-filter-loop")) {
+          const loopOpt = document.createElement("option");
+          loopOpt.id = "type-filter-loop";
+          loopOpt.value = "repeat_until";
+          loopOpt.textContent = "Loop Collector";
+          typeSelect.appendChild(loopOpt);
+        }
+        const loopLegend = document.getElementById("legend-loop");
+        if (loopLegend) loopLegend.classList.remove("hidden");
       }
 
       const badge = document.getElementById("wf-status-badge");
@@ -631,6 +954,8 @@
       if (headerControls) headerControls.classList.toggle('hidden', !isGraph);
       const filterToolbar = document.getElementById('dag-filter-toolbar');
       if (filterToolbar) filterToolbar.classList.toggle('hidden', !isGraph);
+      const loopsBar = document.getElementById('wf-loops-bar');
+      if (loopsBar) loopsBar.classList.toggle('hidden', !isGraph || !getLoopMeta());
       tabs.forEach(t => {
         const btn = document.getElementById('tab-' + t);
         const view = document.getElementById('view-' + t);
@@ -673,7 +998,7 @@
       setInspector(!inspectorVisible);
     }
 
-    function computeLevels(stages) {
+    function computeLevels(stages, parentsByStage = null) {
       const stageMap = new Map();
       stages.forEach(s => stageMap.set(s.name, s));
       const levels = new Map();
@@ -683,13 +1008,18 @@
         if (visited.has(name)) return 0;
         visited.add(name);
         const stage = stageMap.get(name);
-        if (!stage || !stage.run_after || stage.run_after.length === 0) {
+        const parents = parentsByStage
+          ? (parentsByStage.get(name) || []).map(entry => entry.parentName)
+          : (stage && stage.run_after ? stage.run_after : []);
+        if (!stage || parents.length === 0) {
           levels.set(name, 0);
           return 0;
         }
         let maxParentLevel = 0;
-        stage.run_after.forEach(p => {
-          maxParentLevel = Math.max(maxParentLevel, getLevel(p, new Set(visited)));
+        parents.forEach(p => {
+          if (stageMap.has(p)) {
+            maxParentLevel = Math.max(maxParentLevel, getLevel(p, new Set(visited)));
+          }
         });
         const lvl = maxParentLevel + 1;
         levels.set(name, lvl);
@@ -765,8 +1095,15 @@
     }
 
     function renderDag() {
-      const stages = WORKFLOW_DATA.stages || [];
-      const levels = computeLevels(stages);
+      const allStages = WORKFLOW_DATA.stages || [];
+      const { visibleStages: stages, parentsByStage } = getVisibleStagesAndEdges();
+      const countBadge = document.getElementById("stage-count-badge");
+      if (countBadge) {
+        countBadge.textContent = stages.length < allStages.length
+          ? `${stages.length}/${allStages.length}`
+          : String(allStages.length);
+      }
+      const levels = computeLevels(stages, parentsByStage);
 
       const levelGroups = new Map();
       stages.forEach(s => {
@@ -793,7 +1130,7 @@
 
           group.forEach((stage, index) => {
             const x = startX + index * xSpacing;
-            nodePositions.set(stage.name, { x, y, stage });
+            nodePositions.set(stage.name, { x, y, stage, lvl });
 
             minX = Math.min(minX, x);
             maxX = Math.max(maxX, x + nodeWidth);
@@ -811,7 +1148,7 @@
 
           group.forEach((stage, index) => {
             const y = startY + index * ySpacing;
-            nodePositions.set(stage.name, { x, y, stage });
+            nodePositions.set(stage.name, { x, y, stage, lvl });
 
             minX = Math.min(minX, x);
             maxX = Math.max(maxX, x + nodeWidth);
@@ -821,26 +1158,187 @@
         });
       }
 
+      // Align loop-only levels to each loop's shared-level anchor lane and push
+      // overlapping non-member nodes cleanly outside every loop container frame.
+      const loopMeta = getLoopMeta();
+      const padX = 18;
+      const padTop = 34;
+      const padBottom = 16;
+      const laneGap = 28;
+      if (loopMeta) {
+        const loopNames = Object.keys(loopMeta.collectors);
+        const ownerOfStage = (sName) => {
+          if (isLoopCollector(sName)) return sName;
+          const info = getStageLoopInfo(sName);
+          return info ? info.loop : null;
+        };
+
+        loopNames.forEach(loopName => {
+          const sharedCenters = [];
+          levelGroups.forEach(group => {
+            const members = group.filter(st => ownerOfStage(st.name) === loopName);
+            const others = group.filter(st => ownerOfStage(st.name) !== loopName);
+            if (members.length > 0 && others.length > 0) {
+              const sum = members.reduce((acc, st) => {
+                const pos = nodePositions.get(st.name);
+                return acc + (layoutOrientation === 'TB' ? pos.x + nodeWidth / 2 : pos.y + nodeHeight / 2);
+              }, 0);
+              sharedCenters.push(sum / members.length);
+            }
+          });
+          if (sharedCenters.length === 0) return;
+          const anchorCenter = sharedCenters.reduce((a, b) => a + b, 0) / sharedCenters.length;
+          levelGroups.forEach(group => {
+            if (!group.every(st => ownerOfStage(st.name) === loopName)) return;
+            const curCenter = group.reduce((acc, st) => {
+              const pos = nodePositions.get(st.name);
+              return acc + (layoutOrientation === 'TB' ? pos.x + nodeWidth / 2 : pos.y + nodeHeight / 2);
+            }, 0) / group.length;
+            const delta = anchorCenter - curCenter;
+            if (Math.abs(delta) < 0.5) return;
+            group.forEach(st => {
+              const pos = nodePositions.get(st.name);
+              if (layoutOrientation === 'TB') pos.x += delta;
+              else pos.y += delta;
+            });
+          });
+        });
+
+        loopNames.forEach(loopName => {
+          const members = [];
+          nodePositions.forEach((pos, sName) => {
+            if (ownerOfStage(sName) === loopName) members.push(pos);
+          });
+          if (members.length === 0) return;
+          const bx1 = Math.min(...members.map(p => p.x)) - padX;
+          const by1 = Math.min(...members.map(p => p.y)) - padTop;
+          const bx2 = Math.max(...members.map(p => p.x + nodeWidth)) + padX;
+          const by2 = Math.max(...members.map(p => p.y + nodeHeight)) + padBottom;
+          const loopCenterX = (bx1 + bx2) / 2;
+          const loopCenterY = (by1 + by2) / 2;
+          let leftShift = 0;
+          let rightShift = 0;
+          nodePositions.forEach((pos, sName) => {
+            if (ownerOfStage(sName) === loopName) return;
+            const overlaps =
+              pos.x < bx2 && pos.x + nodeWidth > bx1 &&
+              pos.y < by2 && pos.y + nodeHeight > by1;
+            if (!overlaps) return;
+            if (layoutOrientation === 'TB') {
+              if (pos.x + nodeWidth / 2 <= loopCenterX) {
+                leftShift = Math.max(leftShift, (pos.x + nodeWidth) - (bx1 - laneGap));
+              } else {
+                rightShift = Math.max(rightShift, (bx2 + laneGap) - pos.x);
+              }
+            } else {
+              if (pos.y + nodeHeight / 2 <= loopCenterY) {
+                leftShift = Math.max(leftShift, (pos.y + nodeHeight) - (by1 - laneGap));
+              } else {
+                rightShift = Math.max(rightShift, (by2 + laneGap) - pos.y);
+              }
+            }
+          });
+          if (leftShift > 0 || rightShift > 0) {
+            nodePositions.forEach((pos, sName) => {
+              if (ownerOfStage(sName) === loopName) return;
+              if (layoutOrientation === 'TB') {
+                if (pos.y < by2 && pos.y + nodeHeight > by1) {
+                  if (pos.x + nodeWidth / 2 <= loopCenterX) pos.x -= leftShift;
+                  else pos.x += rightShift;
+                }
+              } else {
+                if (pos.x < bx2 && pos.x + nodeWidth > bx1) {
+                  if (pos.y + nodeHeight / 2 <= loopCenterY) pos.y -= leftShift;
+                  else pos.y += rightShift;
+                }
+              }
+            });
+          }
+        });
+
+        minX = Infinity; maxX = -Infinity; minY = Infinity; maxY = -Infinity;
+        nodePositions.forEach(pos => {
+          minX = Math.min(minX, pos.x);
+          maxX = Math.max(maxX, pos.x + nodeWidth);
+          minY = Math.min(minY, pos.y);
+          maxY = Math.max(maxY, pos.y + nodeHeight);
+        });
+      }
+
       if (minX === Infinity) {
         minX = 0; maxX = 800; minY = 0; maxY = 600;
       }
-      graphBounds = { minX, maxX, minY, maxY };
 
       const nodesContainer = document.getElementById("dag-nodes-container");
+      const loopContainersGroup = document.getElementById("loop-containers-group");
       const edgesGroup = document.getElementById("edges-group");
       const edgeLabelsGroup = document.getElementById("edge-labels-group");
       nodesContainer.innerHTML = "";
+      if (loopContainersGroup) loopContainersGroup.innerHTML = "";
       edgesGroup.innerHTML = "";
       edgeLabelsGroup.innerHTML = "";
+
+      // Draw Loop Container Frames behind edges and nodes
+      if (loopMeta && loopContainersGroup) {
+        Object.keys(loopMeta.collectors).forEach(loopName => {
+          const spec = loopMeta.collectors[loopName];
+          const members = [];
+          nodePositions.forEach((pos, sName) => {
+            const info = getStageLoopInfo(sName);
+            if (sName === loopName || (info && info.loop === loopName)) {
+              members.push(pos);
+            }
+          });
+          if (members.length === 0) return;
+          const bx1 = Math.min(...members.map(p => p.x)) - padX;
+          const by1 = Math.min(...members.map(p => p.y)) - padTop;
+          const bx2 = Math.max(...members.map(p => p.x + nodeWidth)) + padX;
+          const by2 = Math.max(...members.map(p => p.y + nodeHeight)) + padBottom;
+          minX = Math.min(minX, bx1);
+          minY = Math.min(minY, by1);
+          maxX = Math.max(maxX, bx2);
+          maxY = Math.max(maxY, by2);
+
+          const groupEl = document.createElementNS("http://www.w3.org/2000/svg", "g");
+          groupEl.dataset.loopContainer = loopName;
+          const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+          rect.setAttribute("x", String(bx1));
+          rect.setAttribute("y", String(by1));
+          rect.setAttribute("width", String(bx2 - bx1));
+          rect.setAttribute("height", String(by2 - by1));
+          rect.setAttribute("rx", "14");
+          rect.setAttribute("fill", "rgba(6, 182, 212, 0.05)");
+          rect.setAttribute("stroke", "rgba(34, 211, 238, 0.35)");
+          rect.setAttribute("stroke-width", "1.5");
+          rect.setAttribute("stroke-dasharray", "6 4");
+          const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
+          label.setAttribute("x", String(bx1 + 12));
+          label.setAttribute("y", String(by1 + 20));
+          label.setAttribute("fill", "#67e8f9");
+          label.setAttribute("font-size", "11");
+          label.setAttribute("font-weight", "600");
+          label.setAttribute("font-family", "ui-monospace, SFMono-Regular, Menlo, monospace");
+          const mode = loopViewState.get(loopName) || "all";
+          const modeNote = mode === "collapsed"
+            ? " · collapsed"
+            : (typeof mode === "number" ? ` · iter ${mode}` : (mode === "active" ? " · active" : ""));
+          label.textContent = `🔁 repeat_until: ${loopName} (max ${spec.max_iterations}${modeNote})`;
+          groupEl.appendChild(rect);
+          groupEl.appendChild(label);
+          loopContainersGroup.appendChild(groupEl);
+        });
+      }
+
+      graphBounds = { minX, maxX, minY, maxY };
 
       // Draw SVG Edges
       stages.forEach(stage => {
         const targetPos = nodePositions.get(stage.name);
         if (!targetPos) return;
 
-        const uniqueParents = Array.from(new Set(stage.run_after || []));
-        const validParents = uniqueParents
-          .map(parentName => ({ parentName, sourcePos: nodePositions.get(parentName) }))
+        const parentEntries = parentsByStage.get(stage.name) || [];
+        const validParents = parentEntries
+          .map(({ parentName, bridged }) => ({ parentName, bridged, sourcePos: nodePositions.get(parentName) }))
           .filter(entry => !!entry.sourcePos);
         validParents.sort((a, b) =>
           layoutOrientation === 'TB'
@@ -849,7 +1347,7 @@
         );
         const parentCount = validParents.length;
 
-        validParents.forEach(({ parentName, sourcePos }, edgeIdx) => {
+        validParents.forEach(({ parentName, bridged, sourcePos }, edgeIdx) => {
           let x1 = 0;
           let y1 = 0;
           let x2 = 0;
@@ -892,12 +1390,17 @@
           path.dataset.target = stage.name;
           path.setAttribute("d", `M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`);
           path.setAttribute("fill", "none");
-          path.setAttribute("stroke", stage.run_if ? "#f59e0b" : "#475569");
           path.setAttribute("stroke-width", "2.5");
-          if (stage.run_if) {
+          if (bridged) {
+            path.setAttribute("stroke", "#22d3ee");
+            path.setAttribute("stroke-dasharray", "4 4");
+            path.setAttribute("marker-end", "url(#arrow-loop)");
+          } else if (stage.run_if) {
+            path.setAttribute("stroke", "#f59e0b");
             path.setAttribute("stroke-dasharray", "5 5");
             path.setAttribute("marker-end", "url(#arrow-cond)");
           } else {
+            path.setAttribute("stroke", "#475569");
             path.setAttribute("marker-end", "url(#arrow)");
           }
           edgesGroup.appendChild(path);
@@ -946,13 +1449,21 @@
       nodePositions.forEach((pos, stageName) => {
         const stage = pos.stage;
         const status = getStageStatus(stageName);
+        const collectorSpec = isLoopCollector(stageName) ? getLoopCollectorSpec(stageName) : null;
+        const innerLoopInfo = getStageLoopInfo(stageName);
         let kind = "python_action";
         let kindLabel = "Python Action";
         let icon = "⚡";
         let borderColor = "border-slate-700";
         let accentBg = "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30";
 
-        if (stage.operator_action) {
+        if (collectorSpec) {
+          kind = "repeat_until";
+          kindLabel = `repeat_until (max ${collectorSpec.max_iterations})`;
+          icon = "🔁";
+          accentBg = "bg-cyan-500/15 text-cyan-300 border border-cyan-500/30";
+          borderColor = "border-cyan-500/40";
+        } else if (stage.operator_action) {
           kind = "operator_action";
           kindLabel = "Operator Action";
           icon = "👤";
@@ -988,12 +1499,17 @@
         card.style.height = `${nodeHeight}px`;
 
         const safeName = escapeHtml(stage.name);
-        const actionLabel = (stage.polling_policy && stage.polling_policy.poll_tick_action && stage.polling_policy.poll_tick_action.action_id)
-          ? stage.polling_policy.poll_tick_action.action_id
-          : stage.python_action
-            ? stage.python_action.action_id
-            : kindLabel;
+        const actionLabel = collectorSpec
+          ? kindLabel
+          : (stage.polling_policy && stage.polling_policy.poll_tick_action && stage.polling_policy.poll_tick_action.action_id)
+            ? stage.polling_policy.poll_tick_action.action_id
+            : stage.python_action
+              ? stage.python_action.action_id
+              : kindLabel;
         const safeAction = escapeHtml(actionLabel);
+        const iterChip = innerLoopInfo
+          ? `<span class="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 font-mono text-[9px]">iter ${escapeHtml(innerLoopInfo.iteration)}</span>`
+          : "";
 
         card.innerHTML = `
           <div data-status="${safeStatus}" class="stage-card w-full h-full bg-[var(--app-card,#131b2e)] border ${borderColor} rounded-2xl p-3 shadow-lg hover:shadow-2xl flex flex-col justify-between">
@@ -1004,11 +1520,14 @@
               </div>
               ${statusBadge}
             </div>
-            <div class="flex items-center justify-between text-[10px] text-[var(--app-muted-foreground,#94a3b8)] mt-1">
+            <div class="flex items-center justify-between gap-1 text-[10px] text-[var(--app-muted-foreground,#94a3b8)] mt-1">
               <span class="px-2 py-0.5 rounded-md ${accentBg} font-medium truncate max-w-[170px]">
                 ${safeAction}
               </span>
-              ${stage.run_if ? '<span class="text-amber-400 font-mono text-[11px] font-semibold" title="Conditional">⚡if</span>' : ''}
+              <div class="flex items-center gap-1 shrink-0">
+                ${iterChip}
+                ${stage.run_if ? '<span class="text-amber-400 font-mono text-[11px] font-semibold" title="Conditional">⚡if</span>' : ''}
+              </div>
             </div>
           </div>
         `;
@@ -1065,11 +1584,47 @@
         }
       };
 
-      if (stage.operator_action) {
+      const collectorSpec = isLoopCollector(stageName) ? getLoopCollectorSpec(stageName) : null;
+      const innerLoopInfo = getStageLoopInfo(stageName);
+      if (innerLoopInfo) {
+        const parentSpec = getLoopCollectorSpec(innerLoopInfo.loop);
+        const maxIters = parentSpec ? parentSpec.max_iterations : "?";
+        detailsHtml += `
+          <div class="pb-2 mb-1 border-b border-slate-800">
+            <span class="text-cyan-300 font-bold">🔁 Loop Iteration:</span>
+            <span class="font-mono text-slate-300">${escapeHtml(innerLoopInfo.loop)} · iter ${escapeHtml(innerLoopInfo.iteration)}/${escapeHtml(maxIters)} (inner: ${escapeHtml(innerLoopInfo.inner)})</span>
+          </div>
+        `;
+      }
+
+      if (collectorSpec) {
+        kind = "Loop Collector (repeat_until)";
+        icon = "🔁";
+        const bodyList = Array.isArray(collectorSpec.body_stage_names) ? collectorSpec.body_stage_names.join(", ") : "";
+        const outputsObj = PASSPORT_DATA && PASSPORT_DATA.payload && PASSPORT_DATA.payload.outputs;
+        const loopOut = (
+          outputsObj &&
+          typeof outputsObj === "object" &&
+          Object.prototype.hasOwnProperty.call(outputsObj, stage.name)
+        ) ? outputsObj[stage.name] : null;
+        const runtimeSummary = (loopOut && typeof loopOut === "object" && typeof loopOut.iterations_run === "number")
+          ? `<div class="mt-1.5"><span class="text-slate-400">Runtime Result:</span> <span class="font-mono text-emerald-300">${escapeHtml(loopOut.iterations_run)}/${escapeHtml(collectorSpec.max_iterations)} iterations · converged=${escapeHtml(String(loopOut.converged))}</span></div>`
+          : "";
+        detailsHtml += `
+          <div><span class="text-cyan-300 font-bold">🔁 Bounded Loop Collector</span></div>
+          <div class="mt-1.5"><span class="text-slate-400">Max Iterations:</span> <span class="font-mono text-cyan-200">${escapeHtml(collectorSpec.max_iterations)}</span> | <span class="text-slate-400">On Max:</span> <span class="font-mono text-amber-300">${escapeHtml(collectorSpec.on_max_iterations || "COMPLETE")}</span> | <span class="text-slate-400">History:</span> <span class="font-mono text-slate-300">${collectorSpec.include_history ? "true" : "false"}</span></div>
+          ${collectorSpec.until ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">Until Condition:</span> <code class="block bg-slate-900 p-2 rounded text-[10px] text-cyan-200 font-mono mt-1 overflow-x-auto">${escapeHtml(collectorSpec.until)}</code></div>` : ''}
+          ${bodyList ? `<div class="mt-1.5"><span class="text-slate-400">Body Stages:</span> <span class="font-mono text-slate-300">${escapeHtml(bodyList)}</span></div>` : ''}
+          ${runtimeSummary}
+          <div class="mt-1.5"><span class="text-slate-400">Output Namespace:</span> <span class="font-mono text-sky-300">payload.outputs.${escapeHtml(stage.name)}</span></div>
+        `;
+      } else if (stage.operator_action) {
         kind = "Operator Action";
         icon = "👤";
-        detailsHtml = `
-          <div class="mt-1.5"><span class="text-slate-400 font-semibold">Instructions:</span> <div class="bg-slate-900 p-2 rounded text-amber-200 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(stage.operator_action.instructions || "None")}</div></div>
+        const opInstr = stage.operator_action.instructions_template || stage.operator_action.instructions || "None";
+        const opInstrLabel = stage.operator_action.instructions_template ? "Instructions (template):" : "Instructions:";
+        detailsHtml += `
+          <div class="mt-1.5"><span class="text-slate-400 font-semibold">${opInstrLabel}</span> <div class="bg-slate-900 p-2 rounded text-amber-200 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(opInstr)}</div></div>
           <div class="mt-1.5"><span class="text-slate-400">Output Namespace:</span> <span class="font-mono text-sky-300">payload.outputs.${escapeHtml(stage.name)}</span></div>
           ${stage.operator_action.json_schema ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">Payload Schema:</span> <pre class="bg-slate-900 p-2 rounded text-[10px] text-sky-200 font-mono mt-1 overflow-x-auto leading-relaxed">${escapeHtml(formatSchemaJson(stage.operator_action.json_schema))}</pre></div>` : ''}
         `;
@@ -1080,10 +1635,14 @@
         const tsLabel = (sa.toolset && sa.toolset !== "TOOLSET_UNSPECIFIED") ? sa.toolset : "READ_WRITE";
         const wsLabel = (sa.workspace && sa.workspace !== "WORKSPACE_MODE_UNSPECIFIED") ? String(sa.workspace).toLowerCase() : "inherit";
         const filesList = Array.isArray(sa.context_files) ? sa.context_files : [];
-        detailsHtml = `
-          ${sa.prompt ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">Prompt:</span> <div class="bg-slate-900 p-2 rounded text-violet-200 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(sa.prompt)}</div></div>` : ''}
+        const saPrompt = sa.prompt_template || sa.prompt || "";
+        const saPromptLabel = sa.prompt_template ? "Prompt (template):" : "Prompt:";
+        const saRole = sa.role_template || sa.role || "";
+        const saRoleLabel = sa.role_template ? "role_template" : "role";
+        detailsHtml += `
+          ${saPrompt ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">${saPromptLabel}</span> <div class="bg-slate-900 p-2 rounded text-violet-200 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(saPrompt)}</div></div>` : ''}
           ${filesList.length ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">Context Files:</span> <div class="bg-slate-900 p-2 rounded text-violet-300 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(filesList.join('\n'))}</div></div>` : ''}
-          <div class="mt-1.5"><span class="text-slate-400">Toolset / Config:</span> <span class="font-mono text-slate-300">${escapeHtml(tsLabel)}${sa.subagent_type ? ` / type=${escapeHtml(sa.subagent_type)}` : ''} / workspace=${escapeHtml(wsLabel)}${sa.model ? ` / model=${escapeHtml(sa.model)}` : ''}${sa.role ? ` / role=${escapeHtml(sa.role)}` : ''}${sa.inherit_context ? ' / inherit_context=true' : ''}</span></div>
+          <div class="mt-1.5"><span class="text-slate-400">Toolset / Config:</span> <span class="font-mono text-slate-300">${escapeHtml(tsLabel)}${sa.subagent_type ? ` / type=${escapeHtml(sa.subagent_type)}` : ''} / workspace=${escapeHtml(wsLabel)}${sa.model ? ` / model=${escapeHtml(sa.model)}` : ''}${saRole ? ` / ${saRoleLabel}=${escapeHtml(saRole)}` : ''}${sa.inherit_context ? ' / inherit_context=true' : ''}</span></div>
           ${sa.max_repairs ? `<div class="mt-1.5"><span class="text-slate-400">Max Repairs:</span> <span class="font-mono text-amber-300">${escapeHtml(sa.max_repairs)}</span></div>` : ''}
           <div class="mt-1.5"><span class="text-slate-400">Output Namespace:</span> <span class="font-mono text-sky-300">payload.outputs.${escapeHtml(stage.name)}</span></div>
           ${sa.json_schema ? `<div class="mt-1.5"><span class="text-slate-400 font-semibold">Output Schema:</span> <pre class="bg-slate-900 p-2 rounded text-[10px] text-sky-200 font-mono mt-1 overflow-x-auto leading-relaxed">${escapeHtml(formatSchemaJson(sa.json_schema))}</pre></div>` : ''}
@@ -1105,6 +1664,14 @@
             </div>
           `;
         }
+        if (stage.python_action.dry_run_output !== undefined && stage.python_action.dry_run_output !== null) {
+          detailsHtml += `
+            <div class="mt-2">
+              <span class="text-slate-400 font-semibold">Dry-Run Output:</span>
+              <pre class="bg-slate-900 p-2 rounded text-[10px] text-emerald-300 font-mono mt-1 overflow-x-auto">${escapeHtml(JSON.stringify(stage.python_action.dry_run_output, null, 2))}</pre>
+            </div>
+          `;
+        }
       }
 
       if (stage.polling_policy) {
@@ -1113,15 +1680,18 @@
         const tickActionId = tickAction && tickAction.action_id;
         const pollTimeout = stage.polling_policy.timeout_seconds;
         const pollTimeoutText = pollTimeout === 0 ? "disabled (0s)" : `${escapeHtml(pollTimeout ?? 3600)}s`;
+        const waitInstr = stage.polling_policy.waiting_instructions_template || stage.polling_policy.waiting_instructions || "";
+        const waitInstrLabel = stage.polling_policy.waiting_instructions_template ? "Waiting Instructions (template):" : "Waiting Instructions:";
         detailsHtml += `
           <div class="${pollDivider}">
             <span class="text-sky-400 font-bold">↻ Polling Policy:</span>
             <div class="text-[10px] space-y-0.5 mt-1 text-slate-300">
               ${tickActionId ? `<div>Poll Tick Action: <span class="font-mono text-sky-300 font-bold">${escapeHtml(tickActionId)}</span></div>` : ''}
               ${tickAction && tickAction.static_kwargs ? `<div class="mt-1"><span class="text-slate-400 font-semibold">Static Kwargs:</span><pre class="bg-slate-900 p-2 rounded text-[10px] text-slate-300 font-mono mt-1 overflow-x-auto">${escapeHtml(JSON.stringify(tickAction.static_kwargs, null, 2))}</pre></div>` : ''}
+              ${tickAction && tickAction.dry_run_output !== undefined && tickAction.dry_run_output !== null ? `<div class="mt-1"><span class="text-slate-400 font-semibold">Dry-Run Output:</span><pre class="bg-slate-900 p-2 rounded text-[10px] text-emerald-300 font-mono mt-1 overflow-x-auto">${escapeHtml(JSON.stringify(tickAction.dry_run_output, null, 2))}</pre></div>` : ''}
               <div>Condition: <code class="text-amber-300 font-mono">${escapeHtml(stage.polling_policy.condition || "None")}</code></div>
               <div>Interval: ${escapeHtml(stage.polling_policy.interval_seconds ?? 30)}s | Timeout: ${pollTimeoutText}${stage.polling_policy.max_attempts ? ` | Max Attempts: ${escapeHtml(stage.polling_policy.max_attempts)}` : ''}</div>
-              ${stage.polling_policy.waiting_instructions ? `<div class="mt-1">Waiting Instructions: <div class="bg-slate-900 p-2 rounded text-sky-200 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(stage.polling_policy.waiting_instructions)}</div></div>` : ''}
+              ${waitInstr ? `<div class="mt-1">${waitInstrLabel} <div class="bg-slate-900 p-2 rounded text-sky-200 font-mono mt-1 whitespace-pre-wrap leading-relaxed">${escapeHtml(waitInstr)}</div></div>` : ''}
             </div>
           </div>
         `;
@@ -1356,7 +1926,7 @@
 
       const roots = [];
       for (const [, pos] of nodePositions) {
-        if (!pos.stage.run_after || pos.stage.run_after.length === 0) {
+        if (pos.lvl === 0) {
           roots.push(pos);
         }
       }
@@ -1479,29 +2049,91 @@
     function applyFilters() {
       const stages = WORKFLOW_DATA.stages || [];
       const visibleStages = new Set();
+      let hiddenLoopMatches = 0;
+      const isFilterActive = Boolean(searchQuery) || typeFilter !== "ALL";
       stages.forEach(s => {
         const node = document.getElementById(`node-${s.name}`);
-        if (!node) return;
 
         let matchesSearch = s.name.toLowerCase().includes(searchQuery) ||
           (s.description && s.description.toLowerCase().includes(searchQuery)) ||
           (s.python_action && s.python_action.action_id && s.python_action.action_id.toLowerCase().includes(searchQuery)) ||
           (s.subagent_action && s.subagent_action.subagent_type && s.subagent_action.subagent_type.toLowerCase().includes(searchQuery)) ||
           (s.subagent_action && s.subagent_action.role && s.subagent_action.role.toLowerCase().includes(searchQuery)) ||
+          (s.subagent_action && s.subagent_action.role_template && s.subagent_action.role_template.toLowerCase().includes(searchQuery)) ||
           (s.polling_policy && s.polling_policy.poll_tick_action && s.polling_policy.poll_tick_action.action_id &&
-            s.polling_policy.poll_tick_action.action_id.toLowerCase().includes(searchQuery));
+            s.polling_policy.poll_tick_action.action_id.toLowerCase().includes(searchQuery)) ||
+          (isLoopCollector(s.name) && (
+            "repeat_until".includes(searchQuery) ||
+            ((getLoopCollectorSpec(s.name) && getLoopCollectorSpec(s.name).until || "").toLowerCase().includes(searchQuery))
+          ));
 
         let matchesType = true;
         if (typeFilter === "python_action") matchesType = !!s.python_action && !s.polling_policy;
         else if (typeFilter === "operator_action") matchesType = !!s.operator_action;
         else if (typeFilter === "subagent_action") matchesType = !!s.subagent_action;
         else if (typeFilter === "polling_policy") matchesType = !!s.polling_policy;
+        else if (typeFilter === "repeat_until") matchesType = isLoopCollector(s.name);
 
+        if (!node) {
+          if (isFilterActive && matchesSearch && matchesType) {
+            hiddenLoopMatches += 1;
+          }
+          return;
+        }
         if (matchesSearch && matchesType) {
           node.style.display = "";
           visibleStages.add(s.name);
         } else {
           node.style.display = "none";
+        }
+      });
+
+      const countBadge = document.getElementById("stage-count-badge");
+      if (countBadge) {
+        if (isFilterActive && hiddenLoopMatches > 0) {
+          countBadge.textContent = `${visibleStages.size}/${stages.length} (+${hiddenLoopMatches} in collapsed loops)`;
+        } else if (visibleStages.size < stages.length) {
+          countBadge.textContent = `${visibleStages.size}/${stages.length}`;
+        } else {
+          countBadge.textContent = String(stages.length);
+        }
+      }
+
+      const nodeWidth = 280;
+      const nodeHeight = 88;
+      const padX = 18;
+      const padTop = 34;
+      const padBottom = 16;
+      document.querySelectorAll("#loop-containers-group [data-loop-container]").forEach(el => {
+        const lName = el.dataset.loopContainer;
+        const visibleMembers = [];
+        for (const vName of visibleStages) {
+          const info = getStageLoopInfo(vName);
+          if (vName === lName || (info && info.loop === lName)) {
+            const pos = nodePositions.get(vName);
+            if (pos) visibleMembers.push(pos);
+          }
+        }
+        if (visibleMembers.length === 0) {
+          el.style.display = "none";
+          return;
+        }
+        el.style.display = "";
+        const bx1 = Math.min(...visibleMembers.map(p => p.x)) - padX;
+        const by1 = Math.min(...visibleMembers.map(p => p.y)) - padTop;
+        const bx2 = Math.max(...visibleMembers.map(p => p.x + nodeWidth)) + padX;
+        const by2 = Math.max(...visibleMembers.map(p => p.y + nodeHeight)) + padBottom;
+        const rect = el.querySelector("rect");
+        const label = el.querySelector("text");
+        if (rect) {
+          rect.setAttribute("x", String(bx1));
+          rect.setAttribute("y", String(by1));
+          rect.setAttribute("width", String(bx2 - bx1));
+          rect.setAttribute("height", String(by2 - by1));
+        }
+        if (label) {
+          label.setAttribute("x", String(bx1 + 12));
+          label.setAttribute("y", String(by1 + 20));
         }
       });
       const visibleEdgeTargets = new Set();

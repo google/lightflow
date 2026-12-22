@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import os
-from typing import Any, Optional
+from typing import Any, Optional, TYPE_CHECKING
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -70,6 +70,27 @@ def _requests_from_manifest(
 class DispatchHandoffMixin:
   """Mixin handling exit-6 dispatch bundles, receipt ingest, and notifications."""
 
+  if TYPE_CHECKING:
+    _last_json_result: Optional[dict[str, Any]]
+
+    # pylint: disable=unused-argument,missing-function-docstring
+    def _record_passport_json_result(
+        self,
+        runner: engine.LightflowEngine,
+        ordered_stages: list[str],
+        passport: schema.Passport,
+        pm: PassportManager,
+        *,
+        state: str,
+        error: str = "",
+        env_note: str = "",
+        bundle: Any = None,
+        resume_command: Optional[str] = None,
+    ) -> None:
+      ...
+
+    # pylint: enable=unused-argument,missing-function-docstring
+
   def _send_status_notification(
       self,
       runner: engine.LightflowEngine,
@@ -115,10 +136,14 @@ class DispatchHandoffMixin:
       exc: Exception,
   ) -> None:
     """Notifies and logs an unexpected engine failure (already persisted)."""
-    redacted_err = engine.redact_text(
+    static_secrets = state_lib.collect_static_secret_values(
+        runner.workflow.stages, runner.workflow.secret_keys
+    )
+    redacted_err = engine.redact_text_multi(
         str(exc),
-        engine.payload_to_dict(passport.payload),
+        (engine.payload_to_dict(passport.payload),),
         runner.workflow.secret_keys,
+        extra_secret_values=static_secrets,
     )
     self._send_status_notification(
         runner,
@@ -127,6 +152,13 @@ class DispatchHandoffMixin:
         is_failed=True,
     )
     engine.safe_print(f"\nExecution Failed: {redacted_err}")
+    self._last_json_result = {
+        "lightflow": runner.workflow.name,
+        "log_id": runner.log_id,
+        "state_dir": getattr(runner, "cli_state_dir", None),
+        "state": "FAILED",
+        "error": redacted_err,
+    }
 
   def _ingest_subagent_dispatches(
       self,
@@ -147,7 +179,6 @@ class DispatchHandoffMixin:
     # batch IDs since its last non-dispatch stamp (newest first) so coalescing
     # to a fresh batch ID never strands an earlier in-flight receipt.
     stage_dids: dict[str, list[str]] = {}
-    dids_to_stages: dict[str, list[str]] = {}
     for s_name in ordered_stages:
       st = latest_stamp.get(s_name)
       if st is None or not engine.is_subagent_dispatch_stamp(st):
@@ -163,30 +194,26 @@ class DispatchHandoffMixin:
           dids_for_stage.append(did)
       if dids_for_stage:
         stage_dids[s_name] = dids_for_stage
-        for did in dids_for_stage:
-          dids_to_stages.setdefault(did, []).append(s_name)
-    if not dids_to_stages:
+    if not stage_dids:
       return []
     dispatch_dir = subagent_dispatch.dispatch_dir_for_run(
         pm.resolved_path, create_root=False
     )
-    receipts_by_did: dict[
-        str, dict[str, subagent_dispatch.SubagentDispatchReceipt]
-    ] = {}
-    for did, batch_stages in dids_to_stages.items():
-      receipts_by_did[did] = subagent_dispatch.read_dispatch_receipts(
-          dispatch_dir, did, batch_stages
-      )
-    ingested: list[str] = []
+    receipts_by_stage: dict[str, subagent_dispatch.SubagentDispatchReceipt] = {}
     for s_name in ordered_stages:
       if s_name not in stage_dids:
         continue
-      receipt = None
       for did in stage_dids[s_name]:
-        candidate = receipts_by_did.get(did, {}).get(s_name)
+        recs = subagent_dispatch.read_dispatch_receipts(
+            dispatch_dir, did, [s_name]
+        )
+        candidate = recs.get(s_name)
         if candidate is not None:
-          receipt = candidate
+          receipts_by_stage[s_name] = candidate
           break
+    ingested: list[str] = []
+    for s_name in ordered_stages:
+      receipt = receipts_by_stage.get(s_name)
       if receipt is None:
         continue
       if not ingested and on_before_ingest is not None:
@@ -274,10 +301,11 @@ class DispatchHandoffMixin:
             del passport.protected_path_snapshots[s_name]
           if baseline_payload is None:
             baseline_payload = engine.payload_to_dict(passport.payload)
-          err_text = engine.redact_text(
+          err_text = engine.redact_text_multi(
               f"Protected path verification failed: {be}",
-              baseline_payload,
+              (baseline_payload,),
               runner.workflow.secret_keys,
+              extra_secret_values=runner._static_secret_values,
           )
           failed_st = engine.add_stamp(
               passport,
@@ -312,6 +340,14 @@ class DispatchHandoffMixin:
             runner, passport, headline, is_failed=True
         )
         print(f"\n{headline}")
+        self._record_passport_json_result(
+            runner,
+            [s.name for s in runner.workflow.stages],
+            passport,
+            pm,
+            state="FAILED",
+            error=headline,
+        )
         raise LightflowRunFailedError(headline, already_reported=True)
 
     has_fresh_pending = any(
@@ -369,12 +405,14 @@ class DispatchHandoffMixin:
                 repair_attempt=rep_attempt,
                 repair_max=rep_max if rep_attempt > 0 else 0,
                 repair_feedback=rep_feedback,
+                stage_statuses=runner.ancestor_stage_statuses(passport, s_name),
             )
           except Exception as e:  # pylint: disable=broad-exception-caught
-            err_text = engine.redact_text(
+            err_text = engine.redact_text_multi(
                 f"Subagent action dispatch preparation failed: {e}",
-                payload_dict,
+                (payload_dict,),
                 runner.workflow.secret_keys,
+                extra_secret_values=runner._static_secret_values,
             )
             failed_st = engine.add_stamp(
                 passport,
@@ -402,7 +440,9 @@ class DispatchHandoffMixin:
         for s_name in target_stages:
           st = latest_stamp.get(s_name)
           if st is None or getattr(st, "dispatch_id", "") != dispatch_id:
-            rep_attempt = engine.subagent_repair_attempts_used(passport, s_name)
+            rep_attempt, _ = engine.latest_subagent_repair_feedback(
+                passport, s_name, across_dispatches=True
+            )
             st_proto = runner.get_stage(s_name)
             if st_proto is not None and st_proto.subagent_action:
               rep_max = engine.effective_subagent_max_repairs(
@@ -440,6 +480,7 @@ class DispatchHandoffMixin:
             max_concurrency=eff_mc,
             resume_command=resume_cmd,
             fresh_batch_dir=True,
+            explicit_state_dir=bool(getattr(runner, "cli_state_dir", None)),
         )
       elif prep_failures:
         pm.save_passport(passport)
@@ -465,6 +506,15 @@ class DispatchHandoffMixin:
               f" {', '.join(bundle.stage_names)}"
           )
           print(f"  Dispatch manifest: {bundle.manifest_path}")
+        self._record_passport_json_result(
+            runner,
+            [s.name for s in runner.workflow.stages],
+            passport,
+            pm,
+            state="FAILED",
+            error=headline,
+            bundle=bundle,
+        )
         raise LightflowRunFailedError(headline, already_reported=True)
     if bundle is None:
       return None
@@ -490,6 +540,7 @@ class DispatchHandoffMixin:
         requests,
         resume_command=resume_cmd,
         max_concurrency=eff_mc,
+        explicit_state_dir=bool(getattr(runner, "cli_state_dir", None)),
     )
     if paused:
       banner += (

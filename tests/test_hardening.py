@@ -41,7 +41,9 @@ if _OSS_ROOT not in sys.path:
 try:
   from .. import lightflow as lightflow_pkg
   from ..lightflow import engine
+  from ..lightflow import expander
   from ..lightflow import lib
+  from ..lightflow import parsers
   from ..lightflow import runner
   from ..lightflow import schema
   from ..lightflow import state as state_lib
@@ -50,7 +52,9 @@ except (ImportError, ValueError):
   # Standalone fallback imports when running directly from a source checkout.
   import lightflow as lightflow_pkg  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
   from lightflow import engine  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
+  from lightflow import expander  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
   from lightflow import lib  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
+  from lightflow import parsers  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
   from lightflow import runner  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
   from lightflow import schema  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
   from lightflow import state as state_lib  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
@@ -1577,6 +1581,1087 @@ stages:
 
     with self.assertRaisesRegex(ValueError, r"Unknown flag '--bad flag'"):
       runner._dispatch_argv(wrapper, ["resume", "--bad flag=1"])
+
+  def test_fallback_yaml_block_scalars_preserve_blank_lines_and_indent(
+      self,
+  ) -> None:
+    parse = schema._parse_simple_yaml  # pylint: disable=protected-access
+    md_doc = (
+        "prompt_template: |\n"
+        "  # Review\n"
+        "\n"
+        "  - First\n"
+        "    - Nested\n"
+        "\n"
+        "  ```python\n"
+        "  def f():\n"
+        "      return 1\n"
+        "  ```\n"
+        "folded: >-\n"
+        "  para1 a\n"
+        "  para1 b\n"
+        "\n"
+        "  para2\n"
+        "\n"
+        "    code1\n"
+        "    code2\n"
+        "\n"
+        "  after\n"
+        "kept: |+\n"
+        "  x\n"
+        "\n"
+        "  y\n"
+        "\n"
+        "list_items:\n"
+        "  - prompt_template: |\n"
+        "      line1\n"
+        "\n"
+        "      line2\n"
+        "    role: Reviewer\n"
+        "  - |\n"
+        "    bare item 1\n"
+        "\n"
+        "    bare item 2\n"
+        "empty_block: |\n"
+        "next_key: ok\n"
+    )
+    parsed = parse(md_doc)
+    self.assertEqual(
+        parsed["prompt_template"],
+        "# Review\n\n- First\n  - Nested\n\n```python\ndef f():\n    return"
+        " 1\n```",
+    )
+    self.assertEqual(
+        parsed["folded"],
+        "para1 a para1 b\npara2\n\n  code1\n  code2\n\nafter",
+    )
+    self.assertEqual(parsed["kept"], "x\n\ny\n\n")
+    self.assertEqual(
+        parsed["list_items"],
+        [
+            {"prompt_template": "line1\n\nline2", "role": "Reviewer"},
+            "bare item 1\n\nbare item 2",
+        ],
+    )
+    self.assertEqual(parsed["empty_block"], "")
+    self.assertEqual(parsed["next_key"], "ok")
+
+    if schema.yaml is not None:
+      pyyaml_parsed = schema.yaml.safe_load(md_doc)
+      self.assertEqual(
+          parsed["prompt_template"],
+          pyyaml_parsed["prompt_template"].rstrip("\n"),
+      )
+      self.assertEqual(parsed["folded"], pyyaml_parsed["folded"])
+      self.assertEqual(parsed["kept"], pyyaml_parsed["kept"])
+      self.assertEqual(
+          parsed["list_items"][0]["role"],
+          pyyaml_parsed["list_items"][0]["role"],
+      )
+
+    # Inconsistent dedent inside a block scalar fails loudly.
+    with self.assertRaisesRegex(ValueError, "inconsistent indentation"):
+      parse("a: |\n      line1\n    line2\n")
+
+    # Blind-review differential YAML block-scalar regressions vs PyYAML.
+    self.assertEqual(parse("a: |-\n\n  hello\n"), {"a": "\nhello"})
+    self.assertEqual(parse("a: >-\n\n  hello\n"), {"a": "\nhello"})
+    self.assertEqual(
+        parse("foo:bar: |-\n  hello\n  world\n"),
+        {"foo:bar": "hello\nworld"},
+    )
+    self.assertEqual(
+        parse('"prompt_template": |-\n  hello\n'),
+        {"prompt_template": "hello"},
+    )
+    self.assertEqual(
+        parse("a: |-\n    first\n  # comment\nb: 2\n"),
+        {"a": "first", "b": 2},
+    )
+    self.assertEqual(
+        parse("a: |-\n  hello\n  \t\n  world\n"),
+        {"a": "hello\n\t\nworld"},
+    )
+    self.assertEqual(parse("a: |+\n  hello"), {"a": "hello"})
+    self.assertEqual(parse("a: |+\n  hello\n"), {"a": "hello\n"})
+    for bad_ind in ("a: |2\nb: 1\n", "a: |#bad\n", "a: |2-\n  hi\n"):
+      with self.assertRaisesRegex(ValueError, "unsupported YAML block scalar"):
+        parse(bad_ind)
+    with self.assertRaises(ValueError):
+      parse("a: |-\n  hello\n\t\n  world\n")
+
+  def test_stage_status_context_isolation_and_dry_run_output_hardening(
+      self,
+  ) -> None:
+    # 1. stage_statuses cannot be extracted through CEL variable lookup or
+    # dynamic expressions; non-literal stage arguments are rejected at parse.
+    for bad in (
+        "stage_status(payload.stage)",
+        "succeeded(payload.a + 'b')",
+        "failed('')",
+        "skipped('a', 'b')",
+    ):
+      with self.assertRaises(SyntaxError):
+        engine.parse_expression(bad)
+    ev = engine.SafeCelEvaluator(
+        {"payload": {}, "true": True, "false": False, "null": None},
+        strict=True,
+        stage_statuses={"s1": "COMPLETED"},
+    )
+    self.assertNotIn("_stage_statuses", ev.context)
+    self.assertNotIn("stage_status", ev.context)
+    self.assertEqual(ev.evaluate("stage_status('s1')"), "COMPLETED")
+
+    # 2. dry_run_output rejects NaN/Infinity at compile time and redacts
+    # secret_keys in both dry_run and missing-context-file warnings.
+    with self.assertRaisesRegex(engine.EngineError, "JSON-serializable"):
+      engine.LightflowEngine(
+          schema.Lightflow(
+              name="nan_dro",
+              actions=[schema.ActionDefinition(id="s", python_import="a.s")],
+              stages=[
+                  schema.Stage(
+                      name="s1",
+                      python_action=schema.PythonAction(
+                          action_id="s", dry_run_output={"x": float("nan")}
+                      ),
+                  )
+              ],
+          )
+      ).compile()
+
+    manifest = os.path.join(self.temp_dir, "sec_ctx.yaml")
+    with open(manifest, "w", encoding="utf-8") as f:
+      f.write(
+          "name: sec_ctx\n"
+          "secret_keys: [tok]\n"
+          "stages:\n"
+          "  - name: sa\n"
+          "    subagent_action:\n"
+          "      prompt_template: 'Check'\n"
+          "      context_files:\n"
+          "        - \"'path_' + payload.missing_file\"\n"
+      )
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+      lib.LightflowRunnerCLI().dry_run(
+          lightflow=manifest,
+          payload=json.dumps(
+              {"tok": "TOPSECRET42", "missing_file": "TOPSECRET42.txt"}
+          ),
+      )
+    self.assertIn("Context file not found on disk", buf.getvalue())
+    self.assertNotIn("TOPSECRET42", buf.getvalue())
+
+  def test_state_dir_and_redispatch_security_hardening(self) -> None:
+    cli = lib.LightflowRunnerCLI()
+    guarded = os.path.join(self.temp_dir, "oss_guarded.txt")
+    with open(guarded, "w", encoding="utf-8") as f:
+      f.write("safe")
+    manifest = os.path.join(self.temp_dir, "prot_redisp.yaml")
+    with open(manifest, "w", encoding="utf-8") as f:
+      f.write(
+          "name: prot_redisp\n"
+          f"protected_paths: [{json.dumps(guarded)}]\n"
+          "stages:\n"
+          "  - name: rev\n"
+          "    subagent_action:\n"
+          "      prompt_template: 'Check'\n"
+      )
+    # 1. Reject filesystem root, absolute/~ log_id with --state_dir, non-str,
+    # and NUL byte.
+    fs_root = os.path.abspath(os.sep)
+    with self.assertRaisesRegex(ValueError, "filesystem root"):
+      cli.start(lightflow=manifest, log_id="r1", state_dir=fs_root)
+    with mock.patch.dict(os.environ, {"LIGHTFLOW_STATE_DIR": fs_root}):
+      with self.assertRaisesRegex(ValueError, "filesystem root"):
+        cli.start(lightflow=manifest, log_id="r1")
+    with self.assertRaisesRegex(ValueError, "Cannot combine '--state_dir'"):
+      cli.start(
+          lightflow=manifest,
+          log_id=os.path.join(self.temp_dir, "lightflow_state_abs"),
+          state_dir=self.temp_dir,
+      )
+    with self.assertRaisesRegex(ValueError, "Cannot combine '--state_dir'"):
+      cli.status(log_id="~/lightflow_state_tilde", state_dir=self.temp_dir)
+    with self.assertRaisesRegex(ValueError, "NUL byte"):
+      cli.start(lightflow=manifest, log_id="r1", state_dir="/tmp/bad\x00dir")
+
+    # 2. Tampering with protected_paths blocks BOTH manual FAILED-receipt
+    # override AND --redispatch; missing receipt also aborts --redispatch.
+    with contextlib.redirect_stdout(io.StringIO()):
+      with self.assertRaises(lib.LightflowSubagentDispatchedError) as d1:
+        cli.start(
+            lightflow=manifest, log_id="h_prot_r", state_dir=self.temp_dir
+        )
+    with self.assertRaisesRegex(ValueError, "no receipt on disk"):
+      cli.resume(
+          log_id="h_prot_r",
+          stage="rev",
+          redispatch=True,
+          state_dir=self.temp_dir,
+      )
+    b1 = d1.exception.bundle
+    assert b1 is not None
+    with open(guarded, "w", encoding="utf-8") as f:
+      f.write("TAMPERED")
+    engine.subagent_dispatch.write_stage_receipt(
+        os.path.dirname(b1.batch_dir),
+        b1.dispatch_id,
+        "rev",
+        status="FAILED",
+        error="runner err",
+    )
+    with contextlib.redirect_stdout(io.StringIO()):
+      with self.assertRaises(lib.LightflowRunFailedError):
+        cli.resume(
+            log_id="h_prot_r",
+            stage="rev",
+            payload='{"ok": true}',
+            state_dir=self.temp_dir,
+        )
+    with self.assertRaisesRegex(lib.LightflowRunFailedError, "protected_paths"):
+      cli.resume(
+          log_id="h_prot_r",
+          stage="rev",
+          redispatch=True,
+          state_dir=self.temp_dir,
+      )
+
+    # 3. list and dry_run also reject filesystem root; blank LIGHTFLOW_STATE_DIR
+    # falls back; rollback_outcome prioritizes failed/skipped over forged prose.
+    with self.assertRaisesRegex(ValueError, "filesystem root"):
+      cli.list(state_dir=fs_root)
+    with mock.patch.dict(os.environ, {"LIGHTFLOW_STATE_DIR": fs_root}):
+      with self.assertRaisesRegex(ValueError, "filesystem root"):
+        cli.list()
+      with self.assertRaisesRegex(ValueError, "filesystem root"):
+        cli.dry_run(lightflow=manifest)
+    with mock.patch.dict(os.environ, {"LIGHTFLOW_STATE_DIR": "   "}):
+      self.assertEqual(
+          lib.default_state_root(), state_lib._platform_state_root()
+      )
+    self.assertEqual(
+        state_lib.rollback_outcome(
+            "Rollback executed successfully\nRollback action 'rb' failed: boom"
+        ),
+        "failed",
+    )
+
+  def test_json_flag_hardening_and_redaction(self) -> None:
+    # 1. --comment --json and --payload --json must not toggle JSON mode.
+    for argv in (
+        ["resume", "--log_id=r1", "--stage=g", "--comment", "--json"],
+        ["start", "--lightflow=wf.yaml", "--log_id=r1", "--payload", "--json"],
+        ["resume", "--log_id=r1", "--stage=s", "--error", "--json"],
+    ):
+      _, jm = state_lib.extract_json_flag(argv)
+      self.assertFalse(jm)
+
+    # 2. Invalid --json values raise ValueError.
+    with self.assertRaisesRegex(ValueError, "Invalid '--json' value"):
+      state_lib.extract_json_flag(["status", "--log_id=r1", "--json=2"])
+
+    # 3. Non-finite floats sanitize cleanly under strict RFC 8259 JSON.
+    dumped = state_lib.dumps_json_envelope(
+        state_lib.finalize_json_envelope(
+            {
+                "vals": [1.0, float("nan"), float("inf"), float("-inf")],
+                "nested": {"x": float("nan")},
+            },
+            command="status",
+            exit_code=0,
+            default_state="COMPLETED",
+        )
+    )
+    parsed = json.loads(dumped)
+    self.assertEqual(parsed["vals"], [1.0, None, None, None])
+    self.assertIsNone(parsed["nested"]["x"])
+
+    # 4. _handle_unexpected_failure records redacted error in _last_json_result.
+    wf = schema.Lightflow(
+        name="unexp_json",
+        secret_keys=["tok"],
+        stages=[
+            schema.Stage(
+                name="s1",
+                operator_action=schema.OperatorAction(instructions="'go'"),
+            )
+        ],
+    )
+    eng = engine.LightflowEngine(wf, log_id="u1")
+    pp = schema.Passport()
+    engine.set_payload(pp.payload, {"tok": "UNEXP-SECRET-99"})
+    cli = lib.LightflowRunnerCLI()
+    with (
+        contextlib.redirect_stdout(io.StringIO()),
+        mock.patch.object(engine, "send_notification"),
+    ):
+      cli._handle_unexpected_failure(  # pylint: disable=protected-access
+          eng, pp, RuntimeError("exploded with UNEXP-SECRET-99")
+      )
+    self.assertIsNotNone(cli._last_json_result)  # pylint: disable=protected-access
+    assert cli._last_json_result is not None  # pylint: disable=protected-access
+    self.assertNotIn("UNEXP-SECRET-99", json.dumps(cli._last_json_result))  # pylint: disable=protected-access
+    self.assertIn("<redacted>", cli._last_json_result["error"])  # pylint: disable=protected-access
+
+    # 5. static_kwargs secrets are redacted across start/status --json output
+    #    (outputs, stamps, and unexpected failure).
+    static_dir = os.path.join(self.temp_dir, "static_secret_wf")
+    os.makedirs(static_dir, exist_ok=True)
+    with open(
+        os.path.join(static_dir, "actions.py"), "w", encoding="utf-8"
+    ) as f:
+      f.write(
+          "def echo_kw(payload, api_key=''):\n"
+          "  del payload\n"
+          "  return {'summary': f'used {api_key}'}, f'msg {api_key}'\n"
+      )
+    static_m = os.path.join(static_dir, "lightflow.yaml")
+    with open(static_m, "w", encoding="utf-8") as f:
+      f.write(
+          "name: static_sec_json\n"
+          "secret_keys: [api_key]\n"
+          "actions:\n"
+          "  - id: echo_kw\n"
+          "    python_import: actions.echo_kw\n"
+          "stages:\n"
+          "  - name: s1\n"
+          "    python_action:\n"
+          "      action_id: echo_kw\n"
+          "      static_kwargs:\n"
+          "        api_key: STATIC-TOP-SECRET-999\n"
+      )
+    out_s = io.StringIO()
+    err_s = io.StringIO()
+    with (
+        contextlib.redirect_stdout(out_s),
+        contextlib.redirect_stderr(err_s),
+    ):
+      runner.run_cli([
+          "start",
+          f"--lightflow={static_m}",
+          "--log_id=st_sec_1",
+          f"--state_dir={self.temp_dir}",
+          "--json",
+      ])
+    start_doc = json.loads(out_s.getvalue())
+    self.assertNotIn("STATIC-TOP-SECRET-999", json.dumps(start_doc))
+    self.assertNotIn("STATIC-TOP-SECRET-999", err_s.getvalue())
+    self.assertIn("<redacted>", start_doc["outputs"]["s1"]["summary"])
+
+    out_v = io.StringIO()
+    err_v = io.StringIO()
+    with (
+        contextlib.redirect_stdout(out_v),
+        contextlib.redirect_stderr(err_v),
+    ):
+      runner.run_cli([
+          "status",
+          "--log_id=st_sec_1",
+          f"--state_dir={self.temp_dir}",
+          "--verbose",
+          "--json",
+      ])
+    status_doc = json.loads(out_v.getvalue())
+    self.assertNotIn("STATIC-TOP-SECRET-999", json.dumps(status_doc))
+    self.assertNotIn("STATIC-TOP-SECRET-999", err_v.getvalue())
+    self.assertTrue(
+        any("<redacted>" in st["message"] for st in status_doc["stamps"])
+    )
+
+    # 5b. Human-mode status --verbose also redacts static_kwargs secrets.
+    out_h = io.StringIO()
+    with contextlib.redirect_stdout(out_h):
+      runner.run_cli([
+          "status",
+          "--log_id=st_sec_1",
+          f"--state_dir={self.temp_dir}",
+          "--verbose",
+      ])
+    self.assertNotIn("STATIC-TOP-SECRET-999", out_h.getvalue())
+    self.assertIn("<redacted>", out_h.getvalue())
+
+    # 5c. Rotating/overwriting a top-level secret_key (both via sequential stage
+    #     overwrite and via resume --payload in parallel mode) scrubs the old
+    #     secret from all non-secret payload/output fields, stamps, JSON, human
+    #     status, and visualizer HTML.
+    rot_dir = os.path.join(self.temp_dir, "rot_secret_wf")
+    os.makedirs(rot_dir, exist_ok=True)
+    with open(os.path.join(rot_dir, "actions.py"), "w", encoding="utf-8") as f:
+      f.write(
+          "def echo_old(payload):\n"
+          "  tok = payload.get('api_token', '')\n"
+          "  return {'note': f'saw {tok}'}, f'echoed {tok}'\n"
+          "def rotate_seq(payload):\n"
+          "  del payload\n"
+          "  return {'api_token': 'NEW-SEQ-TOK-222', 'ok': True}, 'rotated'\n"
+          "def fail_once(payload):\n"
+          "  if payload.get('api_token') == 'OLD-PAR-TOK-111':\n"
+          "    raise RuntimeError(f\"boom {payload['api_token']}\")\n"
+          "  return {'ok': True}, 'recovered'\n"
+      )
+    seq_rot_m = os.path.join(rot_dir, "seq.yaml")
+    with open(seq_rot_m, "w", encoding="utf-8") as f:
+      f.write(
+          "name: seq_rotate_sec\n"
+          "secret_keys: [api_token]\n"
+          "actions:\n"
+          "  - id: echo_old\n"
+          "    python_import: actions.echo_old\n"
+          "  - id: rotate_seq\n"
+          "    python_import: actions.rotate_seq\n"
+          "stages:\n"
+          "  - name: s1\n"
+          "    python_action:\n"
+          "      action_id: echo_old\n"
+          "  - name: s2\n"
+          "    run_after: [s1]\n"
+          "    python_action:\n"
+          "      action_id: rotate_seq\n"
+      )
+    out_r1 = io.StringIO()
+    err_r1 = io.StringIO()
+    with contextlib.redirect_stdout(out_r1), contextlib.redirect_stderr(err_r1):
+      runner.run_cli([
+          "start",
+          f"--lightflow={seq_rot_m}",
+          "--log_id=rot_seq_1",
+          f"--state_dir={self.temp_dir}",
+          '--payload={"api_token": "OLD-SEQ-TOK-111"}',
+          "--json",
+      ])
+    self.assertNotIn("OLD-SEQ-TOK-111", out_r1.getvalue())
+    self.assertNotIn("OLD-SEQ-TOK-111", err_r1.getvalue())
+    self.assertNotIn("NEW-SEQ-TOK-222", out_r1.getvalue())
+    out_r1_st = io.StringIO()
+    with contextlib.redirect_stdout(out_r1_st):
+      runner.run_cli([
+          "status",
+          "--log_id=rot_seq_1",
+          f"--state_dir={self.temp_dir}",
+          "--verbose",
+          "--json",
+      ])
+    self.assertNotIn("OLD-SEQ-TOK-111", out_r1_st.getvalue())
+    self.assertNotIn("NEW-SEQ-TOK-222", out_r1_st.getvalue())
+    out_r1_viz = io.StringIO()
+    with contextlib.redirect_stdout(out_r1_viz):
+      runner.run_cli([
+          "visualize",
+          "--log_id=rot_seq_1",
+          f"--state_dir={self.temp_dir}",
+          "--json",
+      ])
+    self.assertNotIn("OLD-SEQ-TOK-111", out_r1_viz.getvalue())
+    self.assertNotIn("NEW-SEQ-TOK-222", out_r1_viz.getvalue())
+
+    par_rot_m = os.path.join(rot_dir, "par.yaml")
+    with open(par_rot_m, "w", encoding="utf-8") as f:
+      f.write(
+          "name: par_rotate_sec\n"
+          "max_concurrency: 2\n"
+          "strict_expressions: true\n"
+          "secret_keys: [api_token]\n"
+          "actions:\n"
+          "  - id: echo_old\n"
+          "    python_import: actions.echo_old\n"
+          "  - id: fail_once\n"
+          "    python_import: actions.fail_once\n"
+          "stages:\n"
+          "  - name: s1\n"
+          "    python_action:\n"
+          "      action_id: echo_old\n"
+          "  - name: s2\n"
+          "    run_after: [s1]\n"
+          "    python_action:\n"
+          "      action_id: fail_once\n"
+      )
+    with (
+        contextlib.redirect_stdout(io.StringIO()),
+        contextlib.redirect_stderr(io.StringIO()),
+        self.assertRaises(SystemExit) as fail_cm,
+    ):
+      runner.run_cli([
+          "start",
+          f"--lightflow={par_rot_m}",
+          "--log_id=rot_par_1",
+          f"--state_dir={self.temp_dir}",
+          '--payload={"api_token": "OLD-PAR-TOK-111"}',
+          "--json",
+      ])
+    self.assertEqual(fail_cm.exception.code, 1)
+    out_rp = io.StringIO()
+    err_rp = io.StringIO()
+    with contextlib.redirect_stdout(out_rp), contextlib.redirect_stderr(err_rp):
+      runner.run_cli([
+          "resume",
+          "--log_id=rot_par_1",
+          f"--state_dir={self.temp_dir}",
+          '--payload={"api_token": "NEW-PAR-TOK-222"}',
+          "--json",
+      ])
+    self.assertNotIn("OLD-PAR-TOK-111", out_rp.getvalue())
+    self.assertNotIn("OLD-PAR-TOK-111", err_rp.getvalue())
+    self.assertNotIn("NEW-PAR-TOK-222", out_rp.getvalue())
+    out_rp_st = io.StringIO()
+    with contextlib.redirect_stdout(out_rp_st):
+      runner.run_cli([
+          "status",
+          "--log_id=rot_par_1",
+          f"--state_dir={self.temp_dir}",
+          "--verbose",
+          "--json",
+      ])
+    self.assertNotIn("OLD-PAR-TOK-111", out_rp_st.getvalue())
+    self.assertNotIn("NEW-PAR-TOK-222", out_rp_st.getvalue())
+
+    # 6. finalize_json_envelope never leaves contradictory (exit 130/1, "OK").
+    interrupted_env = state_lib.finalize_json_envelope(
+        {"state": "OK"},
+        command="list",
+        exit_code=130,
+        default_state="INTERRUPTED",
+        error="interrupted",
+    )
+    self.assertEqual(interrupted_env["state"], "INTERRUPTED")
+    err_env = state_lib.finalize_json_envelope(
+        {"state": "OK"},
+        command="render",
+        exit_code=1,
+        default_state="ERROR",
+        error="broken pipe",
+    )
+    self.assertEqual(err_env["state"], "ERROR")
+
+    # 7. Dict-key secret redaction (active static_kwargs + rotated secret_keys)
+    #    and visualizer __WORKFLOW_DATA__ string scrubbing.
+    dk_dir = os.path.join(self.temp_dir, "dkey_sec_wf")
+    os.makedirs(dk_dir, exist_ok=True)
+    with open(os.path.join(dk_dir, "actions.py"), "w", encoding="utf-8") as f:
+      f.write(
+          "def emit_dkey(payload, api_key=''):\n  tok ="
+          " payload.get('api_token', '')\n  return {'nested': {f'k_{api_key}':"
+          " 'v1', f't_{tok}': 'v2'}}, 'ok'\ndef rotate_tok(payload):\n  del"
+          " payload\n  return {'api_token': 'NEW-DK-TOK-222'}, 'rot'\n"
+      )
+    dk_m = os.path.join(dk_dir, "lightflow.yaml")
+    with open(dk_m, "w", encoding="utf-8") as f:
+      f.write(
+          "name: dkey_sec_wf\n"
+          "description: Uses STATIC-DK-KEY-999 in prose\n"
+          "secret_keys: [api_key, api_token]\n"
+          "actions:\n"
+          "  - id: emit_dkey\n"
+          "    python_import: actions.emit_dkey\n"
+          "  - id: rotate_tok\n"
+          "    python_import: actions.rotate_tok\n"
+          "stages:\n"
+          "  - name: s1\n"
+          "    python_action:\n"
+          "      action_id: emit_dkey\n"
+          "      static_kwargs:\n"
+          "        api_key: STATIC-DK-KEY-999\n"
+          "  - name: s2\n"
+          "    run_after: [s1]\n"
+          "    python_action:\n"
+          "      action_id: rotate_tok\n"
+      )
+    out_dk = io.StringIO()
+    err_dk = io.StringIO()
+    with contextlib.redirect_stdout(out_dk), contextlib.redirect_stderr(err_dk):
+      runner.run_cli([
+          "start",
+          f"--lightflow={dk_m}",
+          "--log_id=dk_1",
+          f"--state_dir={self.temp_dir}",
+          '--payload={"api_token": "OLD-DK-TOK-111"}',
+          "--json",
+      ])
+    for secret_str in ("STATIC-DK-KEY-999", "OLD-DK-TOK-111", "NEW-DK-TOK-222"):
+      self.assertNotIn(secret_str, out_dk.getvalue())
+      self.assertNotIn(secret_str, err_dk.getvalue())
+    out_dk_viz = io.StringIO()
+    with contextlib.redirect_stdout(out_dk_viz):
+      runner.run_cli([
+          "visualize",
+          "--log_id=dk_1",
+          f"--state_dir={self.temp_dir}",
+          "--json",
+      ])
+    for secret_str in ("STATIC-DK-KEY-999", "OLD-DK-TOK-111", "NEW-DK-TOK-222"):
+      self.assertNotIn(secret_str, out_dk_viz.getvalue())
+
+    # 8. stdlib-fallback YAML parser handles bare `-` list items and backslash
+    #    inside single-quoted strings matching PyYAML.
+    self.assertEqual(
+        parsers._parse_simple_yaml("a:\n  -\n    k: 1\n"),
+        {"a": [{"k": 1}]},
+    )
+    self.assertEqual(
+        parsers._parse_simple_yaml("a: 'C:\\' # comment\n"),
+        {"a": "C:\\"},
+    )
+
+    # 9. In-process subagent_executor persists SUBAGENT_REPAIR audit stamps on
+    #    both repaired COMPLETED and repair-exhausted FAILED outcomes.
+    rep_m = os.path.join(self.temp_dir, "inproc_rep.yaml")
+    with open(rep_m, "w", encoding="utf-8") as f:
+      f.write(
+          "name: inproc_rep\n"
+          "stages:\n"
+          "  - name: rev\n"
+          "    subagent_action:\n"
+          "      prompt_template: Check\n"
+          "      max_repairs: 1\n"
+          "      json_schema:\n"
+          "        type: object\n"
+          "        required: [ok]\n"
+          "        properties:\n"
+          "          ok:\n"
+          "            type: boolean\n"
+      )
+    calls = {"n": 0}
+
+    def _repair_then_ok(req):
+      del req
+      calls["n"] += 1
+      return {} if calls["n"] == 1 else {"ok": True}
+
+    cli_ok = lib.LightflowRunnerCLI(subagent_executor=_repair_then_ok)
+    with contextlib.redirect_stdout(io.StringIO()):
+      cli_ok.start(lightflow=rep_m, log_id="rep_ok_1", state_dir=self.temp_dir)
+    pp_ok = lib.PassportManager(
+        "rep_ok_1", state_root=self.temp_dir
+    ).load_passport()
+    assert pp_ok is not None
+    self.assertTrue(
+        any(engine.is_subagent_repair_stamp(s) for s in pp_ok.stamps)
+    )
+
+    cli_exh = lib.LightflowRunnerCLI(subagent_executor=lambda _req: {})
+    with (
+        contextlib.redirect_stdout(io.StringIO()),
+        self.assertRaises(lib.LightflowRunFailedError),
+    ):
+      cli_exh.start(
+          lightflow=rep_m, log_id="rep_exh_1", state_dir=self.temp_dir
+      )
+    pp_exh = lib.PassportManager(
+        "rep_exh_1", state_root=self.temp_dir
+    ).load_passport()
+    assert pp_exh is not None
+    self.assertTrue(
+        any(engine.is_subagent_repair_stamp(s) for s in pp_exh.stamps)
+    )
+
+    # 10. Package __version__ stays synced with state.LIGHTFLOW_VERSION, and
+    #     non-verbose FAILED --json exposes redacted per-stage failed_reasons.
+    self.assertEqual(lightflow_pkg.__version__, state_lib.LIGHTFLOW_VERSION)
+    out_fr = io.StringIO()
+    with (
+        contextlib.redirect_stdout(out_fr),
+        contextlib.redirect_stderr(io.StringIO()),
+        self.assertRaises(SystemExit) as fr_cm,
+    ):
+      runner.run_cli([
+          "status",
+          "--log_id=rep_exh_1",
+          f"--state_dir={self.temp_dir}",
+          "--json",
+      ])
+    self.assertEqual(fr_cm.exception.code, 1)
+    fr_doc = json.loads(out_fr.getvalue())
+    self.assertIn("rev", fr_doc["failed_reasons"])
+    self.assertIn("required", fr_doc["failed_reasons"]["rev"])
+
+  def test_repeat_until_textproto_listvalue_and_stdlib_yaml_parsing(
+      self,
+  ) -> None:
+    # 1. Textproto 0-item, 1-entry, and multi-entry ListValue map unwrapping.
+    tp_single = """
+      name: "tp_single"
+      stages {
+        name: "lp"
+        repeat_until {
+          max_iterations: 2
+          until: "payload.outputs.a.ok == true"
+          iteration_vars {
+            key: "focus"
+            value {
+              values { string_value: "sec" }
+              values { string_value: "perf" }
+            }
+          }
+          stages {
+            name: "a"
+            python_action { action_id: "fn" }
+          }
+        }
+      }
+    """
+    wf_single = schema.parse_lightflow_text(tp_single, fmt="textproto")
+    assert wf_single.stages[0].repeat_until is not None
+    self.assertEqual(
+        wf_single.stages[0].repeat_until.iteration_vars,
+        {"focus": ["sec", "perf"]},
+    )
+
+    tp_multi = """
+      name: "tp_multi"
+      stages {
+        name: "lp"
+        repeat_until {
+          max_iterations: 2
+          until: "payload.outputs.a.ok == true"
+          on_max_iterations: FAIL
+          include_history: true
+          iteration_vars {
+            key: "samples"
+            value {
+              values { number_value: 64 }
+              values { number_value: 112 }
+            }
+          }
+          iteration_vars {
+            key: "empty_list"
+            value {}
+          }
+          stages {
+            name: "a"
+            python_action { action_id: "fn" }
+          }
+        }
+      }
+    """
+    wf_multi = schema.parse_lightflow_text(tp_multi, fmt="textproto")
+    rep_m = wf_multi.stages[0].repeat_until
+    assert rep_m is not None
+    self.assertEqual(
+        rep_m.iteration_vars, {"samples": [64, 112], "empty_list": []}
+    )
+    self.assertEqual(
+        rep_m.on_max_iterations,
+        schema.RepeatUntilBlock.MaxIterationsPolicy.FAIL,
+    )
+    self.assertTrue(rep_m.include_history)
+
+    # 2. YAML iteration_vars with literal variable names "key" and "value" must
+    #    NOT be misclassified as a textproto map entry!
+    yaml_literal_kv = """
+name: yaml_kv
+stages:
+  - name: lp
+    repeat_until:
+      max_iterations: 2
+      until: "payload.outputs.a.ok == true"
+      iteration_vars:
+        key: ["k1", "k2"]
+        value: ["v1", "v2"]
+      stages:
+        - name: a
+          subagent_action:
+            toolset: READ_ONLY
+            prompt_template: |
+              ${loop.vars.key}=${loop.vars.value}
+            json_schema:
+              type: object
+              required: [ok]
+              properties:
+                ok:
+                  type: boolean
+"""
+    for use_stdlib in (False, True):
+      with self.subTest(use_stdlib=use_stdlib):
+        if use_stdlib:
+          with mock.patch.object(schema, "yaml", None):
+            wf_kv = schema.parse_lightflow_text(yaml_literal_kv, fmt="yaml")
+        else:
+          wf_kv = schema.parse_lightflow_text(yaml_literal_kv, fmt="yaml")
+        rep_kv = wf_kv.stages[0].repeat_until
+        assert rep_kv is not None
+        self.assertEqual(
+            rep_kv.iteration_vars, {"key": ["k1", "k2"], "value": ["v1", "v2"]}
+        )
+        exp_kv, meta_kv = expander.expand_loops(wf_kv)
+        self.assertTrue(meta_kv.has_loops)
+        self.assertEqual(len(exp_kv.stages), 3)
+
+    # 3. Explicit OSS oneof enforcement (including empty `python_action: {}`)
+    #    plus YAML invalid dict `iteration_vars: { focus: {} }` rejection,
+    #    nested struct/list textproto ListValue, duplicate keys, unknown enum,
+    #    and to_dict/from_dict round-trip.
+    wf_oneof = schema.Lightflow(
+        name="oneof_bad",
+        stages=[
+            schema.Stage(
+                name="lp",
+                python_action=schema.PythonAction(action_id="fn"),
+                repeat_until=schema.RepeatUntilBlock(
+                    max_iterations=1,
+                    until="payload.outputs.a.ok == true",
+                    stages=[
+                        schema.Stage(
+                            name="a",
+                            python_action=schema.PythonAction(action_id="fn"),
+                        )
+                    ],
+                ),
+            )
+        ],
+    )
+    with self.assertRaisesRegex(engine.EngineError, "cannot combine"):
+      expander.expand_loops(wf_oneof)
+
+    with self.assertRaisesRegex(ValueError, "cannot combine"):
+      schema.Stage.from_dict({
+          "name": "lp",
+          "python_action": {},
+          "repeat_until": {
+              "max_iterations": 1,
+              "until": "true",
+              "stages": [{"name": "a", "python_action": {"action_id": "fn"}}],
+          },
+      })
+
+    with self.assertRaisesRegex(ValueError, "must be a list"):
+      schema.RepeatUntilBlock.from_dict({
+          "max_iterations": 1,
+          "until": "true",
+          "iteration_vars": {"focus": {}},
+          "stages": [{"name": "a", "python_action": {"action_id": "fn"}}],
+      })
+
+    with self.assertRaisesRegex(ValueError, "Unknown on_max_iterations"):
+      schema.MaxIterationsPolicy.from_value(99)
+
+    tp_nested = """
+      name: "tp_nested"
+      stages {
+        name: "lp"
+        repeat_until {
+          max_iterations: 2
+          until: "payload.outputs.a.ok == true"
+          iteration_vars {
+            key: "cfg"
+            value {
+              values {
+                struct_value {
+                  fields { key: "n" value { number_value: 1 } }
+                  fields {
+                    key: "tags"
+                    value { list_value { values { string_value: "x" } } }
+                  }
+                }
+              }
+              values {
+                struct_value {
+                  fields { key: "n" value { number_value: 2 } }
+                  fields { key: "tags" value { list_value {} } }
+                }
+              }
+            }
+          }
+          stages {
+            name: "a"
+            python_action { action_id: "fn" }
+          }
+        }
+      }
+    """
+    wf_nested = schema.parse_lightflow_text(tp_nested, fmt="textproto")
+    rep_n = wf_nested.stages[0].repeat_until
+    assert rep_n is not None
+    self.assertEqual(
+        rep_n.iteration_vars,
+        {"cfg": [{"n": 1, "tags": ["x"]}, {"n": 2, "tags": []}]},
+    )
+    # Round-trip to_dict -> from_dict preserves repeat_until fields cleanly.
+    wf_rt = schema.Lightflow.from_dict(wf_nested.to_dict())
+    self.assertEqual(wf_rt.to_dict(), wf_nested.to_dict())
+
+    tp_dup = """
+      name: "tp_dup"
+      stages {
+        name: "lp"
+        repeat_until {
+          max_iterations: 1
+          until: "true"
+          iteration_vars { key: "x" value { values { number_value: 1 } } }
+          iteration_vars { key: "x" value { values { number_value: 2 } } }
+          stages { name: "a" python_action { action_id: "fn" } }
+        }
+      }
+    """
+    with self.assertRaisesRegex(ValueError, "Duplicate iteration_vars key"):
+      schema.parse_lightflow_text(tp_dup, fmt="textproto")
+
+  def test_cl2_broken_manifest_status_and_dict_visualizer_secret_redaction(
+      self,
+  ) -> None:
+    # 1. Raw dict (both snake_case & camelCase) with repeat_until passed to
+    #    generate_visualizer_html redacts nested static_kwargs secrets.
+    for raw_dict, secret_val in (
+        (
+            {
+                "name": "dict_loop_sec",
+                "secret_keys": ["api_key"],
+                "stages": [{
+                    "name": "lp",
+                    "repeat_until": {
+                        "max_iterations": 2,
+                        "until": "true",
+                        "stages": [{
+                            "name": "work",
+                            "python_action": {
+                                "action_id": "fn",
+                                "static_kwargs": {
+                                    "api_key": "RAW-DICT-LOOP-SECRET"
+                                },
+                            },
+                        }],
+                    },
+                }],
+            },
+            "RAW-DICT-LOOP-SECRET",
+        ),
+        (
+            {
+                "name": "camel_loop_sec",
+                "secretKeys": ["api_key"],
+                "stages": [{
+                    "name": "lp",
+                    "repeatUntil": {
+                        "maxIterations": 2,
+                        "until": "true",
+                        "stages": [{
+                            "name": "work",
+                            "pythonAction": {
+                                "actionId": "fn",
+                                "staticKwargs": {
+                                    "api_key": "CAMEL-DICT-LOOP-SECRET"
+                                },
+                            },
+                        }],
+                    },
+                }],
+            },
+            "CAMEL-DICT-LOOP-SECRET",
+        ),
+    ):
+      html_out = visualizer.generate_visualizer_html(raw_dict)
+      self.assertNotIn(secret_val, html_out)
+
+    # 2. H2 + L4: Broken manifest `status`, `status --verbose`, AND
+    #    `status --verbose --json` with an outer paused stage carrying a secret
+    #    from inside `repeat_until.stages[*].python_action.static_kwargs` MUST
+    #    NOT crash in generate_status_mermaid and MUST redact the secret!
+    cli_state = os.path.join(self.temp_dir, "broken_loop_state")
+    os.makedirs(cli_state, exist_ok=True)
+    m_path = os.path.join(self.temp_dir, "broken_loop.yaml")
+    with open(m_path, "w", encoding="utf-8") as f:
+      f.write(
+          "name: broken_loop_wf\n"
+          "secret_keys: [api_key]\n"
+          "actions:\n"
+          "  - id: fn\n"
+          "    python_import: actions.fn\n"
+          "stages:\n"
+          "  - name: gate_outer\n"
+          "    operator_action:\n"
+          "      instructions_template: 'Check outer'\n"
+          "  - name: lp\n"
+          "    run_after: [gate_outer]\n"
+          "    repeat_until:\n"
+          "      max_iterations: 2\n"
+          "      until: 'payload.outputs.work.ok == true'\n"
+          "      stages:\n"
+          "        - name: work\n"
+          "          python_action:\n"
+          "            action_id: fn\n"
+          "            static_kwargs:\n"
+          "              api_key: BRK-LOOP-SECRET-999\n"
+      )
+    cli = lib.LightflowRunnerCLI()
+    with contextlib.redirect_stdout(io.StringIO()):
+      with self.assertRaises(engine.OperatorActionSuspended):
+        cli.start(lightflow=m_path, log_id="brk_lp", state_dir=cli_state)
+
+    # Embed the loop static_kwargs secret inside gate_outer's stamp and break
+    # the manifest (`max_iterations: 0`).
+    pm = lib.PassportManager("brk_lp", state_root=cli_state)
+    pp = pm.load_passport()
+    assert pp is not None
+    pp.stamps[-1].instructions = "Check BRK-LOOP-SECRET-999 now"
+    pp.stamps[-1].message = "Paused with BRK-LOOP-SECRET-999"
+    pm.save_passport(pp)
+    with open(m_path, "w", encoding="utf-8") as f:
+      f.write(
+          "name: broken_loop_wf\n"
+          "secret_keys: [api_key]\n"
+          "stages:\n"
+          "  - name: gate_outer\n"
+          "    operator_action:\n"
+          "      instructions_template: 'Check outer'\n"
+          "  - name: lp\n"
+          "    run_after: [gate_outer]\n"
+          "    repeat_until:\n"
+          "      max_iterations: 0\n"
+          "      until: 'true'\n"
+          "      stages:\n"
+          "        - name: work\n"
+          "          python_action:\n"
+          "            action_id: missing_act\n"
+          "            static_kwargs:\n"
+          "              api_key: BRK-LOOP-SECRET-999\n"
+      )
+    st_out = io.StringIO()
+    st_err = io.StringIO()
+    with (
+        contextlib.redirect_stdout(st_out),
+        contextlib.redirect_stderr(st_err),
+        self.assertRaises(lib.LightflowAlreadyPausedError),
+    ):
+      cli.status(log_id="brk_lp", verbose=True, state_dir=cli_state)
+    self.assertIn("Manifest does not compile", st_err.getvalue())
+    self.assertIn("Paused at operator action 'gate_outer'", st_out.getvalue())
+    self.assertIn("<redacted>", st_out.getvalue())
+    self.assertIn("(repeat_until)", st_out.getvalue())
+    self.assertNotIn("BRK-LOOP-SECRET-999", st_out.getvalue())
+
+    json_out = io.StringIO()
+    json_err = io.StringIO()
+    with (
+        contextlib.redirect_stdout(json_out),
+        contextlib.redirect_stderr(json_err),
+        self.assertRaises(SystemExit) as jcm,
+    ):
+      runner.run_cli([
+          "status",
+          "--log_id=brk_lp",
+          f"--state_dir={cli_state}",
+          "--verbose",
+          "--json",
+      ])
+    self.assertEqual(jcm.exception.code, 2)
+    jdoc = json.loads(json_out.getvalue())
+    self.assertEqual(jdoc["state"], "PAUSED")
+    self.assertNotIn("BRK-LOOP-SECRET-999", json.dumps(jdoc))
+
+    # 3. Top-level package exports include expand_loops, LoopMetadata,
+    #    RepeatUntilBlock, MaxIterationsPolicy, and compatibility checks.
+    self.assertIs(lightflow_pkg.expand_loops, engine.expand_loops)
+    self.assertIs(lightflow_pkg.LoopMetadata, engine.LoopMetadata)
+    self.assertIs(lightflow_pkg.RepeatUntilBlock, schema.RepeatUntilBlock)
+    self.assertIs(lightflow_pkg.MaxIterationsPolicy, schema.MaxIterationsPolicy)
+    self.assertIs(
+        lightflow_pkg.check_shrunk_loop_orphans,
+        engine.check_shrunk_loop_orphans,
+    )
+    self.assertIs(
+        lightflow_pkg.check_loop_manifest_compatibility,
+        engine.check_loop_manifest_compatibility,
+    )
 
 
 if __name__ == "__main__":

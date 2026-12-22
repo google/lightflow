@@ -19,10 +19,12 @@ from __future__ import annotations
 import ast
 import difflib
 import functools
+import json
+import math
 import operator
 import re
 import threading
-from typing import Any, Optional
+from typing import Any, Collection, Mapping, Optional
 
 # Top-level payload key under which each stage's action result is mirrored.
 # Action results are also merged into the payload root for backwards
@@ -73,13 +75,32 @@ ManualGateSuspended = OperatorActionSuspended
 
 
 _CEL_OPERATOR_PATTERN = re.compile(
-    r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')|(&&|\|\||!(?!=)|~)'
+    r'("""(?:\\.|[\s\S])*?"""|\'\'\'(?:\\.|[\s\S])*?\'\'\''
+    r'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')|(&&|\|\||!(?!=)|~)'
 )
 
-_STRING_LITERAL_PATTERN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
-_ALLOWED_DIRECT_FUNCTIONS = frozenset(
-    {"size", "len", "has", "string", "str", "int", "double", "float", "bool"}
+_STRING_LITERAL_PATTERN = re.compile(
+    r'"""(?:\\.|[\s\S])*?"""|\'\'\'(?:\\.|[\s\S])*?\'\'\''
+    r'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
 )
+_STAGE_STATUS_FUNCTIONS = frozenset(
+    {"stage_status", "succeeded", "skipped", "failed"}
+)
+_ALLOWED_DIRECT_FUNCTIONS = (
+    frozenset({
+        "size",
+        "len",
+        "has",
+        "string",
+        "str",
+        "int",
+        "double",
+        "float",
+        "bool",
+    })
+    | _STAGE_STATUS_FUNCTIONS
+)
+_DEFINED_IDENTIFIERS = frozenset({"payload", "true", "false", "null", "None"})
 _ALLOWED_AST_NODES = (
     ast.Expression,
     ast.Constant,
@@ -235,14 +256,26 @@ def _validate_ast(node: ast.AST) -> None:
         raise SyntaxError(
             "Keyword arguments are not supported in CEL expressions"
         )
-      if (
-          isinstance(sub.func, ast.Name)
-          and sub.func.id not in _ALLOWED_DIRECT_FUNCTIONS
-      ):
-        raise SyntaxError(
-            f"Direct function call '{sub.func.id}()' is not supported."
-        )
-      if not isinstance(sub.func, (ast.Name, ast.Attribute)):
+      if isinstance(sub.func, ast.Name):
+        if sub.func.id not in _ALLOWED_DIRECT_FUNCTIONS:
+          raise SyntaxError(
+              f"Direct function call '{sub.func.id}()' is not supported."
+          )
+        if len(sub.args) != 1:
+          raise SyntaxError(
+              f"{sub.func.id}() takes exactly 1 argument"
+              f" ({len(sub.args)} given)."
+          )
+        if sub.func.id in _STAGE_STATUS_FUNCTIONS and not (
+            isinstance(sub.args[0], ast.Constant)
+            and isinstance(sub.args[0].value, str)
+            and sub.args[0].value.strip()
+        ):
+          raise SyntaxError(
+              f"{sub.func.id}() requires a literal non-empty stage name string"
+              f" (e.g. {sub.func.id}('stage_a'))."
+          )
+      elif not isinstance(sub.func, ast.Attribute):
         raise SyntaxError("Direct function calls are not supported.")
     if isinstance(sub, ast.Dict) and None in sub.keys:
       raise SyntaxError(
@@ -320,6 +353,184 @@ def parse_expression(expr: str) -> Optional[ast.Expression]:
   if not isinstance(expr, str):
     raise TypeError(f"Expected string, got {type(expr).__name__}")
   return _parse_expression_cached(expr)
+
+
+def scan_template(template: str) -> list[tuple[str, str]]:
+  """Splits a plain-text `${...}` template into `("text"|"expr", chunk)` pairs.
+
+  Supports `$$` escaping for a literal `$` (e.g. `$${x}` -> literal `${x}`),
+  preserves bare `$` not followed by `{` or `$` (e.g. `$14.2M`), and scans
+  balanced `{...}` braces inside `${...}` while ignoring braces inside string
+  literals (`'...'` and `"..."` with backslash escapes).
+
+  Args:
+    template: Raw template string.
+
+  Returns:
+    Ordered list of `("text", literal_str)` and `("expr", cel_expr_str)` pairs.
+
+  Raises:
+    TypeError: If `template` is not a string.
+    SyntaxError: On an unclosed `${...}` or empty `${}` interpolation.
+  """
+  if not isinstance(template, str):
+    raise TypeError(f"Expected string, got {type(template).__name__}")
+  chunks: list[tuple[str, str]] = []
+  buf: list[str] = []
+  i = 0
+  n = len(template)
+  while i < n:
+    if template[i] == "$" and i + 1 < n:
+      nxt = template[i + 1]
+      if nxt == "$":
+        buf.append("$")
+        i += 2
+        continue
+      if nxt == "{":
+        if buf:
+          chunks.append(("text", "".join(buf)))
+          buf = []
+        j = i + 2
+        brace_depth = 1
+        in_quote: Optional[str] = None
+        while j < n and brace_depth > 0:
+          ch = template[j]
+          if in_quote is not None:
+            if ch == "\\" and j + 1 < n:
+              j += 2
+              continue
+            if len(in_quote) == 3 and template[j : j + 3] == in_quote:
+              in_quote = None
+              j += 3
+              continue
+            if len(in_quote) == 1 and ch == in_quote:
+              in_quote = None
+            j += 1
+            continue
+          if template[j : j + 3] in ("'''", '"""'):
+            in_quote = template[j : j + 3]
+            j += 3
+            continue
+          if ch in ("'", '"'):
+            in_quote = ch
+          elif ch == "#":
+            raise SyntaxError(
+                "Comments ('#') are not supported inside '${...}' template"
+                " interpolations."
+            )
+          elif ch == "{":
+            brace_depth += 1
+          elif ch == "}":
+            brace_depth -= 1
+            if brace_depth == 0:
+              break
+          j += 1
+        if brace_depth != 0:
+          raise SyntaxError(
+              "Unclosed '${...}' interpolation in template string (use '$$'"
+              " for a literal '$')."
+          )
+        expr_text = template[i + 2 : j].strip()
+        if not expr_text:
+          raise SyntaxError(
+              "Empty '${}' interpolation in template string (use '$${}' for a"
+              " literal '${}')."
+          )
+        chunks.append(("expr", expr_text))
+        i = j + 1
+        continue
+    buf.append(template[i])
+    i += 1
+  if buf:
+    chunks.append(("text", "".join(buf)))
+  return chunks
+
+
+def template_to_cel(template: str) -> str:
+  """Desugars a plain-text `${...}` template into a CEL-lite string expression.
+
+  Literal segments are encoded with `repr()` (preserving Unicode such as emoji
+  without UTF-16 surrogate pairs), and each `${expr}` hole is validated as a
+  single CEL-lite expression and wrapped in `string((expr))`.
+
+  Args:
+    template: Raw template string.
+
+  Returns:
+    Equivalent CEL-lite string expression.
+
+  Raises:
+    TypeError: If `template` is not a string.
+    SyntaxError: If interpolation delimiters are malformed or an embedded
+      expression is invalid or a comma-separated tuple.
+  """
+  chunks = scan_template(template)
+  if not chunks:
+    return repr("")
+  parts: list[str] = []
+  for kind, content in chunks:
+    if kind == "text":
+      parts.append(repr(content))
+    else:
+      inner_tree = parse_expression(content)
+      if inner_tree is not None and isinstance(inner_tree.body, ast.Tuple):
+        raise SyntaxError(
+            "Multiple comma-separated expressions are not allowed inside"
+            " '${...}'; use a list '[...]' or separate '${...}' interpolations."
+        )
+      parts.append(f"string(({content}))")
+  result = " + ".join(parts)
+  parse_expression(result)
+  return result
+
+
+def extract_stage_status_refs(tree: Optional[ast.Expression]) -> list[str]:
+  """Extracts stage names checked via `stage_status`/`succeeded`/`skipped`/`failed`."""
+  if tree is None:
+    return []
+  refs: list[str] = []
+  stack: list[ast.AST] = [tree]
+  while stack:
+    node = stack.pop()
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in _STAGE_STATUS_FUNCTIONS
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    ):
+      stage_ref = node.args[0].value
+      if stage_ref not in refs:
+        refs.append(stage_ref)
+    children = list(ast.iter_child_nodes(node))
+    stack.extend(reversed(children))
+  return refs
+
+
+def extract_undefined_identifiers(
+    tree: Optional[ast.Expression],
+    extra_defined: Collection[str] = (),
+) -> list[str]:
+  """Returns undefined bare identifier names in `tree` in first-seen order."""
+  if tree is None:
+    return []
+  defined = _DEFINED_IDENTIFIERS | set(extra_defined)
+  call_funcs = {
+      node.func
+      for node in ast.walk(tree)
+      if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+  }
+  undefined: list[str] = []
+  stack: list[ast.AST] = [tree]
+  while stack:
+    node = stack.pop()
+    if isinstance(node, ast.Name) and node not in call_funcs:
+      if node.id not in defined and node.id not in undefined:
+        undefined.append(node.id)
+    children = list(ast.iter_child_nodes(node))
+    stack.extend(reversed(children))
+  return undefined
 
 
 def _is_payload_node(node: ast.AST) -> bool:
@@ -701,10 +912,254 @@ def _cap_result(value: Any) -> Any:
 
 
 def _cel_str(value: Any) -> str:
-  """Converts a primitive or object to its CEL string form."""
+  """Converts a primitive or container to its CEL string form."""
   if isinstance(value, bool):
     return "true" if value else "false"
+  if isinstance(value, (dict, list, tuple)):
+    try:
+      return json.dumps(
+          value,
+          ensure_ascii=False,
+          separators=(",", ":"),
+          sort_keys=True,
+          default=str,
+      )
+    except (TypeError, ValueError):
+      return str(value)
   return str(value)
+
+
+def format_cel_string(value: Any) -> str:
+  """Formats `value` identically to the CEL `string(...)` built-in."""
+  return "" if value is None else _cap_result(_cel_str(value))
+
+
+_BINOP_SYMBOLS = (
+    (ast.Add, "+"),
+    (ast.Sub, "-"),
+    (ast.Mult, "*"),
+    (ast.Div, "/"),
+    (ast.Mod, "%"),
+)
+
+_CMPOP_SYMBOLS = (
+    (ast.Eq, "=="),
+    (ast.NotEq, "!="),
+    (ast.Lt, "<"),
+    (ast.LtE, "<="),
+    (ast.Gt, ">"),
+    (ast.GtE, ">="),
+    (ast.In, "in"),
+    (ast.NotIn, "not in"),
+)
+
+_ATOMIC_AST_NODES = (
+    ast.Constant,
+    ast.Name,
+    ast.Attribute,
+    ast.Subscript,
+    ast.Call,
+    ast.List,
+    ast.Tuple,
+    ast.Set,
+    ast.Dict,
+)
+
+
+def _lookup_op_symbol(
+    op: ast.AST, table: tuple[tuple[type[ast.AST], str], ...]
+) -> str:
+  """Returns the CEL operator string for `op`, raising ValueError if unknown."""
+  for op_cls, sym in table:
+    if isinstance(op, op_cls):
+      return sym
+  raise ValueError(f"Unsupported CEL operator: {type(op).__name__}")
+
+
+def _is_negative_number(val: Any) -> bool:
+  """Returns True for negative ints/floats (including `-0.0`), False for bool."""
+  if isinstance(val, bool) or not isinstance(val, (int, float)):
+    return False
+  return val < 0 or (isinstance(val, float) and math.copysign(1.0, val) < 0)
+
+
+def _is_atomic_for_unparse(node: ast.AST) -> bool:
+  """Returns True if `node` can appear unparenthesized in unary/attr context."""
+  if isinstance(node, ast.Constant):
+    return not _is_negative_number(node.value)
+  return isinstance(node, _ATOMIC_AST_NODES)
+
+
+def _emits_self_parenthesized(node: ast.AST) -> bool:
+  """Returns True if `_emit(node, top_level=False)` already wraps in `(...)`."""
+  if isinstance(node, ast.Constant):
+    return _is_negative_number(node.value)
+  return isinstance(node, (ast.BoolOp, ast.BinOp, ast.Compare, ast.IfExp))
+
+
+def unparse_cel(node: ast.AST) -> str:
+  """Serializes a validated CEL-lite AST back to canonical CEL-lite source.
+
+  Unlike `ast.unparse`, emits CEL operators (`&&`, `||`, `!`, `a ? b : c`,
+  `true`, `false`, `null`) rather than Python syntax (`and`, `or`, `~`,
+  `True`, `False`, `None`), parenthesizes `IfExp` for `_rewrite_cel_ternary`,
+  avoids double-parenthesization, and flattens associative `&&`/`||`/`+` chains
+  to stay well within `_MAX_AST_DEPTH`.
+
+  Args:
+    node: An `ast.Expression` or expression body node parsed by
+      `parse_expression`.
+
+  Returns:
+    Valid CEL-lite source string that round-trips through `parse_expression`.
+
+  Raises:
+    ValueError: If `node` contains an AST construct outside CEL-lite.
+  """
+
+  def _emit(sub: ast.AST, *, top_level: bool = False) -> str:
+    if isinstance(sub, ast.Expression):
+      return _emit(sub.body, top_level=True)
+    if isinstance(sub, ast.Constant):
+      val = sub.value
+      if isinstance(val, bool):
+        return "true" if val else "false"
+      if val is None:
+        return "null"
+      if isinstance(val, float) and not math.isfinite(val):
+        raise ValueError(
+            f"Non-finite float constant is not supported in CEL: {val!r}"
+        )
+      if isinstance(val, (int, float)):
+        return f"({val!r})" if _is_negative_number(val) else repr(val)
+      if isinstance(val, str):
+        return repr(val)
+      raise ValueError(f"Unsupported CEL constant: {val!r}")
+    if isinstance(sub, ast.Name):
+      if sub.id == "True":
+        return "true"
+      if sub.id == "False":
+        return "false"
+      if sub.id == "None":
+        return "null"
+      return sub.id
+    if isinstance(sub, ast.Attribute):
+      base_str = _emit(sub.value)
+      is_pos_num = (
+          isinstance(sub.value, ast.Constant)
+          and isinstance(sub.value.value, (int, float))
+          and not isinstance(sub.value.value, bool)
+          and not _is_negative_number(sub.value.value)
+      )
+      if is_pos_num or (
+          not _is_atomic_for_unparse(sub.value)
+          and not _emits_self_parenthesized(sub.value)
+      ):
+        base_str = f"({base_str})"
+      return f"{base_str}.{sub.attr}"
+    if isinstance(sub, ast.Subscript):
+      base_str = _emit(sub.value)
+      if not _is_atomic_for_unparse(
+          sub.value
+      ) and not _emits_self_parenthesized(sub.value):
+        base_str = f"({base_str})"
+      return f"{base_str}[{_emit(sub.slice)}]"
+    if isinstance(sub, ast.IfExp):
+      return f"({_emit(sub.test)} ? {_emit(sub.body)} : {_emit(sub.orelse)})"
+    if isinstance(sub, ast.BoolOp):
+      op_cls = type(sub.op)
+      sym = " && " if op_cls is ast.And else " || "
+      if op_cls not in (ast.And, ast.Or):
+        raise ValueError(f"Unsupported CEL bool op: {op_cls.__name__}")
+      flat: list[ast.AST] = []
+
+      def _collect_bool(n: ast.AST) -> None:
+        if isinstance(n, ast.BoolOp) and isinstance(n.op, op_cls):
+          for child in n.values:
+            _collect_bool(child)
+        else:
+          flat.append(n)
+
+      _collect_bool(sub)
+      parts = [_emit(child) for child in flat]
+      joined = sym.join(parts)
+      return joined if top_level else f"({joined})"
+    if isinstance(sub, ast.UnaryOp):
+      inner = _emit(sub.operand)
+      needs_wrap = not _is_atomic_for_unparse(
+          sub.operand
+      ) and not _emits_self_parenthesized(sub.operand)
+      wrapped = f"({inner})" if needs_wrap else inner
+      if isinstance(sub.op, (ast.Invert, ast.Not)):
+        return f"!{wrapped}"
+      if isinstance(sub.op, ast.USub):
+        return f"-{wrapped}"
+      if isinstance(sub.op, ast.UAdd):
+        return f"+{wrapped}"
+      raise ValueError(f"Unsupported CEL unary op: {type(sub.op).__name__}")
+    if isinstance(sub, ast.BinOp):
+      if isinstance(sub.op, ast.Add):
+        terms: list[ast.AST] = []
+        cur: ast.AST = sub
+        while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Add):
+          terms.append(cur.right)
+          cur = cur.left
+        terms.append(cur)
+        terms.reverse()
+        joined = " + ".join(_emit(term) for term in terms)
+        return joined if top_level else f"({joined})"
+      sym = _lookup_op_symbol(sub.op, _BINOP_SYMBOLS)
+      joined = f"{_emit(sub.left)} {sym} {_emit(sub.right)}"
+      return joined if top_level else f"({joined})"
+    if isinstance(sub, ast.Compare):
+      left_s = _emit(sub.left)
+      # Preserve `(not x) in container` without triggering `SafeCelEvaluator`'s
+      # leading-`ast.Invert` membership negation (`!x in container`).
+      if (
+          len(sub.ops) == 1
+          and isinstance(sub.ops[0], (ast.In, ast.NotIn))
+          and isinstance(sub.left, ast.UnaryOp)
+          and isinstance(sub.left.op, ast.Not)
+      ):
+        left_s = f"bool({left_s})"
+      chunks = [left_s]
+      for op, comp in zip(sub.ops, sub.comparators):
+        sym = _lookup_op_symbol(op, _CMPOP_SYMBOLS)
+        chunks.append(f"{sym} {_emit(comp)}")
+      joined = " ".join(chunks)
+      return joined if top_level else f"({joined})"
+    if isinstance(sub, ast.Call):
+      if sub.keywords:
+        raise ValueError("Keyword arguments are not supported in CEL.")
+      fn_s = _emit(sub.func)
+      if not _is_atomic_for_unparse(sub.func) and not _emits_self_parenthesized(
+          sub.func
+      ):
+        fn_s = f"({fn_s})"
+      args_s = ", ".join(_emit(arg) for arg in sub.args)
+      return f"{fn_s}({args_s})"
+    if isinstance(sub, ast.List):
+      return "[" + ", ".join(_emit(el) for el in sub.elts) + "]"
+    if isinstance(sub, ast.Tuple):
+      if not sub.elts:
+        return "()"
+      if len(sub.elts) == 1:
+        return f"({_emit(sub.elts[0])},)"
+      return "(" + ", ".join(_emit(el) for el in sub.elts) + ")"
+    if isinstance(sub, ast.Set):
+      if not sub.elts:
+        raise ValueError("Empty set literal is not supported in CEL.")
+      return "{" + ", ".join(_emit(el) for el in sub.elts) + "}"
+    if isinstance(sub, ast.Dict):
+      pairs = []
+      for k, v in zip(sub.keys, sub.values):
+        if k is None:
+          raise ValueError("Dictionary unpacking is not supported in CEL.")
+        pairs.append(f"{_emit(k)}: {_emit(v)}")
+      return "{" + ", ".join(pairs) + "}"
+    raise ValueError(f"Unsupported CEL AST node: {type(sub).__name__}")
+
+  return _emit(node, top_level=True)
 
 
 def _safe_mul(left: Any, right: Any) -> Any:
@@ -849,9 +1304,18 @@ class SafeCelEvaluator:
       ast.UAdd: operator.pos,
   }
 
-  def __init__(self, context: dict[str, Any], *, strict: bool = False):
+  def __init__(
+      self,
+      context: dict[str, Any],
+      *,
+      strict: bool = False,
+      stage_statuses: Optional[Mapping[str, str]] = None,
+  ):
     self.context = context
     self.strict = strict
+    self._stage_statuses: dict[str, str] = (
+        dict(stage_statuses) if stage_statuses else {}
+    )
 
   def evaluate(self, expr: str) -> Any:
     """Evaluates a CEL-like string expression against context dictionary."""
@@ -1148,6 +1612,26 @@ class SafeCelEvaluator:
             )
           return bool(self._eval(node.args[0]))
 
+        elif func_name in _STAGE_STATUS_FUNCTIONS:
+          if len(node.args) != 1 or not (
+              isinstance(node.args[0], ast.Constant)
+              and isinstance(node.args[0].value, str)
+          ):
+            raise TypeError(
+                f"{func_name}() requires a literal stage name string."
+            )
+          target_stage = node.args[0].value
+          raw_status = str(
+              self._stage_statuses.get(target_stage, "PENDING") or "PENDING"
+          ).upper()
+          if func_name == "stage_status":
+            return raw_status
+          if func_name == "succeeded":
+            return raw_status == "COMPLETED"
+          if func_name == "skipped":
+            return raw_status == "SKIPPED"
+          return raw_status == "FAILED"
+
         raise TypeError(
             f"Direct function call '{func_name}()' is not supported."
         )
@@ -1285,7 +1769,11 @@ class SafeCelEvaluator:
 
 
 def evaluate_cel(
-    cel_expr: str, payload_dict: dict[str, Any], *, strict: bool = False
+    cel_expr: str,
+    payload_dict: dict[str, Any],
+    *,
+    strict: bool = False,
+    stage_statuses: Optional[Mapping[str, str]] = None,
 ) -> Any:
   """Evaluates a CEL expression against the payload dict safely.
 
@@ -1294,6 +1782,10 @@ def evaluate_cel(
     payload_dict: The payload exposed as `payload`.
     strict: When true, selecting an absent key raises `MissingFieldError`
       instead of yielding null (see `Lightflow.strict_expressions`).
+    stage_statuses: Optional mapping of transitive ancestor stage names to
+      canonical status names (`COMPLETED`, `SKIPPED`, `FAILED`, `PENDING`),
+      stored outside the variable context for `stage_status()` / `succeeded()` /
+      `skipped()` / `failed()`.
 
   Returns:
     The evaluated value.
@@ -1304,5 +1796,7 @@ def evaluate_cel(
       "false": False,
       "null": None,
   }
-  evaluator = SafeCelEvaluator(context, strict=strict)
+  evaluator = SafeCelEvaluator(
+      context, strict=strict, stage_statuses=stage_statuses
+  )
   return evaluator.evaluate(cel_expr)

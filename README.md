@@ -6,7 +6,7 @@
 
 Agent skills (`SKILL.md`) are typically written as prose checklists: run a query, analyze the output, ask the user to review, render an artifact, ask before sending. When an agent executes a multi-step procedure from prose alone, every intermediate output has to round-trip through the model's context window to parameterize the next command, failed runs risk repeating earlier side effects, and nothing in the runtime enforces stage order or parameter schemas.
 
-**Lightflow** replaces the prose checklist with an executable DAG (`lightflow.yaml`). Mechanical steps become Python functions (`python_action`), human or main-agent sign-off becomes explicit checkpoints (`operator_action`), long external waits use `polling_policy`, and isolated subagent work with controlled context and tools uses `subagent_action`. You interact with your agent in chat as usual while the agent drives Lightflow through its CLI:
+**Lightflow** replaces the prose checklist with an executable DAG (`lightflow.yaml`). Mechanical steps become Python functions (`python_action`), human or main-agent sign-off becomes explicit checkpoints (`operator_action`), long external waits use `polling_policy`, isolated subagent work with controlled context and tools uses `subagent_action`, and bounded refinement cycles use `repeat_until`. You interact with your agent in chat as usual while the agent drives Lightflow through its CLI:
 
 ![Lightflow Demo](./docs/demo.svg)
 
@@ -56,7 +56,7 @@ stages:
   - name: approve
     run_after: [fetch]
     operator_action:
-      instructions: "'Ready to publish: ' + payload.outputs.fetch.summary"
+      instructions_template: "Ready to publish: ${payload.outputs.fetch.summary}"
       json_schema:
         type: object
         required: [approved]
@@ -89,9 +89,10 @@ Lightflow is a pure-Python package (`PyYAML` and `jsonschema`, with stdlib fallb
 
 | Term | Meaning |
 | :--- | :--- |
-| **Manifest (`lightflow.yaml`)** | Declarative YAML or JSON file defining `actions` (Python import paths) and `stages` (`python_action`, `operator_action`, `polling_policy`, or `subagent_action`) linked by `run_after` dependencies and CEL-like `run_if` expressions. |
+| **Manifest (`lightflow.yaml`)** | Declarative YAML or JSON file defining `actions` (Python import paths) and `stages` (`python_action`, `operator_action`, `polling_policy`, `subagent_action`, or bounded `repeat_until` loops) linked by `run_after` dependencies and CEL-like `run_if` expressions. |
 | **Gate (`operator_action`)** | A checkpoint that yields back to the **main agent / human operator** (who holds the full conversation context). Reaching a gate suspends the CLI process with **`exit 2`** and prints the gate's `Instructions`, `Payload Schema`, and copy-pasteable `lightflow resume` command. |
-| **Subagent Stage (`subagent_action`)** | Delegates a stage to an **isolated subagent** with a CEL `prompt`, optional `context_files`, portable `toolset` (`READ_WRITE` default, `READ_ONLY`, or `NONE`), optional `inherit_context`, and JSON Schema validation. Exits with **`exit 6`** (`DISPATCHED`), hands off a dispatch bundle, and resumes deterministically once results are written. |
+| **Subagent Stage (`subagent_action`)** | Delegates a stage to an **isolated subagent** with a `prompt_template` (plain text with `${...}` interpolation) or CEL `prompt`, optional `context_files`, portable `toolset` (`READ_WRITE` default, `READ_ONLY`, or `NONE`), optional `role` / `role_template`, optional `inherit_context`, and JSON Schema validation. Exits with **`exit 6`** (`DISPATCHED`), hands off a dispatch bundle, and resumes deterministically once results are written. |
+| **Bounded Loop (`repeat_until`)** | Repeats a multi-stage body up to `max_iterations` (`1`–`25`) until a strict-boolean `until` expression holds—statically unrolled at `compile()` time into a cycle-free DAG (`{loop}__{i}__{stage}` + collector `{loop}`) with `loop.index`, `loop.is_first`, `loop.is_last`, `loop.prev.<stage>`, and `iteration_vars`. |
 | **Passport (`passport.json`)** | Append-only JSON state file on disk (`~/.lightflow/lightflow_state_<log_id>/passport.json`) storing the shared `payload`, per-stage outputs (`payload.outputs.<stage>`), and the chronological audit log of **stamps** (top-level statuses `PENDING`, `COMPLETED`, `PAUSED`, `SKIPPED`, `FAILED`, plus `reason`-tagged `DISPATCHED`, `REPAIR`, and `PROGRAM_CHANGED` entries) with operator and session attribution. |
 | **Re-arming (`lightflow resume`)** | Selective recovery after a failure or polling yield: `resume` appends a fresh `PENDING` stamp only to failed stages and their downstream dependents, keeping completed upstream work intact. |
 
@@ -125,11 +126,11 @@ Install the `lightflow` CLI and `lightflow-dag` Python package directly from Git
 
 ```bash
 # Into your current Python environment (pinned to a release tag)
-pip install "git+https://github.com/google/lightflow.git@v0.9.3"
+pip install "git+https://github.com/google/lightflow.git@v0.9.5"
 
 # Or install globally as a standalone CLI tool via uv or pipx
-uv tool install "git+https://github.com/google/lightflow.git@v0.9.3"
-pipx install "git+https://github.com/google/lightflow.git@v0.9.3"
+uv tool install "git+https://github.com/google/lightflow.git@v0.9.5"
+pipx install "git+https://github.com/google/lightflow.git@v0.9.5"
 ```
 
 Or clone the repository to run the bundled `examples/`, `benchmarks/`, and `create_lightflow` scaffolding workflow locally:
@@ -142,9 +143,9 @@ pip install -e .
 
 *(You can also run directly from a checkout without installing dependencies using `PYTHONPATH=. python3 -m lightflow ...`)*
 
-> **Note (Pre-1.0):** Lightflow is pre-1.0 (`0.x`): the CLI, manifest fields, and `passport.json` format (`passport_version: 1`) may still change between minor versions. Pin a release tag (`@v0.9.3`) if you depend on it.
+> **Note (Pre-1.0):** Lightflow is pre-1.0 (`0.x`): the CLI, manifest fields, and `passport.json` format (`passport_version: 1`) may still change between minor versions. Pin a release tag (`@v0.9.5`) if you depend on it.
 
-- **Where state lives:** `~/.lightflow/lightflow_state_<log_id>/passport.json` by default (mode `0700`); set `LIGHTFLOW_STATE_DIR=/some/dir` to relocate it. Runs remember their manifest path, so `status`, `resume`, `visualize`, and `cleanup` need only `--log_id`.
+- **Where state lives & `--json` output:** `~/.lightflow/lightflow_state_<log_id>/passport.json` by default (mode `0700`); pass `--state_dir=/some/dir` on stateful CLI commands (`start`, `resume`, `status`, `list`, `cleanup`, `dry_run`, `visualize`; embedded automatically in printed resume commands) or set `LIGHTFLOW_STATE_DIR=/some/dir` to relocate it. Runs remember their manifest path, so `status`, `resume`, `visualize`, and `cleanup` need only `--log_id`. Append `--json` to any CLI subcommand to route human banners and action output to `stderr` and emit a single secret-redacted, versioned JSON envelope (`schema_version: 1`) on `stdout` while preserving the exact exit code (`0`–`6`).
 - **Security & trust model:** `python_import` executes arbitrary Python by design — **treat manifests as code**. For agent-authored manifests, set `LIGHTFLOW_ALLOWED_IMPORT_PREFIXES=my_pkg.actions,examples` to restrict imports to allowlisted prefixes and disable manifest-local `sys.path` shadowing. Use top-level `secret_keys: [...]` to redact sensitive values as `<redacted>` across console output, `status`, `dry_run`, and `visualizer.html`. For `subagent_action`, "isolated" means a **fresh LLM conversation context rather than an OS sandbox**: `toolset` is a contract enforced by the host agent, and receipts written inside the per-batch dispatch directory are trusted from the same OS user. Lightflow also provides **detection and verification guardrails**: stage `post_condition` checks, bounded subagent auto-repair (`max_repairs`), SHA-256 `protected_paths` tamper detection, declared `effects` summaries (`dry_run`, `start`, and `visualizer.html`), and automatic `program_digests` drift auditing on `resume`. See the **[Technical Reference (`docs/reference.md`)](./docs/reference.md)** for full details.
 
 ---
@@ -190,6 +191,7 @@ lightflow visualize --log_id=q3 --output=viz.html
 | 7 | **[`examples/tenant_gitops_onboarding/`](./examples/tenant_gitops_onboarding/README.md)** | **22-Stage Multi-Branch Kubernetes, Cloud IAM & GitOps Onboarding**: 4-phase orchestration with 3 branching patterns, 2 human gates, 2 GitOps PR merge loops, and ArgoCD sync polling. | Local Mocked GitOps / Cloud IAM / SCIM / KMS / ArgoCD Sandbox |
 | 8 | **[`examples/parallel_release_checks/`](./examples/parallel_release_checks/README.md)** | **Parallel Fan-Out / Fan-In (`max_concurrency: 3`)**: Runs 3 independent release checks concurrently, pauses at an approval gate, reports wall-clock speedup, and demos partial-branch rollback + selective `resume`. | Pure Python stdlib (`threading` + local JSON) |
 | 9 | **[`examples/subagent_review_pipeline/`](./examples/subagent_review_pipeline/README.md)** | **Parallel `subagent_action` (`READ_ONLY` + `NONE` + `context_files`), Guardrails & `operator_action` Gate**: Fans out two isolated read-only subagent reviewers over staged files with workflow-level `protected_paths`, synthesizes a verdict with zero tools (`toolset: NONE`), `post_condition`, and `max_repairs: 2`, declares stage `effects`, pauses for human approval (`exit 2`), and publishes a report in Python. | Exit-`6` Dispatch (Antigravity `run_workflow` / Claude Code `Agent` / Codex / `subagent_executor`) |
+| 10 | **[`examples/adversarial_code_hardening/`](./examples/adversarial_code_hardening/README.md)** | **Bounded `repeat_until` Patch → Test → Blind Review Convergence Loop**: Iterates up to `max_iterations: 4` with per-pass `iteration_vars`, `loop.prev.*` findings handoff, `protected_paths`, `post_condition` + `max_repairs`, `include_history: true`, and `on_max_iterations: FAIL` (bump-and-resume ready). | Exit-`6` Subagent Loop + Local Python Checks (`subagent_executor` / CLI) |
 
 ---
 
@@ -254,10 +256,10 @@ stages:
     run_after: [check_unit_tests, check_security_scan, check_schema_compat]
     operator_action:
       # Read payload.outputs.<stage> so shared key names (e.g. `status`) never collide:
-      instructions: >-
-        'Checks: unit=' + payload.outputs.check_unit_tests.status +
-        ', security=' + payload.outputs.check_security_scan.status +
-        ', schema=' + payload.outputs.check_schema_compat.status
+      instructions_template: >-
+        Checks: unit=${payload.outputs.check_unit_tests.status},
+        security=${payload.outputs.check_security_scan.status},
+        schema=${payload.outputs.check_schema_compat.status}
 ```
 
 - **Outputs-only isolation**: When `max_concurrency > 1`, stages write **only** to `payload.outputs.<stage>` (top-level `payload` holds only initial `--payload` inputs, `resume --payload` overrides, and `operator`) and each stage only sees its upstream ancestors under `payload.outputs`. Shared key names like `status` or `duration_s` never collide, and accidental flat reads (`payload.approved`) fail fast in `dry_run` and runtime with exact `payload.outputs.<stage>.<key>` suggestions.
@@ -282,9 +284,9 @@ stages:
       max_repairs: 2              # bounded auto-repair on schema / post_condition failure
       context_files:
         - "payload.outputs.prepare_brief.diff_path"
-      prompt: >-
-        'Review the attached diff for ' + payload.outputs.prepare_brief.target_service +
-        ' for SQL injection and race conditions. Return strict JSON.'
+      prompt_template: >-
+        Review the attached diff for ${payload.outputs.prepare_brief.target_service}
+        for SQL injection and race conditions. Return strict JSON.
       json_schema:
         type: object
         required: [risk_level, summary, findings]
@@ -306,10 +308,46 @@ stages:
       action_id: publish_review_report
 ```
 
-- **Controlled context, outputs & files**: Subagents start with a clean slate by default (`inherit_context: false`; set `true` to pass bounded parent context), and their JSON outputs are always recorded strictly under `payload.outputs.<stage>` (never mirrored into top-level `payload`, even when `max_concurrency: 1`). Large inputs stay on disk via `context_files` (never bloated into `passport.json`), and `secret_keys` are rejected in `prompt`, `context_files`, and repair-enabled `post_condition` expressions at compile time and redacted at runtime. Add a stage `post_condition` and `subagent_action.max_repairs` (`0`–`10`) to automatically re-dispatch with redacted failure feedback if a subagent violates its schema or content check, and declare `protected_paths` to fail immediately if a subagent modifies files it shouldn't touch.
+- **Controlled context, outputs & files**: Subagents start with a clean slate by default (`inherit_context: false`; set `true` to pass bounded parent context), and their JSON outputs are always recorded strictly under `payload.outputs.<stage>` (never mirrored into top-level `payload`, even when `max_concurrency: 1`). Large inputs stay on disk via `context_files` (never bloated into `passport.json`), and `secret_keys` are rejected in `prompt`, `prompt_template`, `role_template`, `context_files`, and repair-enabled `post_condition` expressions at compile time and redacted at runtime. Add a stage `post_condition` and `subagent_action.max_repairs` (`0`–`10`) to automatically re-dispatch with redacted failure feedback if a subagent violates its schema or content check, and declare `protected_paths` to fail immediately if a subagent modifies files it shouldn't touch.
 - **Portable across hosts**: When Lightflow reaches ready `subagent_action` stage(s), it writes a SHA-256-pinned dispatch bundle (`dispatch_<id>.json` + `run_<id>.py`) under `$LIGHTFLOW_DISPATCH_DIR` and exits with code **`6`** (`DISPATCHED`). Execute `run_<id>.py` via `run_workflow` in Antigravity (`agy`), spawn isolated `Agent` subagents in Claude Code and write atomic `result_<stage>.json` receipts + call bare `lightflow resume`, submit manually via `lightflow resume --stage=<name> --payload='{...}'` (or `--status=FAILED --error='...'`), or pass `subagent_executor=...` to `LightflowRunnerCLI` / `LightflowEngine` in Python. See **[`examples/subagent_review_pipeline/`](./examples/subagent_review_pipeline/README.md)** for a full runnable example.
 
-📖 **See [`docs/reference.md`](./docs/reference.md)** for the complete manifest field table, CEL-lite expression builtins, `post_condition`, `max_repairs`, `protected_paths`, declared `effects`, program-digest auditing, timeout/retry/rollback semantics, `secret_keys` redaction, stage lifecycle state diagram, and CLI exit codes (`0`–`6`).
+### Bounded Refinement Loops (`repeat_until`)
+
+Use **`repeat_until`** when a workflow needs a bounded iterative loop (such as patch → run tests → blind subagent review until score `>= 9.0`) without giving up static DAG compilation, `dry_run` validation, or resumability:
+
+```yaml
+stages:
+  - name: harden
+    run_after: [prepare]
+    repeat_until:
+      max_iterations: 4
+      until: "payload.outputs.patch_and_test.tests_passed == true && payload.outputs.review.score >= 9.0 && payload.outputs.review.verdict == 'SHIP'"
+      on_max_iterations: FAIL      # COMPLETE (default) or FAIL
+      include_history: true        # include per-pass snapshots under payload.outputs.harden.history
+      iteration_vars:
+        focus: [correctness, edge_cases, security, final_polish]
+      stages:
+        - name: patch_and_test
+          effects: [write:candidate.py]
+          python_action:
+            action_id: apply_and_test
+            static_kwargs:
+              pass_idx: "${loop.index}"
+              focus: "${loop.vars.focus}"
+        - name: review
+          run_after: [patch_and_test]
+          subagent_action:
+            toolset: READ_ONLY
+            role_template: "Blind Reviewer Pass ${loop.index}/${loop.max_iterations} (${loop.vars.focus})"
+            prompt_template: >-
+              Review pass ${loop.index} (${loop.vars.focus}).
+              Prior findings: ${loop.is_first ? 'none' : string(loop.prev.review.findings)}.
+```
+
+- **Compile-time static expansion**: At `compile()` time, Lightflow statically unrolls `harden` (`max_iterations: 1..25`) into `harden__1__patch_and_test` → `harden__1__review` → … → synthetic collector `harden`. Every `loop.prev.*`, `loop.vars.*`, and `until` reference is validated before running, outputs stay isolated under `payload.outputs.<stage>`, and downstream stages read `payload.outputs.harden` (`iterations_run`, `max_iterations`, `converged`, `last`, and optional `history`).
+- **Clean UX & bump-and-resume**: Once `until` holds, remaining passes are `SKIPPED` and collapsed into one summary line in `lightflow status`; `dry_run` defers mock-driven short-circuits to validate passes `2..N`, collapses middle iterations `3..N-1`, and deduplicates repeated loop `effects` as `(×N max)`; `visualizer.html` renders collapsible loop containers with per-iteration status pills. If `on_max_iterations: FAIL` triggers, increase `max_iterations` in `lightflow.yaml` and run `lightflow resume` to continue from pass `N+1` without repeating completed passes. Try the full runnable walkthrough in **[`examples/adversarial_code_hardening/`](./examples/adversarial_code_hardening/README.md)**.
+
+📖 **See [`docs/reference.md`](./docs/reference.md)** for the complete manifest field table, CEL-lite expression builtins, `repeat_until` bounded loops, `post_condition`, `max_repairs`, `protected_paths`, declared `effects`, program-digest auditing, timeout/retry/rollback semantics, `secret_keys` redaction, stage lifecycle state diagram, and CLI exit codes (`0`–`6`).
 
 ---
 
