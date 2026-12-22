@@ -39,11 +39,19 @@ import secrets
 import shlex
 import shutil
 import stat
+import sys
 import tempfile
 import time
 from typing import Any, Callable, Optional, Sequence
 
-from . import cel_lite
+# pylint: disable=g-import-not-at-top,g-bad-import-order
+try:
+  from . import cel_lite
+  from . import notifications
+except ImportError:
+  from lightflow import cel_lite  # pyrefly: ignore[missing-import]
+  from lightflow import notifications  # pyrefly: ignore[missing-import]
+# pylint: enable=g-import-not-at-top,g-bad-import-order
 
 VALID_SUBAGENT_WORKSPACES = frozenset({"", "inherit", "branch", "share"})
 VALID_TOOLSETS = frozenset({"READ_WRITE", "READ_ONLY", "NONE"})
@@ -369,6 +377,11 @@ def dispatch_root_dir(*, create: bool = True) -> str:
   """Returns the local private root directory for subagent dispatch bundles."""
   env_dir = os.environ.get("LIGHTFLOW_DISPATCH_DIR", "").strip()
   if env_dir:
+    if "\x00" in env_dir or "\n" in env_dir or "\r" in env_dir:
+      raise cel_lite.EngineError(
+          f"Invalid LIGHTFLOW_DISPATCH_DIR ({env_dir!r}): path contains"
+          " control characters."
+      )
     root = os.path.abspath(os.path.expanduser(env_dir))
   else:
     if hasattr(os, "getuid"):
@@ -388,14 +401,100 @@ def dispatch_root_dir(*, create: bool = True) -> str:
   return root
 
 
-def dispatch_dir_for_run(state_dir: str, *, create_root: bool = True) -> str:
-  """Returns the dispatch directory scoped to a run's `state_dir`."""
+_DISPATCH_ROOT_MARKER = ".dispatch_root"
+_MAX_DISPATCH_ROOT_MARKER_BYTES = 4096
+
+
+def _record_dispatch_root(state_dir: str, root: str) -> None:
+  """Persists a custom dispatch root inside an existing `state_dir`."""
+  norm_sd = os.path.abspath(state_dir)
+  if os.path.islink(norm_sd) or not os.path.isdir(norm_sd):
+    return
+  marker = os.path.join(norm_sd, _DISPATCH_ROOT_MARKER)
+  _atomic_write_text(marker, root + "\n", enforce_private_parent=False)
+
+
+def _validate_recorded_dispatch_root_value(recorded: str, label: str) -> None:
+  """Validates a persisted or caller-supplied custom dispatch root string."""
+  if "\x00" in recorded or "\n" in recorded or "\r" in recorded:
+    raise cel_lite.EngineError(
+        f"Invalid dispatch root {label}: path contains control characters."
+    )
+  if (
+      not recorded
+      or not os.path.isabs(recorded)
+      or (os.name == "nt" and not os.path.splitdrive(recorded)[0])
+  ):
+    raise cel_lite.EngineError(
+        f"Invalid dispatch root {label}: expected an absolute path."
+    )
+  _validate_dispatch_root_path(recorded)
+
+
+def _load_recorded_dispatch_root(state_dir: str) -> str:
+  """Reads a persisted custom dispatch root from `state_dir`, or ''."""
+  norm_sd = os.path.abspath(state_dir)
+  if os.path.islink(norm_sd) or not os.path.isdir(norm_sd):
+    return ""
+  marker = os.path.join(norm_sd, _DISPATCH_ROOT_MARKER)
+  raw = _read_private_file_bytes(
+      marker,
+      max_bytes=_MAX_DISPATCH_ROOT_MARKER_BYTES,
+      reject_mode_mask=0o022,
+  )
+  if raw is None:
+    return ""
+  try:
+    recorded = raw.decode("utf-8").strip()
+  except UnicodeDecodeError as e:
+    raise cel_lite.EngineError(
+        f"Corrupt dispatch root marker {marker!r}: {e}"
+    ) from e
+  _validate_recorded_dispatch_root_value(recorded, f"marker {marker!r}")
+  return recorded
+
+
+def read_recorded_dispatch_root(state_dir: str) -> str:
+  """Best-effort read of `.dispatch_root` for cleanup; warns on corrupt markers."""
+  try:
+    return _load_recorded_dispatch_root(state_dir)
+  except cel_lite.EngineError as e:
+    notifications.safe_print(
+        "⚠️ Skipping untrusted or corrupt dispatch root marker for"
+        f" {state_dir!r}: {e}",
+        file=sys.stderr,
+    )
+    return ""
+
+
+def _resolve_run_dispatch_root(
+    state_dir: str, *, create_root: bool
+) -> tuple[str, bool]:
+  """Resolves the dispatch root for `state_dir`, honoring env then marker."""
   env_dir = os.environ.get("LIGHTFLOW_DISPATCH_DIR", "").strip()
+  if env_dir:
+    root = dispatch_root_dir(create=create_root)
+    if not create_root:
+      _verify_private_dir_no_create(root, reject_mode_mask=0o002)
+    else:
+      _record_dispatch_root(state_dir, root)
+    return root, True
+  recorded = _load_recorded_dispatch_root(state_dir)
+  if recorded:
+    if create_root:
+      _ensure_private_dir(recorded, enforce_private_existing=False)
+    else:
+      _verify_private_dir_no_create(recorded, reject_mode_mask=0o002)
+    return recorded, True
   root = dispatch_root_dir(create=create_root)
   if not create_root:
-    _verify_private_dir_no_create(
-        root, reject_mode_mask=0o002 if env_dir else 0o022
-    )
+    _verify_private_dir_no_create(root, reject_mode_mask=0o022)
+  return root, False
+
+
+def dispatch_dir_for_run(state_dir: str, *, create_root: bool = True) -> str:
+  """Returns the dispatch directory scoped to a run's `state_dir`."""
+  root, _ = _resolve_run_dispatch_root(state_dir, create_root=create_root)
   digest = hashlib.sha256(
       os.path.abspath(state_dir).encode("utf-8")
   ).hexdigest()[:16]
@@ -422,19 +521,63 @@ def result_path_for_stage(
   )
 
 
-def cleanup_dispatch_dir(state_dir: str) -> bool:
+def cleanup_dispatch_dir(
+    state_dir: str, *, recorded_root: Optional[str] = None
+) -> bool:
   """Deletes the local dispatch directory for `state_dir`, if present."""
+  norm_sd = os.path.abspath(state_dir)
   env_dir = os.environ.get("LIGHTFLOW_DISPATCH_DIR", "").strip()
-  root = dispatch_root_dir(create=False)
-  if not _verify_private_dir_no_create(
-      root, reject_mode_mask=0o002 if env_dir else 0o022
-  ):
-    return False
-  target = dispatch_dir_for_run(state_dir, create_root=False)
-  if not _verify_private_dir_no_create(target):
-    return False
-  shutil.rmtree(target)
-  return True
+  active_root = dispatch_root_dir(create=False)
+  candidates: list[tuple[str, bool, bool]] = [
+      (active_root, bool(env_dir), False)
+  ]
+  rec = (
+      recorded_root
+      if recorded_root is not None
+      else read_recorded_dispatch_root(state_dir)
+  )
+  if rec:
+    norm_rec = (
+        ""
+        if ("\x00" in rec or "\n" in rec or "\r" in rec)
+        else os.path.normcase(os.path.abspath(rec))
+    )
+    if norm_rec != os.path.normcase(os.path.abspath(active_root)):
+      candidates.append((rec, True, True))
+  digest = hashlib.sha256(norm_sd.encode("utf-8")).hexdigest()[:16]
+  removed_any = False
+  for candidate_root, candidate_custom, is_recorded in candidates:
+    try:
+      if is_recorded:
+        _validate_recorded_dispatch_root_value(
+            candidate_root, f"{candidate_root!r}"
+        )
+      if not _verify_private_dir_no_create(
+          candidate_root, reject_mode_mask=0o002 if candidate_custom else 0o022
+      ):
+        continue
+      target = os.path.join(candidate_root, digest)
+      if not _verify_private_dir_no_create(target):
+        continue
+    except cel_lite.EngineError as e:
+      if is_recorded:
+        notifications.safe_print(
+            "⚠️ Skipping untrusted recorded dispatch root"
+            f" {candidate_root!r}: {e}",
+            file=sys.stderr,
+        )
+        continue
+      raise
+    _retry_on_windows_sharing(shutil.rmtree, target)
+    removed_any = True
+  if not os.path.islink(norm_sd) and os.path.isdir(norm_sd):
+    marker = os.path.join(norm_sd, _DISPATCH_ROOT_MARKER)
+    try:
+      if not os.path.islink(marker) and os.path.isfile(marker):
+        os.unlink(marker)
+    except OSError:
+      pass
+  return removed_any
 
 
 def next_dispatch_id(passport: Any) -> str:
@@ -586,10 +729,12 @@ def validate_inline_context_files(
       ) from e
 
 
-def _atomic_write_text(path: str, content: str) -> None:
+def _atomic_write_text(
+    path: str, content: str, *, enforce_private_parent: bool = True
+) -> None:
   """Atomically writes UTF-8 text to `path` with mode 0600."""
   parent = os.path.dirname(os.path.abspath(path))
-  _ensure_private_dir(parent)
+  _ensure_private_dir(parent, enforce_private_existing=enforce_private_parent)
   fd, tmp_path = tempfile.mkstemp(
       dir=parent, prefix=".tmp_lightflow_", suffix=".tmp"
   )
@@ -1464,10 +1609,13 @@ def _format_handoff_instructions(
         if req.inherit_context
         else "fresh isolated subagent -- do NOT pass unrelated main chat"
     )
+    indented_prompt = prompt_preview.replace("\r\n", "\n").replace(
+        "\n", "\n    "
+    )
     lines.extend([
         host_header,
         f"  Spawn an isolated subagent ({ctx_note}).",
-        f"  Prompt: {prompt_preview}",
+        f"  Prompt: {indented_prompt}",
         f"  Output Schema: {json.dumps(req.json_schema)}",
     ])
     if req.toolset == "NONE" and req.context_files:

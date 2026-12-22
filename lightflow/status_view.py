@@ -659,16 +659,30 @@ class StatusViewMixin:
     passport, running = pm.read_snapshot()
     if not passport:
       if running:
-        raise LightflowRunningError(
+        init_msg = (
             f"Lightflow '{log_id}' is currently initializing in another"
             " process; check 'status' again shortly."
         )
+        self._last_json_result = {
+            "lightflow": None,
+            "log_id": pm.workflow_id,
+            "state_dir": norm_state_dir,
+            "state": "RUNNING",
+            "error": init_msg,
+        }
+        raise LightflowRunningError(init_msg)
       state_root = os.path.dirname(pm.resolved_path)
       where = (
           f"under {state_root}"
           if os.path.isdir(state_root)
           else f"under {state_root} (that directory does not exist)"
       )
+      self._last_json_result = {
+          "lightflow": None,
+          "log_id": pm.workflow_id,
+          "state_dir": norm_state_dir,
+          "state": "NOT_FOUND",
+      }
       if norm_state_dir:
         raise LightflowStateNotFoundError(
             f"No execution state found for log ID '{log_id}' {where}."
@@ -871,11 +885,15 @@ class StatusViewMixin:
       json_schema = action.json_schema if action else ""
       print(f"\nPaused at operator action '{stage_name}':")
       if stamp.instructions:
-        shown_instr = engine.redact_text_multi(
-            stamp.instructions,
-            (payload_dict,),
-            secret_keys,
-            extra_secret_values=static_secrets,
+        shown_instr = (
+            engine.redact_text_multi(
+                stamp.instructions,
+                (payload_dict,),
+                secret_keys,
+                extra_secret_values=static_secrets,
+            )
+            .replace("\r\n", "\n")
+            .replace("\n", "\n    ")
         )
         print(f"  Instructions: {shown_instr}")
       if json_schema:
@@ -899,22 +917,30 @@ class StatusViewMixin:
       stamp = latest[stage_name]
       print(f"\nQueued for repair at subagent stage '{stage_name}':")
       if stamp.instructions:
-        shown_instr = engine.redact_text_multi(
-            stamp.instructions,
-            (payload_dict,),
-            secret_keys,
-            extra_secret_values=static_secrets,
+        shown_instr = (
+            engine.redact_text_multi(
+                stamp.instructions,
+                (payload_dict,),
+                secret_keys,
+                extra_secret_values=static_secrets,
+            )
+            .replace("\r\n", "\n")
+            .replace("\n", "\n    ")
         )
         print(f"  Repair Feedback: {shown_instr}")
 
     for stage_name in waiting:
       stamp = latest[stage_name]
       if stamp.instructions:
-        shown_instr = engine.redact_text_multi(
-            stamp.instructions,
-            (payload_dict,),
-            secret_keys,
-            extra_secret_values=static_secrets,
+        shown_instr = (
+            engine.redact_text_multi(
+                stamp.instructions,
+                (payload_dict,),
+                secret_keys,
+                extra_secret_values=static_secrets,
+            )
+            .replace("\r\n", "\n")
+            .replace("\n", "\n    ")
         )
         print(f"\nWaiting on polling stage '{stage_name}':")
         print(f"  Instructions: {shown_instr}")
@@ -924,11 +950,15 @@ class StatusViewMixin:
         if effective[stage_name] == "PENDING":
           stamp = latest[stage_name]
           if stamp.instructions:
-            shown_instr = engine.redact_text_multi(
-                stamp.instructions,
-                (payload_dict,),
-                secret_keys,
-                extra_secret_values=static_secrets,
+            shown_instr = (
+                engine.redact_text_multi(
+                    stamp.instructions,
+                    (payload_dict,),
+                    secret_keys,
+                    extra_secret_values=static_secrets,
+                )
+                .replace("\r\n", "\n")
+                .replace("\n", "\n    ")
             )
             print(f"\nPolling stage '{stage_name}' (in progress):")
             print(f"  Instructions: {shown_instr}")

@@ -20,6 +20,7 @@ from collections.abc import Callable
 import copy
 import json
 import os
+import sys
 from typing import Any, Optional
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
@@ -437,8 +438,13 @@ class LightflowRunnerCLI(
         previous = pm.load_passport()
         if previous is not None:
           print(_describe_discarded_state(pm.workflow_id, previous))
+        recorded_dispatch_root = subagent_dispatch.read_recorded_dispatch_root(
+            pm.resolved_path
+        )
         pm.delete_state(remove_lock=False)
-        subagent_dispatch.cleanup_dispatch_dir(pm.resolved_path)
+        subagent_dispatch.cleanup_dispatch_dir(
+            pm.resolved_path, recorded_root=recorded_dispatch_root
+        )
 
       # 4. Check for existing runs
       passport = pm.load_passport()
@@ -739,7 +745,7 @@ class LightflowRunnerCLI(
       state_dir: Optional[str] = None,
       workflow: Optional[str] = None,
   ) -> str:
-    """Generates an interactive Generative UI HTML visualizer for the lightflow.
+    """Generates a standalone interactive HTML5 visualizer for the lightflow.
 
     Args:
       lightflow: Path to the lightflow manifest file.
@@ -776,6 +782,12 @@ class LightflowRunnerCLI(
             engine.resolve_lightflow_path,
         )
       elif not resolved_lightflow:
+        self._last_json_result = {
+            "lightflow": None,
+            "log_id": pm.workflow_id,
+            "state_dir": norm_state_dir,
+            "state": "NOT_FOUND",
+        }
         raise LightflowStateNotFoundError(
             f"No workflow state found for log ID '{log_id}' in"
             f" {os.path.dirname(pm.resolved_path)} (cannot infer --lightflow)."
@@ -793,8 +805,26 @@ class LightflowRunnerCLI(
           resolved_lightflow, engine.resolve_lightflow_path
       )
     workflow_proto = engine.load_lightflow(workflow_path)
+    loop_compat_warning: Optional[str] = None
     if passport_proto is not None:
       _check_same_lightflow(passport_proto, workflow_proto.name, log_id or "")
+      viz_runner = engine.LightflowEngine(
+          workflow_proto,
+          lightflow_path=workflow_path,
+          log_id=log_id or "",
+      )
+      try:
+        viz_runner.compile()
+      except Exception:  # pylint: disable=broad-exception-caught
+        pass
+      else:
+        try:
+          engine.check_loop_manifest_compatibility(
+              viz_runner.loop_metadata, passport_proto
+          )
+        except engine.EngineError as oe:
+          loop_compat_warning = str(oe)
+          engine.safe_print(f"⚠️ {loop_compat_warning}", file=sys.stderr)
 
     html_content = visualizer.generate_visualizer_html(
         lightflow=workflow_proto,
@@ -809,16 +839,19 @@ class LightflowRunnerCLI(
       os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
       with open(out_path, "w", encoding="utf-8") as f:
         f.write(html_content)
-      self._last_json_result = {
+      result_doc: dict[str, Any] = {
           "lightflow": workflow_proto.name,
           "log_id": log_id or None,
           "state_dir": norm_state_dir,
           "state": "OK",
           "output_path": out_path,
       }
+      if loop_compat_warning:
+        result_doc["warning"] = loop_compat_warning
+      self._last_json_result = result_doc
       return out_path
 
-    self._last_json_result = {
+    result_doc = {
         "lightflow": workflow_proto.name,
         "log_id": log_id or None,
         "state_dir": norm_state_dir,
@@ -826,6 +859,9 @@ class LightflowRunnerCLI(
         "output_path": None,
         "html": html_content,
     }
+    if loop_compat_warning:
+      result_doc["warning"] = loop_compat_warning
+    self._last_json_result = result_doc
     return html_content
 
   def _execute_engine_loop(
@@ -1344,9 +1380,12 @@ class LightflowRunnerCLI(
         existed_state = os.path.exists(pm.resolved_path) or os.path.islink(
             pm.resolved_path
         )
+        recorded_dispatch_root = subagent_dispatch.read_recorded_dispatch_root(
+            pm.resolved_path
+        )
         pm.delete_state(remove_lock=False)
         removed_dispatch = subagent_dispatch.cleanup_dispatch_dir(
-            pm.resolved_path
+            pm.resolved_path, recorded_root=recorded_dispatch_root
         )
       cleanup_result = {
           "log_id": log_id,

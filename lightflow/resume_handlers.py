@@ -340,10 +340,11 @@ def _validate_operator_approval_payload(
         stage_outputs=(input_dict,),
         extra_secret_values=extra_secret_values,
     )
+    sep = "\n" if "\n" in detail else " "
     raise ValueError(
         "Operator action resume payload failed JSON schema"
-        f" validation: {detail} (gate remains {gate_state}; fix --payload and"
-        " retry)."
+        f" validation: {detail}{sep}(gate remains {gate_state}; fix --payload"
+        " and retry)."
     ) from (None if (detail != str(e) or secret_keys) else e)
   return input_dict
 
@@ -607,6 +608,12 @@ class ResumeHandlersMixin:
             if os.path.isdir(state_root)
             else f"under {state_root} (that directory does not exist)"
         )
+        self._last_json_result = {
+            "lightflow": None,
+            "log_id": pm.workflow_id,
+            "state_dir": norm_state_dir,
+            "state": "NOT_FOUND",
+        }
         if norm_state_dir:
           raise LightflowStateNotFoundError(
               f"No execution state found for log ID '{log_id}' {where}."
@@ -986,7 +993,20 @@ class ResumeHandlersMixin:
             r_path = subagent_dispatch.result_path_for_stage(
                 d_dir, did, disp_stage
             )
-            path_hint = f" Expected receipt: {r_path}."
+            earlier_paths = [
+                subagent_dispatch.result_path_for_stage(
+                    d_dir, h_did, disp_stage
+                )
+                for h_did in seen_dids
+                if h_did != did
+            ]
+            if earlier_paths:
+              path_hint = (
+                  f" Expected receipt: {r_path} (earlier in-flight batch"
+                  f" receipt(s) also accepted: {', '.join(earlier_paths)})."
+              )
+            else:
+              path_hint = f" Expected receipt: {r_path}."
           if disp_stage == stage:
             raise ValueError(
                 f"Cannot '--redispatch' subagent stage '{stage}': it is still"
@@ -1169,12 +1189,33 @@ class ResumeHandlersMixin:
       d_dir = subagent_dispatch.dispatch_dir_for_run(
           ctx.pm.resolved_path, create_root=False
       )
+      seen_dids: list[str] = []
+      for hist in reversed(list(ctx.passport.stamps)):
+        if hist.stage_name != stage:
+          continue
+        if not engine.is_subagent_dispatch_stamp(hist):
+          break
+        h_did = getattr(hist, "dispatch_id", "") or ""
+        if h_did and h_did not in seen_dids:
+          seen_dids.append(h_did)
       path_hint = ""
       if did:
         b_dir = subagent_dispatch.batch_dir_for_dispatch(d_dir, did)
         r_path = subagent_dispatch.result_path_for_stage(d_dir, did, stage)
         s_path = os.path.join(b_dir, f"run_{did}.py")
-        path_hint = f" Expected receipt: {r_path} (runner script: {s_path})."
+        earlier_paths = [
+            subagent_dispatch.result_path_for_stage(d_dir, h_did, stage)
+            for h_did in seen_dids
+            if h_did != did
+        ]
+        if earlier_paths:
+          path_hint = (
+              f" Expected receipt: {r_path} (runner script: {s_path}; earlier"
+              " in-flight batch receipt(s) also accepted:"
+              f" {', '.join(earlier_paths)})."
+          )
+        else:
+          path_hint = f" Expected receipt: {r_path} (runner script: {s_path})."
       raise ValueError(
           f"Subagent stage '{stage}' is awaiting a result.{path_hint}"
           f" Write result_{stage}.json and run 'resume', or pass"
@@ -1273,10 +1314,11 @@ class ResumeHandlersMixin:
             extra_secret_values=runner._static_secret_values,
         )
         stage_state = "FAILED" if is_failed_subagent else "DISPATCHED"
+        sep = "\n" if "\n" in redacted_err else " "
         raise ValueError(
             f"Subagent action stage '{stage}' payload failed post_condition:"
-            f" {redacted_err} (stage remains {stage_state}; fix --payload and"
-            " retry)."
+            f" {redacted_err}{sep}(stage remains {stage_state}; fix --payload"
+            " and retry)."
         ) from (
             None
             if (redacted_err != str(e) or ctx.workflow_proto.secret_keys)

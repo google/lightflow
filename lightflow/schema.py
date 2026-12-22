@@ -116,9 +116,14 @@ def _parse_str_list(raw: Any, context: str) -> list[str]:
     items: list[str] = []
     for idx, item in enumerate(raw):
       if not isinstance(item, str):
+        hint = (
+            ' (quote YAML strings containing ": ")'
+            if isinstance(item, dict)
+            else ""
+        )
         raise ValueError(
             f"{context}[{idx}] must be a string, got"
-            f" {type(item).__name__} ({item!r})."
+            f" {type(item).__name__} ({item!r}){hint}."
         )
       items.append(item)
     return items

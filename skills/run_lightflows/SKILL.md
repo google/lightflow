@@ -37,8 +37,9 @@ lightflow dry_run --lightflow=<dir_or_manifest> [--state_dir=<dir>] [--payload='
 lightflow resume --log_id=<id> --stage=<gate_stage> --resolution=APPROVE [--payload='{...}' | --payload=@file.json] [--max_concurrency=<1..64>]
 lightflow resume --log_id=<id> --stage=<gate_stage> --resolution=REJECT --comment="..."   # runs rollback_action; dependents are blocked
 
-# Submit a dispatched (or failed) subagent_action stage manually (advances automatically), report failure, re-dispatch a failed receipt in one step, or run bare `resume` after receipts are written
+# Submit a dispatched (or failed) subagent_action stage manually (advances automatically), ingest its on-disk receipt (`--stage=<name>` without `--payload`), report failure, re-dispatch a failed receipt in one step, or run bare `resume` after receipts are written
 lightflow resume --log_id=<id> --stage=<subagent_stage> --payload=@result.json   # preferred when JSON contains quotes; --payload='{...}' also works
+lightflow resume --log_id=<id> --stage=<subagent_stage>                         # ingests ready on-disk receipt(s) and continues
 lightflow resume --log_id=<id> --stage=<subagent_stage> --status=FAILED --error='reason'
 lightflow resume --log_id=<id> --stage=<subagent_stage> --redispatch             # ingests ready receipts (preserving siblings) and re-dispatches in one call
 
@@ -80,7 +81,11 @@ lightflow cleanup --log_id=<id> [--state_dir=<dir>]    # deletes saved state and
     tamper, failed/skipped rollback, or exhausted `max_repairs`). Pass
     `--state_dir=<dir>` on stateful verbs (`start`, `resume`, `status`, `list`,
     `cleanup`, `dry_run`, `visualize`) instead of `LIGHTFLOW_STATE_DIR` to embed
-    the state path directly in printed resume commands. See
+    the state path directly in printed resume commands. Custom
+    `LIGHTFLOW_DISPATCH_DIR` roots are remembered per run in
+    `<state_dir>/.dispatch_root`, so subsequent `status`, `resume`, and
+    `cleanup` calls find receipts even when `LIGHTFLOW_DISPATCH_DIR` is unset.
+    See
     [docs/reference.md](https://github.com/google/lightflow/blob/main/docs/reference.md)
     for details.
 -   **`2` SUSPENDED at an `operator_action`**: follow the printed

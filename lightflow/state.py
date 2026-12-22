@@ -517,7 +517,7 @@ def build_run_json_result(
     st = latest.get(s_name)
     raw_msg = getattr(st, "message", "") if st is not None else ""
     if raw_msg:
-      failed_reasons[s_name] = engine.summarise(_redact_str(raw_msg))
+      failed_reasons[s_name] = " ".join(_redact_str(raw_msg).split())
 
   result: dict[str, Any] = {
       "lightflow": lightflow_name or None,
@@ -673,14 +673,21 @@ _LOCK_RETRY_SECONDS = 0.25
 _LOCK_RETRY_INTERVAL_SECONDS = 0.025
 
 
-def _ensure_utf8_stdio() -> None:
-  """Reconfigures stdout and stderr to UTF-8 on non-UTF-8 console encodings (e.g.
-
-  Windows cp1252).
-  """
+def _ensure_utf8_stdio(*, include_strict_utf8: bool = False) -> None:
+  """Reconfigures stdout and stderr to UTF-8 with replacement error handling."""
   for stream in (sys.stdout, sys.stderr):
     enc = getattr(stream, "encoding", None)
-    if isinstance(enc, str) and enc.lower().replace("-", "") != "utf8":
+    errs = getattr(stream, "errors", None)
+    needs_utf8 = (
+        isinstance(enc, str)
+        and enc.lower().replace("-", "").replace("_", "") != "utf8"
+    )
+    needs_replace = (
+        include_strict_utf8
+        and isinstance(errs, str)
+        and errs in ("strict", "surrogateescape")
+    )
+    if needs_utf8 or needs_replace:
       reconfigure = getattr(stream, "reconfigure", None)
       if callable(reconfigure):
         try:
@@ -1243,8 +1250,11 @@ class PassportManager:
         unexpected = [
             entry
             for entry in os.listdir(self.resolved_path)
-            if entry != "passport.json"
+            if entry not in ("passport.json", ".dispatch_root")
             and not entry.startswith("passport.json.tmp-")
+            and not (
+                entry.startswith(".tmp_lightflow_") and entry.endswith(".tmp")
+            )
         ]
         if unexpected:
           raise ValueError(

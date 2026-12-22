@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -55,9 +56,24 @@ _NOTIFICATION_HANDLERS: list[Callable[[str, str], None]] = []
 
 
 def safe_print(*args: Any, **kwargs: Any) -> None:
-  """Thread-safe `print` preventing interleaved lines under concurrency."""
+  """Thread-safe `print` preventing interleaved lines and encoding crashes."""
+  sep = " " if kwargs.get("sep") is None else kwargs["sep"]
+  end = "\n" if kwargs.get("end") is None else kwargs["end"]
+  target = sys.stdout if kwargs.get("file") is None else kwargs["file"]
+  if target is None:
+    return
+  flush = bool(kwargs.get("flush", False))
+  text = sep.join(str(a) for a in args) + end
   with _PRINT_LOCK:
-    print(*args, **kwargs)
+    try:
+      target.write(text)
+    except UnicodeEncodeError:
+      enc = getattr(target, "encoding", None) or "utf-8"
+      target.write(
+          text.encode(enc, errors="replace").decode(enc, errors="replace")
+      )
+    if flush:
+      target.flush()
 
 
 def register_notification_handler(

@@ -346,6 +346,7 @@ class ActionExecutorMixin:
   _static_secret_values: tuple[str, ...] = ()
   allowed_import_prefixes: Optional[tuple[str, ...]] = None
   last_dry_run_error: str = ""
+  last_dry_run_invalid_return: bool = False
 
   def _redact(self, text: str, payload_dict: dict[str, Any]) -> str:
     """Scrubs values held under `secret_keys` from `text`."""
@@ -809,6 +810,7 @@ class ActionExecutorMixin:
     """Simulates a PythonAction if its callable explicitly accepts `dry_run`."""
     del stage_name
     self.last_dry_run_error = ""
+    self.last_dry_run_invalid_return = False
     if not self.action_accepts_dry_run(action.action_id):
       return None
     try:
@@ -832,30 +834,45 @@ class ActionExecutorMixin:
           if isinstance(res, tuple) and len(res) == 2
           else f"[DRY RUN] Action '{action.action_id}' simulated."
       )
-      if isinstance(payload_res, dict):
-        if "dry_run" not in payload_dict and "dry_run" in payload_res:
-          if isinstance(payload_res, payload_lib.TrackedPayload):
-            payload_res.pop("dry_run", None)
-          else:
-            payload_res = {
-                k: v for k, v in payload_res.items() if k != "dry_run"
-            }
-        elif (
-            "dry_run" in payload_dict
-            and isinstance(payload_res, payload_lib.TrackedPayload)
-            and "dry_run" not in payload_res.touched_keys
-        ):
-          dict.__setitem__(payload_res, "dry_run", payload_dict["dry_run"])
-        return (
-            payload_lib.extract_effective_output(payload_res, payload_dict),
-            message_res,
+      if not isinstance(payload_res, dict):
+        self.last_dry_run_error = (
+            f"Action '{action.action_id}' execution returned an invalid payload"
+            f" type. Expected dict, got {type(payload_res).__name__}."
         )
+        self.last_dry_run_invalid_return = True
+        return None
+      if "dry_run" not in payload_dict and "dry_run" in payload_res:
+        if isinstance(payload_res, payload_lib.TrackedPayload):
+          payload_res.pop("dry_run", None)
+        else:
+          payload_res = {k: v for k, v in payload_res.items() if k != "dry_run"}
+      elif (
+          "dry_run" in payload_dict
+          and isinstance(payload_res, payload_lib.TrackedPayload)
+          and "dry_run" not in payload_res.touched_keys
+      ):
+        dict.__setitem__(payload_res, "dry_run", payload_dict["dry_run"])
+      effective_output = payload_lib.extract_effective_output(
+          payload_res, payload_dict
+      )
+      try:
+        payload_lib.validate_payload_serializable(effective_output)
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        shown_err = self._redact(
+            str(e), {"_in": payload_dict, "_out": payload_res}
+        )
+        self.last_dry_run_error = (
+            f"Action '{action.action_id}' returned a non-serializable payload:"
+            f" {shown_err}"
+        )
+        self.last_dry_run_invalid_return = True
+        return None
+      return effective_output, message_res
     except Exception as e:  # pylint: disable=broad-exception-caught
       self.last_dry_run_error = self._redact(
           f"{type(e).__name__}: {e}", payload_dict
       )
       return None
-    return None
 
   def _execute_action_with_timeout(
       self,

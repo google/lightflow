@@ -440,7 +440,7 @@ def _dispatch_argv(wrapper: CliWrapper, argv: list[str]) -> None:
 
 def run_cli(argv: Optional[Sequence[str]] = None) -> None:
   """Runs the Lightflow CLI."""
-  lib.state_lib._ensure_utf8_stdio()  # pylint: disable=protected-access
+  lib.state_lib._ensure_utf8_stdio(include_strict_utf8=True)  # pylint: disable=protected-access
   interrupted = False
   cli_argv = list(sys.argv[1:] if argv is None else argv)
   try:

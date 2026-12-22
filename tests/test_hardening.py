@@ -2663,6 +2663,174 @@ stages:
         engine.check_loop_manifest_compatibility,
     )
 
+  def test_pre_v1_polish_surrogate_stdout_and_dispatch_root_security(self):
+    # 1. Lone UTF-16 surrogates, multi-arg prints, and unencodable sep/end
+    #    survive strict UTF-8 and ASCII streams without duplicating prefixes;
+    #    _ensure_utf8_stdio leaves POSIX UTF-8 streams untouched by default
+    #    (library mode) and reconfigures strict + surrogateescape in CLI mode.
+    raw_bytes = io.BytesIO()
+    strict_stream = io.TextIOWrapper(
+        raw_bytes, encoding="utf-8", errors="strict"
+    )
+    engine.safe_print(
+        "prefix:", "surrogate \ud800 ok", file=strict_stream, flush=True
+    )
+    rendered_utf8 = raw_bytes.getvalue().decode("utf-8")
+    self.assertEqual(rendered_utf8.count("prefix:"), 1)
+    self.assertIn("surrogate", rendered_utf8)
+    self.assertIn("ok", rendered_utf8)
+
+    ascii_bytes = io.BytesIO()
+    ascii_stream = io.TextIOWrapper(
+        ascii_bytes, encoding="ascii", errors="strict"
+    )
+    engine.safe_print(
+        "⚠️ a", "b", sep="—", end="✅\n", file=ascii_stream, flush=True
+    )
+    rendered_ascii = ascii_bytes.getvalue().decode("ascii")
+    self.assertIn("a", rendered_ascii)
+    self.assertIn("b", rendered_ascii)
+
+    reconf_calls: list[tuple[str, str]] = []
+
+    class _FakeStream:
+
+      def __init__(self, encoding: str, errors: str) -> None:
+        self.encoding = encoding
+        self.errors = errors
+
+      def reconfigure(self, *, encoding: str, errors: str) -> None:
+        reconf_calls.append((encoding, errors))
+
+    with (
+        mock.patch.object(sys, "stdout", _FakeStream("utf-8", "strict")),
+        mock.patch.object(sys, "stderr", _FakeStream("cp1252", "strict")),
+    ):
+      state_lib._ensure_utf8_stdio()
+    self.assertEqual(reconf_calls, [("utf-8", "replace")])
+    reconf_calls.clear()
+    with (
+        mock.patch.object(sys, "stdout", _FakeStream("utf-8", "strict")),
+        mock.patch.object(
+            sys, "stderr", _FakeStream("utf-8", "surrogateescape")
+        ),
+    ):
+      state_lib._ensure_utf8_stdio(include_strict_utf8=True)
+    self.assertEqual(reconf_calls, [("utf-8", "replace"), ("utf-8", "replace")])
+
+    # 2. Corrupt/relative/null-byte/multiline/symlink/world-writable
+    #    .dispatch_root markers fail closed on reads, untrusted recorded roots
+    #    warn & skip during cleanup, and symlinked state_dir never unlinks
+    #    target marker.
+    bad_sd = os.path.join(self.temp_dir, "bad_marker_state")
+    os.makedirs(bad_sd, mode=0o700)
+    marker = os.path.join(bad_sd, ".dispatch_root")
+    for content, pattern in (
+        ("relative/path\n", "expected an absolute path"),
+        ("/tmp/a\x00b\n", "control characters"),
+        ("/tmp/a\n/tmp/b\n", "control characters"),
+    ):
+      with open(marker, "w", encoding="utf-8") as f:
+        f.write(content)
+      with mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": ""}):
+        with self.assertRaisesRegex(engine.EngineError, pattern):
+          engine.subagent_dispatch.dispatch_dir_for_run(
+              bad_sd, create_root=False
+          )
+
+    if os.name == "posix":
+      # World-writable .dispatch_root marker rejected.
+      with open(marker, "w", encoding="utf-8") as f:
+        f.write(os.path.join(self.temp_dir, "ok_root") + "\n")
+      os.chmod(marker, 0o666)
+      try:
+        with mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": ""}):
+          with self.assertRaisesRegex(
+              engine.EngineError, "group/world-writable"
+          ):
+            engine.subagent_dispatch.dispatch_dir_for_run(
+                bad_sd, create_root=False
+            )
+      finally:
+        os.chmod(marker, 0o600)
+
+      # Untrusted (0o777) recorded root warns & skips during cleanup.
+      unsafe_root = os.path.join(self.temp_dir, "unsafe_recorded_root")
+      os.makedirs(unsafe_root, mode=0o700)
+      os.chmod(unsafe_root, 0o777)
+      try:
+        warn_err = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": ""}),
+            contextlib.redirect_stderr(warn_err),
+        ):
+          engine.subagent_dispatch.cleanup_dispatch_dir(
+              bad_sd, recorded_root=unsafe_root
+          )
+        self.assertIn(
+            "Skipping untrusted recorded dispatch root", warn_err.getvalue()
+        )
+      finally:
+        os.chmod(unsafe_root, 0o700)
+
+      target_dir = os.path.join(self.temp_dir, "sym_target")
+      os.makedirs(target_dir, mode=0o700)
+      target_marker = os.path.join(target_dir, ".dispatch_root")
+      with open(target_marker, "w", encoding="utf-8") as f:
+        f.write(os.path.join(self.temp_dir, "unused_root") + "\n")
+      sym_sd = os.path.join(self.temp_dir, "sym_state")
+      os.symlink(target_dir, sym_sd)
+      with mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": ""}):
+        engine.subagent_dispatch.cleanup_dispatch_dir(sym_sd)
+      self.assertTrue(os.path.isfile(target_marker))
+
+    # 3. Template runtime errors reuse canonical unparse_cel (preserving
+    #    operator precedence, unary minus, ternary, and CEL booleans).
+    tpl = (
+        "A" * 100
+        + "\nMissing: ${!payload.ok && payload.no_such_key}\n"
+        + "B" * 100
+    )
+    with self.assertRaises(engine.MissingFieldError) as cm:
+      engine.evaluate_cel(engine.template_to_cel(tpl), {}, strict=True)
+    self.assertIn(
+        "(in expression '!payload.ok && payload.no_such_key')",
+        str(cm.exception),
+    )
+    self.assertNotIn("A" * 20, str(cm.exception))
+    with self.assertRaises(engine.MissingFieldError) as prec_cm:
+      engine.evaluate_cel(
+          engine.template_to_cel("Res=${(payload.a + payload.b) * 2}"),
+          {"a": 1},
+          strict=True,
+      )
+    self.assertIn(
+        "(in expression '(payload.a + payload.b) * 2')",
+        str(prec_cm.exception),
+    )
+    with self.assertRaises(engine.MissingFieldError) as unary_cm:
+      engine.evaluate_cel(
+          engine.template_to_cel("Res=${-(!payload.ok ? 1 : payload.missing)}"),
+          {"ok": True},
+          strict=True,
+      )
+    self.assertNotIn("~", str(unary_cm.exception))
+    self.assertNotIn(" if ", str(unary_cm.exception))
+    self.assertIn("payload.missing", str(unary_cm.exception))
+    with self.assertRaises(engine.MissingFieldError) as single_cm:
+      engine.evaluate_cel(
+          engine.template_to_cel("${payload.single_only}"), {}, strict=True
+      )
+    self.assertIn(
+        "(in expression 'payload.single_only')", str(single_cm.exception)
+    )
+    with self.assertRaises(engine.EngineError) as cap_cm:
+      engine.evaluate_cel(
+          engine.template_to_cel("Lead ${'z' * 500000} tail"), {}, strict=True
+      )
+    self.assertNotIn("Lead", str(cap_cm.exception))
+    self.assertIn("'z' * 500000", str(cap_cm.exception))
+
 
 if __name__ == "__main__":
   unittest.main()

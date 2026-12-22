@@ -254,20 +254,54 @@ def generate_status_mermaid(
       rule_label = "ALL_DONE"
     elif stage.trigger_rule == schema.TriggerRule.NONE_FAILED:
       rule_label = "NONE_FAILED"
+    display_cond = stage.run_if
+    compact_loop_info: Optional[tuple[str, int]] = None
+    if stage.run_if and loop_metadata is not None and loop_metadata.has_loops:
+      guard_info = loop_metadata.until_guard_for_stage(stage.name)
+      if guard_info is not None:
+        g_spec = loop_metadata.get_collector(guard_info[0])
+        if g_spec is not None:
+          cont_guard = _loop_cont_guard_expr(g_spec, guard_info[1])
+          inner_cond = _extract_conjoined_inner_run_if(
+              stage.run_if, g_spec, guard_info[1]
+          )
+          if stage.run_if == cont_guard or inner_cond is not None:
+            short_until = f"!({g_spec.raw_until})"
+            display_cond = (
+                f"{short_until} && ({inner_cond})"
+                if inner_cond
+                else short_until
+            )
+            cur_info = loop_metadata.stage_to_loop.get(stage.name)
+            if cur_info is not None:
+              compact_loop_info = (cur_info[0], cur_info[1])
     for parent in stage.run_after:
       parent_id = node_ids.get(parent, re.sub(r"[^a-zA-Z0-9_]", "_", parent))
-      if stage.run_if:
+      edge_rule = rule_label
+      if (
+          compact_loop_info is not None
+          and edge_rule == "NONE_FAILED"
+          and loop_metadata is not None
+      ):
+        parent_info = loop_metadata.stage_to_loop.get(parent)
+        if (
+            parent_info is not None
+            and parent_info[0] == compact_loop_info[0]
+            and parent_info[1] < compact_loop_info[1]
+        ):
+          edge_rule = ""
+      if display_cond:
         sanitized_cond = html.escape(
-            re.sub(r"[\r\n]+", " ", _redact_m(stage.run_if)), quote=False
+            re.sub(r"[\r\n]+", " ", _redact_m(display_cond)), quote=False
         ).replace('"', "'")
         label = (
-            f"{rule_label} | if: {sanitized_cond}"
-            if rule_label
+            f"{edge_rule} | if: {sanitized_cond}"
+            if edge_rule
             else f"if: {sanitized_cond}"
         )
         lines.append(f'  {parent_id} -. "{label}" .-> {node_id}')
-      elif rule_label:
-        lines.append(f'  {parent_id} -. "{rule_label}" .-> {node_id}')
+      elif edge_rule:
+        lines.append(f'  {parent_id} -. "{edge_rule}" .-> {node_id}')
       else:
         lines.append(f"  {parent_id} --> {node_id}")
 
@@ -1260,6 +1294,17 @@ class _DryRunContext:
                 " expression reads"
             )
       else:
+        raw_invalid = getattr(self.runner, "last_dry_run_invalid_return", False)
+        if isinstance(raw_invalid, bool) and raw_invalid:
+          raw_err = getattr(self.runner, "last_dry_run_error", "")
+          sim_err = self.redact(raw_err if isinstance(raw_err, str) else "")
+          print("    Dry-Run Output: [INVALID RETURN]")
+          self.record_would_fail(
+              stage_name,
+              f"At runtime this stage would FAIL ({sim_err}).",
+              mark_unsimulated=True,
+          )
+          return False
         self.unsimulated_stages.add(stage_name)
         sim_err = getattr(self.runner, "last_dry_run_error", "")
         if sim_err:
@@ -1324,7 +1369,9 @@ class _DryRunContext:
         )
         self.deferred_stages.add(stage_name)
       else:
-        shown_wait = self.redact(str(wait_res.value))
+        shown_wait = _indent_multiline(
+            self.redact(str(wait_res.value)), "      "
+        )
         print(f"    Waiting Instructions: {shown_wait}")
     if poll_failed:
       self.record_would_fail(stage_name)
@@ -1361,7 +1408,9 @@ class _DryRunContext:
       instr_failed = True
     else:
       print("  Action: [SUSPEND] waits at operator_action")
-      shown_instr = self.redact(str(instr_res.value))
+      shown_instr = _indent_multiline(
+          self.redact(str(instr_res.value)), "      "
+      )
       print(f"    Instructions: {shown_instr}")
     if instr_failed:
       self.record_would_fail(stage_name, mark_unsimulated=True)
@@ -1895,7 +1944,7 @@ class _DryRunContext:
       subagent_failed = True
     else:
       print("  Action: [SUBAGENT] dispatches isolated subagent")
-      shown_prompt = self.redact(prompt_res.value)
+      shown_prompt = _indent_multiline(self.redact(prompt_res.value), "      ")
       print(f"    Prompt: {shown_prompt}")
     toolset = engine.effective_subagent_toolset(subagent_action)
     workspace = engine.effective_subagent_workspace(subagent_action)
@@ -2337,12 +2386,16 @@ class _DryRunContext:
     return dry_fail
 
 
-def _extract_conjoined_inner_run_if(
-    run_if: str,
+def _indent_multiline(text: str, prefix: str) -> str:
+  """Indents continuation lines of multi-line text under a printed field."""
+  return text.replace("\r\n", "\n").replace("\n", f"\n{prefix}")
+
+
+def _loop_cont_guard_expr(
     spec: engine.LoopCollectorSpec,
     prev_iter: int,
-) -> Optional[str]:
-  """Extracts a conjoined inner `run_if` after `C_i` on iteration 2+ stages."""
+) -> str:
+  """Builds the canonical loop continuation guard `C_i` for `prev_iter`."""
   prev_barriers = [
       spec.expanded_stage_name(prev_iter, b) for b in spec.barrier_stage_names
   ]
@@ -2352,7 +2405,16 @@ def _extract_conjoined_inner_run_if(
   no_fail = " && ".join(f"!failed({b!r})" for b in prev_barriers)
   any_ok = " || ".join(f"succeeded({s!r})" for s in prev_all)
   prev_until = spec.until_for_iteration(prev_iter)
-  cont_guard = f"({no_fail}) && ({any_ok}) && !({prev_until})"
+  return f"({no_fail}) && ({any_ok}) && !({prev_until})"
+
+
+def _extract_conjoined_inner_run_if(
+    run_if: str,
+    spec: engine.LoopCollectorSpec,
+    prev_iter: int,
+) -> Optional[str]:
+  """Extracts a conjoined inner `run_if` after `C_i` on iteration 2+ stages."""
+  cont_guard = _loop_cont_guard_expr(spec, prev_iter)
   prefix = f"({cont_guard}) && ("
   if run_if == cont_guard:
     return None

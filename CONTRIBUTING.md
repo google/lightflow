@@ -30,15 +30,18 @@ and the [Code of Conduct](./CODE_OF_CONDUCT.md) in this repository.
 
 | Module | Responsibility |
 | :--- | :--- |
-| `lightflow/schema.py` & `lightflow/parsers.py` | Pure-Python dataclass models (`Lightflow`, `Stage`, `Passport`, `Stamp`) and YAML/JSON/textproto loaders, including zero-dependency stdlib fallbacks when `PyYAML` or `jsonschema` are not installed. The dataclasses expose Protobuf-style compatibility methods (`HasField`, `CopyFrom`, `ClearField`) so the core engine and state modules remain portable across both pure-Python and Protocol Buffer environments. |
-| `lightflow/cel_lite.py` | Safe AST-based CEL-like expression parser and evaluator with memory/repetition bounds. |
-| `lightflow/compiler.py` | DAG topological sorting, action/stage validation, and compile-time `payload.outputs.<stage>` dependency checks (`CompilerMixin`). |
+| `lightflow/schema.py` & `lightflow/parsers.py` | Pure-Python dataclass models (`Lightflow`, `Stage`, `Passport`, `Stamp`, `RepeatUntilBlock`, `SubagentAction`) and YAML/JSON/textproto loaders, including zero-dependency stdlib fallbacks when `PyYAML` or `jsonschema` are not installed. |
+| `lightflow/cel_lite.py` | Safe AST-based CEL-like expression parser, `${...}` template compiler, and evaluator with memory/repetition bounds. |
+| `lightflow/expander.py` | Compile-time DAG desugaring for bounded `repeat_until` loops (`LoopMetadata`, `LoopCollectorSpec`, `loop.*` bindings, and compatibility checks). |
+| `lightflow/compiler.py` | DAG topological sorting, action/stage/schema validation, `secret_keys` isolation checks, and compile-time `payload.outputs.<stage>` dependency checks (`CompilerMixin`). |
 | `lightflow/executor.py` | Action import resolution, `LIGHTFLOW_ALLOWED_IMPORT_PREFIXES` sandboxing, `dry_run` simulation, timeout worker threads, and `rollback_action` execution (`ActionExecutorMixin`). |
-| `lightflow/payload.py` | Payload merging, per-stage output attribution (`payload.outputs.<stage>`), `secret_keys` redaction, and `passport.json` serialization. |
-| `lightflow/engine.py` | `LightflowEngine`: trigger-rule evaluation and single-stage execution (`python_action`, `operator_action`, `polling_policy`). |
-| `lightflow/state.py` & `lightflow/dry_run.py` | `PassportManager` (`flock`/`msvcrt` advisory locking, atomic writes), run state classification, subgraph re-arming helpers, and `dry_run` / Mermaid rendering. |
-| `lightflow/lib.py` & `lightflow/runner.py` | `LightflowRunnerCLI` (`start`, `resume`, `status`, `list`, `dry_run`, `visualize`, `cleanup`) and CLI argument dispatching. |
-| `lightflow/visualizer.py` & `visualizer.html` | Standalone zero-CDN HTML5 DAG and execution trace visualizer. |
+| `lightflow/payload.py` | `TrackedPayload` delta tracking, per-stage output attribution (`payload.outputs.<stage>`), `secret_keys` redaction, and `passport.json` serialization. |
+| `lightflow/integrity.py` | Program file digest auditing (`PROGRAM_CHANGED`) and `protected_paths` SHA-256 baseline snapshotting and tamper checks. |
+| `lightflow/engine.py`, `lightflow/polling.py`, `lightflow/parallel.py` & `lightflow/subagent_lifecycle.py` | `LightflowEngine`: trigger-rule evaluation, sequential/parallel execution (`max_concurrency`), `polling_policy` yields, and `subagent_action` dispatch, receipt commits, and `max_repairs`. |
+| `lightflow/subagent_dispatch.py` & `lightflow/subagent_runner_template.py` | Private `0700` dispatch bundle materialization (`dispatch_<id>.json` + SHA-256-pinned `run_<id>.py`), atomic receipt I/O, and `.dispatch_root` persistence. |
+| `lightflow/state.py`, `lightflow/dry_run.py` & `lightflow/notifications.py` | `PassportManager` (`flock`/`msvcrt` advisory locking, atomic writes), `--json` envelope builders, run state classification, subgraph re-arming, `dry_run`/Mermaid rendering, and notification hooks. |
+| `lightflow/lib.py`, `lightflow/resume_handlers.py`, `lightflow/status_view.py`, `lightflow/dispatch_handoff.py` & `lightflow/runner.py` | `LightflowRunnerCLI` (`start`, `resume`, `status`, `list`, `dry_run`, `render`, `visualize`, `cleanup`) and CLI argument dispatching. |
+| `lightflow/visualizer.py` & `visualizer.html` | Standalone zero-CDN HTML5 DAG, loop, and execution trace visualizer. |
 
 ## Contribution process
 

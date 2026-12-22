@@ -10680,6 +10680,311 @@ stages:
             {"work_dir": work_dir, "target_module": bad_mod}
         )
 
+  def test_pre_v1_polish_oss_parity(self):
+    cli_state = os.path.join(self.temp_dir, "oss_polish_state")
+    os.makedirs(cli_state, exist_ok=True)
+    custom_dispatch = os.path.join(self.temp_dir, "oss_polish_dispatch")
+    os.makedirs(custom_dispatch, exist_ok=True)
+
+    # 1. Custom LIGHTFLOW_DISPATCH_DIR persists in .dispatch_root across
+    #    status/resume/cleanup even when LIGHTFLOW_DISPATCH_DIR is unset.
+    m_sub = os.path.join(self.temp_dir, "polish_sub.yaml")
+    with open(m_sub, "w", encoding="utf-8") as f:
+      f.write(
+          "name: oss_polish_sub\n"
+          "strict_expressions: true\n"
+          "max_concurrency: 2\n"
+          "stages:\n"
+          "  - name: sub_a\n"
+          "    subagent_action:\n"
+          "      prompt_template: |\n"
+          "        First prompt line\n"
+          "        Second prompt line\n"
+          "      json_schema:\n"
+          "        type: object\n"
+          "        required: [ok]\n"
+          "        properties:\n"
+          "          ok:\n"
+          "            type: boolean\n"
+          "  - name: sub_b\n"
+          "    subagent_action:\n"
+          "      prompt: \"'Check b'\"\n"
+          "      json_schema:\n"
+          "        type: object\n"
+          "        required: [ok]\n"
+          "        properties:\n"
+          "          ok:\n"
+          "            type: boolean\n"
+      )
+    cli = lib.LightflowRunnerCLI()
+    with mock.patch.dict(
+        os.environ, {"LIGHTFLOW_DISPATCH_DIR": custom_dispatch}
+    ):
+      with contextlib.redirect_stdout(io.StringIO()):
+        with self.assertRaises(lib.LightflowSubagentDispatchedError) as exc1:
+          cli.start(lightflow=m_sub, log_id="oss_pers", state_dir=cli_state)
+    did1 = exc1.exception.bundle.dispatch_id
+    pm = lib.PassportManager("oss_pers", state_root=cli_state)
+    self.assertTrue(
+        os.path.isfile(os.path.join(pm.resolved_path, ".dispatch_root"))
+    )
+
+    with mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": ""}):
+      d_dir = engine.subagent_dispatch.dispatch_dir_for_run(
+          pm.resolved_path, create_root=False
+      )
+      self.assertTrue(d_dir.startswith(os.path.abspath(custom_dispatch)))
+      with contextlib.redirect_stdout(io.StringIO()):
+        with self.assertRaises(lib.LightflowRunFailedError):
+          cli.resume(
+              log_id="oss_pers",
+              stage="sub_a",
+              status="FAILED",
+              error=(
+                  "Long failure description exceeding 140 characters "
+                  + ("x" * 160)
+                  + " [tail-preserved]"
+              ),
+              state_dir=cli_state,
+          )
+      # failed_reasons in JSON is not truncated.
+      fr_json = cli._last_json_result
+      assert fr_json is not None
+      self.assertIn(
+          "[tail-preserved]",
+          fr_json["failed_reasons"]["sub_a"],
+      )
+      # redispatch names both latest batch and earlier accepted batch.
+      with self.assertRaisesRegex(
+          ValueError,
+          r"earlier in-flight batch receipt\(s\) also accepted:.*"
+          + re.escape(did1),
+      ):
+        cli.resume(
+            log_id="oss_pers",
+            stage="sub_a",
+            redispatch=True,
+            state_dir=cli_state,
+        )
+      engine.subagent_dispatch.write_stage_receipt(
+          d_dir, did1, "sub_b", "COMPLETED", output={"ok": True}
+      )
+      with contextlib.redirect_stdout(io.StringIO()):
+        with self.assertRaises(lib.LightflowSubagentDispatchedError):
+          cli.resume(
+              log_id="oss_pers",
+              stage="sub_a",
+              redispatch=True,
+              state_dir=cli_state,
+          )
+      with contextlib.redirect_stdout(io.StringIO()):
+        cli.resume(
+            log_id="oss_pers",
+            stage="sub_a",
+            payload='{"ok": true}',
+            state_dir=cli_state,
+        )
+      with contextlib.redirect_stdout(io.StringIO()):
+        cli.cleanup(log_id="oss_pers", state_dir=cli_state)
+      self.assertFalse(os.path.exists(d_dir))
+
+    # 2. status --json NOT_FOUND includes log_id and state_dir.
+    nf_out = io.StringIO()
+    with (
+        contextlib.redirect_stdout(nf_out),
+        contextlib.redirect_stderr(io.StringIO()),
+        self.assertRaises(SystemExit) as nf_cm,
+    ):
+      runner_mod.run_cli([
+          "status",
+          "--log_id=oss_no_such_run",
+          f"--state_dir={cli_state}",
+          "--json",
+      ])
+    self.assertEqual(nf_cm.exception.code, 3)
+    nf_doc = json.loads(nf_out.getvalue())
+    self.assertEqual(nf_doc["state"], "NOT_FOUND")
+    self.assertEqual(nf_doc["log_id"], "oss_no_such_run")
+    self.assertEqual(nf_doc["state_dir"], os.path.abspath(cli_state))
+
+    # 3. dry_run=True returning NaN or non-dict fails dry_run (exit 1),
+    #    while multi-line prompt_template renders indented & template errors
+    #    report only the failing hole.
+    acts_dir = os.path.join(self.temp_dir, "oss_bad_dry")
+    os.makedirs(acts_dir, exist_ok=True)
+    with open(os.path.join(acts_dir, "actions.py"), "w", encoding="utf-8") as f:
+      f.write(
+          "def bad_nan(payload, dry_run=False):\n"
+          "  return {'x': float('nan')}, 'nan'\n"
+          "def bad_type(payload, dry_run=False):\n"
+          "  return [1, 2, 3]\n"
+      )
+    m_bad = os.path.join(acts_dir, "lightflow.yaml")
+    with open(m_bad, "w", encoding="utf-8") as f:
+      f.write(
+          "name: oss_bad_dry_wf\n"
+          "actions:\n"
+          "  - id: bad_nan\n"
+          "    python_import: actions.bad_nan\n"
+          "  - id: bad_type\n"
+          "    python_import: actions.bad_type\n"
+          "stages:\n"
+          "  - name: s_nan\n"
+          "    python_action:\n"
+          "      action_id: bad_nan\n"
+          "  - name: s_type\n"
+          "    python_action:\n"
+          "      action_id: bad_type\n"
+      )
+    bad_buf = io.StringIO()
+    with (
+        contextlib.redirect_stdout(bad_buf),
+        self.assertRaises(lib.LightflowRunFailedError),
+    ):
+      cli.dry_run(lightflow=m_bad, state_dir=cli_state)
+    self.assertIn("Dry-Run Output: [INVALID RETURN]", bad_buf.getvalue())
+    self.assertIn("Expected dict, got list", bad_buf.getvalue())
+
+    # 4. Compact Mermaid loop edges + YAML effects dict hint.
+    m_lp = os.path.join(self.temp_dir, "oss_compact_mermaid.yaml")
+    with open(m_lp, "w", encoding="utf-8") as f:
+      f.write(
+          "name: oss_compact_lp\n"
+          "strict_expressions: true\n"
+          "actions:\n"
+          "  - id: noop\n"
+          "    python_import: actions.noop\n"
+          "stages:\n"
+          "  - name: lp\n"
+          "    repeat_until:\n"
+          "      max_iterations: 2\n"
+          "      until: 'payload.outputs.step.done == true'\n"
+          "      stages:\n"
+          "        - name: step\n"
+          "          python_action:\n"
+          "            action_id: noop\n"
+          "            dry_run_output:\n"
+          "              done: false\n"
+      )
+    ren_buf = io.StringIO()
+    with contextlib.redirect_stdout(ren_buf):
+      cli.render(lightflow=m_lp)
+    self.assertIn(
+        "if: !(payload.outputs.step.done == true)", ren_buf.getvalue()
+    )
+    self.assertNotIn("!failed('lp__1__step')", ren_buf.getvalue())
+
+    with self.assertRaisesRegex(
+        ValueError, r'quote YAML strings containing ": "'
+    ):
+      schema.Lightflow.from_dict({
+          "name": "bad_eff",
+          "stages": [{
+              "name": "s1",
+              "effects": [{"file": "writes report.md"}],
+              "operator_action": {"instructions": "'ok'"},
+          }],
+      })
+
+    # 5. OSS parity: visualize loop compat warning, multi-line indentation,
+    #    multi-line gate schema newline, and corrupt .dispatch_root cleanup.
+    m_ml = os.path.join(self.temp_dir, "oss_ml_viz.yaml")
+    with open(
+        os.path.join(self.temp_dir, "ml_acts.py"), "w", encoding="utf-8"
+    ) as f:
+      f.write("def step(payload):\n  return {'done': False}, 'ok'\n")
+    with open(m_ml, "w", encoding="utf-8") as f:
+      f.write(
+          "name: oss_ml_viz_wf\n"
+          "strict_expressions: true\n"
+          "actions:\n"
+          "  - id: step\n"
+          "    python_import: ml_acts.step\n"
+          "stages:\n"
+          "  - name: gate_ml\n"
+          "    operator_action:\n"
+          "      instructions_template: |\n"
+          "        Line A\n"
+          "        Line B\n"
+          "      json_schema:\n"
+          "        type: object\n"
+          "        required: [a, b]\n"
+          "        properties:\n"
+          "          a:\n"
+          "            type: integer\n"
+          "          b:\n"
+          "            type: integer\n"
+          "  - name: lp\n"
+          "    run_after: [gate_ml]\n"
+          "    repeat_until:\n"
+          "      max_iterations: 2\n"
+          "      until: 'payload.outputs.w.done == true'\n"
+          "      stages:\n"
+          "        - name: w\n"
+          "          python_action:\n"
+          "            action_id: step\n"
+          "            dry_run_output:\n"
+          "              done: false\n"
+      )
+    dry_ml = io.StringIO()
+    with contextlib.redirect_stdout(dry_ml):
+      cli.dry_run(lightflow=m_ml, state_dir=cli_state)
+    self.assertIn("    Instructions: Line A\n      Line B", dry_ml.getvalue())
+    with contextlib.redirect_stdout(io.StringIO()):
+      with self.assertRaises(engine.OperatorActionSuspended):
+        cli.start(lightflow=m_ml, log_id="oss_ml", state_dir=cli_state)
+    st_ml = io.StringIO()
+    with (
+        contextlib.redirect_stdout(st_ml),
+        self.assertRaises(lib.LightflowAlreadyPausedError),
+    ):
+      cli.status(log_id="oss_ml", state_dir=cli_state)
+    self.assertIn("  Instructions: Line A\n    Line B", st_ml.getvalue())
+    with self.assertRaisesRegex(
+        ValueError, r"\n\(gate remains PAUSED; fix --payload and retry\)\."
+    ):
+      cli.resume(
+          log_id="oss_ml",
+          stage="gate_ml",
+          resolution="APPROVE",
+          payload="{}",
+          state_dir=cli_state,
+      )
+    with contextlib.redirect_stdout(io.StringIO()):
+      cli.resume(
+          log_id="oss_ml",
+          stage="gate_ml",
+          resolution="APPROVE",
+          payload='{"a": 1, "b": 2}',
+          state_dir=cli_state,
+      )
+    with open(m_ml, "r", encoding="utf-8") as f:
+      shrunk = f.read().replace("max_iterations: 2", "max_iterations: 1")
+    with open(m_ml, "w", encoding="utf-8") as f:
+      f.write(shrunk)
+    viz_err = io.StringIO()
+    with contextlib.redirect_stderr(viz_err):
+      cli.visualize(log_id="oss_ml", state_dir=cli_state)
+    self.assertIn("max_iterations", viz_err.getvalue())
+    self.assertIn("warning", cli._last_json_result or {})
+
+    # Corrupt .dispatch_root warns on stderr and does not wedge cleanup.
+    ml_pm = lib.PassportManager("oss_ml", state_root=cli_state)
+    with open(
+        os.path.join(ml_pm.resolved_path, ".dispatch_root"),
+        "w",
+        encoding="utf-8",
+    ) as f:
+      f.write("not/absolute\n")
+    cl_err = io.StringIO()
+    with (
+        contextlib.redirect_stdout(io.StringIO()),
+        contextlib.redirect_stderr(cl_err),
+    ):
+      cli.cleanup(log_id="oss_ml", state_dir=cli_state)
+    self.assertIn("Skipping untrusted or corrupt", cl_err.getvalue())
+    self.assertFalse(os.path.exists(ml_pm.resolved_path))
+
 
 if __name__ == "__main__":
   unittest.main()

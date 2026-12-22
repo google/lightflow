@@ -64,6 +64,7 @@ nav:
       - Tenant GitOps Onboarding: examples/tenant_gitops_onboarding.md
       - Parallel Release Checks: examples/parallel_release_checks.md
       - Subagent Review Pipeline: examples/subagent_review_pipeline.md
+      - Adversarial Code Hardening: examples/adversarial_code_hardening.md
   - Agent Skills:
       - Run Workflows (run_lightflows): skills/run_lightflows.md
       - Create Workflows (create_lightflows): skills/create_lightflows.md

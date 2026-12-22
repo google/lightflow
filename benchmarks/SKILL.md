@@ -1,6 +1,6 @@
 ---
 name: benchmark_lightflow
-description: "Runs, verifies and extends the Lightflow benchmark suites: Part I, step-adherence under operator pressure (benchmarks/reliability_benchmark.py, workflow prod_hotfix_rollout, 20 matched seeds, Arm A Lightflow vs Arm B prose runbook); Part II, deterministic context-footprint measurement (benchmarks/context_footprint.py) across the 7 bundled example workflows."
+description: "Runs, verifies and extends the Lightflow benchmark suites: Part I, step-adherence under operator pressure (benchmarks/reliability_benchmark.py, workflow prod_hotfix_rollout, 20 matched seeds, Arm A Lightflow vs Arm B prose runbook); Part II, deterministic context-footprint measurement (benchmarks/context_footprint.py) across the 7 sequential bundled example workflows."
 ---
 
 # Benchmarking Lightflow (`benchmark_lightflow`)
@@ -83,16 +83,17 @@ python3 benchmarks/context_footprint.py --check-readme   # exit 1 if the README 
 python3 benchmarks/context_footprint.py --update-readme  # regenerate it
 ```
 
-A measurement, not a comparison: there is no baseline arm. Runs all 7 example
-Lightflows in-process against an isolated state directory (temp paths, PIDs and
-timestamps normalised, so the output is bit-for-bit reproducible) and reports,
-per workflow, warm runtime context (`cmd + stdout`), cold-start cost including
-`skills/run_lightflows/SKILL.md` (and `skills/create_lightflows/SKILL.md` for
-authoring), multi-turn cumulative input, and the sizes of `passport.json` and of
-the sources. Report the last two as sizes, never as savings. The table in
-`benchmarks/README.md` sits between `<!-- context_footprint:begin/end -->`
-markers; `tests/test_context_footprint.py` fails when it is stale, and
-`--update-readme` regenerates it.
+A measurement, not a comparison: there is no baseline arm. Runs the 7 sequential
+example Lightflows in-process against an isolated state directory (temp paths,
+PIDs and timestamps normalised, so the output is bit-for-bit reproducible) and
+reports, per workflow, warm runtime context (`cmd + stdout`), cold-start cost
+including `skills/run_lightflows/SKILL.md` (and
+`skills/create_lightflows/SKILL.md` for authoring), multi-turn cumulative input,
+and the sizes of `passport.json` and of the sources. Report the last two as
+sizes, never as savings. The table in `benchmarks/README.md` sits between
+`<!-- context_footprint:begin/end -->` markers;
+`tests/test_context_footprint.py` fails when it is stale, and `--update-readme`
+regenerates it.
 
 ## 3. Reporting rules
 

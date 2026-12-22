@@ -1263,6 +1263,30 @@ def _suggest_output_location(payload_dict: dict[str, Any], key: str) -> str:
   )
 
 
+def _template_string_node_ids(node: ast.AST) -> frozenset[int]:
+  """Returns `id()`s of top-level `string(...)` calls in a template AST."""
+  ids: list[int] = []
+  stack: list[ast.AST] = [node]
+  while stack:
+    cur = stack.pop()
+    if isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Add):
+      stack.append(cur.left)
+      stack.append(cur.right)
+    elif isinstance(cur, ast.Constant) and isinstance(cur.value, str):
+      continue
+    elif (
+        isinstance(cur, ast.Call)
+        and isinstance(cur.func, ast.Name)
+        and cur.func.id == "string"
+        and len(cur.args) == 1
+        and not cur.keywords
+    ):
+      ids.append(id(cur))
+    else:
+      return frozenset()
+  return frozenset(ids)
+
+
 class SafeCelEvaluator:
   """A safe, lightweight CEL-like expression evaluator using Python AST.
 
@@ -1316,9 +1340,13 @@ class SafeCelEvaluator:
     self._stage_statuses: dict[str, str] = (
         dict(stage_statuses) if stage_statuses else {}
     )
+    self._template_string_ids: frozenset[int] = frozenset()
+    self._failed_template_subexpr: Optional[str] = None
 
   def evaluate(self, expr: str) -> Any:
     """Evaluates a CEL-like string expression against context dictionary."""
+    self._template_string_ids = frozenset()
+    self._failed_template_subexpr = None
     try:
       if not isinstance(expr, str):
         # We need this check because Mock might mimic strip() but fail later
@@ -1326,13 +1354,18 @@ class SafeCelEvaluator:
       tree = parse_expression(expr)
       if tree is None:
         return ""
+      self._template_string_ids = _template_string_node_ids(tree.body)
       return self._eval(tree.body)
     except MissingFieldError as e:
-      # Lead with the key so it survives `status`'s 140-char summary; the
-      # expression (often long) follows for context.
-      raise MissingFieldError(f"{e} (in expression '{expr}')") from e
+      # Lead with the key so it survives `status`'s 140-char summary; for
+      # desugared `*_template` chains, report only the failing `${...}` hole.
+      display_expr = self._failed_template_subexpr or expr
+      raise MissingFieldError(f"{e} (in expression '{display_expr}')") from e
     except Exception as e:
-      raise EngineError(f"Failed to evaluate expression '{expr}': {e}") from e
+      display_expr = self._failed_template_subexpr or expr
+      raise EngineError(
+          f"Failed to evaluate expression '{display_expr}': {e}"
+      ) from e
 
   def _eval_has(self, node: ast.AST) -> bool:
     """Evaluates whether a field, attribute, or key exists and is non-null."""
@@ -1585,8 +1618,19 @@ class SafeCelEvaluator:
                 f"{func_name}() takes exactly 1 argument ({len(node.args)}"
                 " given)"
             )
-          val = self._eval(node.args[0])
-          return "" if val is None else _cap_result(_cel_str(val))
+          try:
+            val = self._eval(node.args[0])
+            return "" if val is None else _cap_result(_cel_str(val))
+          except Exception:
+            if (
+                id(node) in self._template_string_ids
+                and self._failed_template_subexpr is None
+            ):
+              try:
+                self._failed_template_subexpr = unparse_cel(node.args[0])
+              except ValueError:
+                self._failed_template_subexpr = ast.unparse(node.args[0])
+            raise
 
         elif func_name == "int":
           if len(node.args) != 1:

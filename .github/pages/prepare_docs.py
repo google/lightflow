@@ -69,6 +69,11 @@ EXAMPLES = [
         "Subagent Review Pipeline Example",
         "6-stage hybrid DAG combining Python staging, parallel READ_ONLY subagents, toolset NONE synthesis, an operator gate, and idempotent report publishing.",
     ),
+    (
+        "adversarial_code_hardening",
+        "Adversarial Code Hardening Example",
+        "Bounded repeat_until refinement loop combining deterministic Python patch-and-test passes with isolated READ_ONLY blind subagent reviews and early convergence.",
+    ),
 ]
 
 
@@ -158,7 +163,7 @@ def main() -> None:
   (STAGE / "reference.md").write_text(
       _with_frontmatter(
           "Technical Reference",
-          "Complete Lightflow manifest schema (lightflow.yaml), CEL-lite expressions, polling_policy, subagent_action, TrackedPayload delta outputs, secret redaction, and CLI exit codes 0-6.",
+          "Complete Lightflow manifest schema (lightflow.yaml), CEL-lite expressions, polling_policy, subagent_action, repeat_until loops, TrackedPayload delta outputs, secret redaction, and CLI exit codes 0-6.",
           _rewrite_reference((ROOT / "docs" / "reference.md").read_text(encoding="utf-8")),
       ),
       encoding="utf-8",

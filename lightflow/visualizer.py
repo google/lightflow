@@ -12,11 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Interactive Generative UI visualizer for Lightflow OSS workflows and passports.
+"""Standalone interactive HTML5 visualizer for Lightflow workflows and passports.
 
-Generates self-contained HTML applications compliant with Antigravity
-Generative UI standards and standalone browser rendering, with zero external
-CDN dependencies.
+Generates self-contained HTML5 applications for standalone browser rendering,
+using embedded CSS and CSS theme variables with zero external CDN dependencies.
 """
 
 from __future__ import annotations
