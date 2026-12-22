@@ -126,8 +126,33 @@ jobs:
           with tempfile.TemporaryDirectory() as tmp:
             prev_dir = pathlib.Path(tmp) / "prev_tag"
             prev_dir.mkdir()
+            installed_ver = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-c",
+                    "import lightflow; print(lightflow.__version__)",
+                ],
+                cwd=tmp,
+                env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+                text=True,
+            ).strip()
+            archive_paths = ["tests", "examples"]
+            if prev_tag == f"v{installed_ver}":
+              tree_files = set(
+                  subprocess.check_output(
+                      ["git", "ls-tree", "-r", "--name-only", prev_tag],
+                      text=True,
+                  ).splitlines()
+              )
+              for opt_path in (
+                  "plugin.json",
+                  ".claude-plugin/plugin.json",
+                  "pyproject.toml",
+              ):
+                if opt_path in tree_files:
+                  archive_paths.append(opt_path)
             tar_bytes = subprocess.check_output(
-                ["git", "archive", prev_tag, "tests", "examples"]
+                ["git", "archive", prev_tag, *archive_paths]
             )
             tar_path = pathlib.Path(tmp) / "prev.tar"
             tar_path.write_bytes(tar_bytes)

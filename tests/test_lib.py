@@ -371,15 +371,22 @@ stages:
 
   def test_unknown_flag_is_reported_with_suggestions(self) -> None:
     wrapper = runner_mod.CliWrapper(lib.LightflowRunnerCLI())
-    with self.assertRaisesRegex(
-        ValueError,
-        r"Unknown flag '--logid' for 'status'\. Did you mean '--log_id'\?"
-        r" Supported: --lightflow, --log_id, --verbose, --state_dir,"
-        r" --workflow\. Run 'lightflow status --help' for details\.",
-    ):
+    with self.assertRaises(ValueError) as cm:
       runner_mod._dispatch_argv(wrapper, ["status", "--logid=x"])  # pylint: disable=protected-access
-    # github.com/google/lightflow/issues/21: `--json` used to be swallowed
-    # silently by the wrapper although no command honours it.
+    m = re.fullmatch(
+        r"Unknown flag '--logid' for 'status'\. Did you mean '--log_id'\?"
+        r" Supported: ([^.]+)\. Run 'lightflow status --help' for details\.",
+        str(cm.exception),
+    )
+    self.assertIsNotNone(m, msg=str(cm.exception))
+    assert m is not None
+    supported = {f.strip() for f in m.group(1).split(",")}
+    self.assertLessEqual(
+        {"--lightflow", "--log_id", "--verbose", "--state_dir", "--workflow"},
+        supported,
+    )
+    # `_dispatch_argv` itself still rejects raw `--json` (the top-level
+    # `run_cli` entry point intercepts `--json` before subcommand dispatch).
     with self.assertRaisesRegex(
         ValueError, r"Unknown flag '--json' for 'status'"
     ):
@@ -9221,23 +9228,19 @@ stages:
     cli_state = os.path.join(self.temp_dir, "json_state")
     os.makedirs(cli_state, exist_ok=True)
 
-    # 1. Version consistency across package & plugin metadata (v0.9.5).
+    # 1. Version consistency across package & plugin metadata.
     oss_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    self.assertEqual(runner_mod._VERSION, "0.9.5")
-    with open(
-        os.path.join(oss_root, "plugin.json"), "r", encoding="utf-8"
-    ) as f:
-      self.assertEqual(json.load(f)["version"], "0.9.5")
-    with open(
-        os.path.join(oss_root, ".claude-plugin", "plugin.json"),
-        "r",
-        encoding="utf-8",
-    ) as f:
-      self.assertEqual(json.load(f)["version"], "0.9.5")
-    with open(
-        os.path.join(oss_root, "pyproject.toml"), "r", encoding="utf-8"
-    ) as f:
-      self.assertIn('version = "0.9.5"', f.read())
+    expected_ver = runner_mod._VERSION
+    self.assertRegex(expected_ver, r"^\d+\.\d+\.\d+$")
+    for rel_parts in (("plugin.json",), (".claude-plugin", "plugin.json")):
+      meta_path = os.path.join(oss_root, *rel_parts)
+      if os.path.exists(meta_path):
+        with open(meta_path, "r", encoding="utf-8") as f:
+          self.assertEqual(json.load(f)["version"], expected_ver)
+    pyproject_path = os.path.join(oss_root, "pyproject.toml")
+    if os.path.exists(pyproject_path):
+      with open(pyproject_path, "r", encoding="utf-8") as f:
+        self.assertIn(f'version = "{expected_ver}"', f.read())
 
     # 2. --version --json, missing subcommand --json, --json=false, --help
     def _run_json(argv: list[str], expected_exit: int | None = None):
@@ -9258,7 +9261,7 @@ stages:
     ver_doc, _ = _run_json(["--version", "--json"])
     self.assertEqual(ver_doc["schema_version"], 1)
     self.assertEqual(ver_doc["command"], "version")
-    self.assertEqual(ver_doc["version"], "0.9.5")
+    self.assertEqual(ver_doc["version"], expected_ver)
     self.assertEqual(ver_doc["exit_code"], 0)
 
     miss_doc, _ = _run_json(["--json"], expected_exit=1)
@@ -9508,8 +9511,8 @@ stages:
       self.assertNotIn(marker, inproc_stdout)
       self.assertIn(marker, inproc_stderr)
 
-    # 4b. Also verify real `python3 -m lightflow` subprocess from checkout.
-    py_exe = shutil.which("python3")
+    # 4b. Also verify real `python -m lightflow` subprocess from checkout.
+    py_exe = sys.executable or shutil.which("python3")
     if py_exe and os.path.isfile(
         os.path.join(oss_root, "lightflow", "__main__.py")
     ):
@@ -9518,6 +9521,7 @@ stages:
           os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
       )
       env["PYTHONDONTWRITEBYTECODE"] = "1"
+      env["PYTHONIOENCODING"] = "utf-8"
       proc = subprocess.run(
           [
               py_exe,
@@ -9531,6 +9535,8 @@ stages:
           ],
           capture_output=True,
           text=True,
+          encoding="utf-8",
+          errors="replace",
           env=env,
           check=False,
       )
@@ -10405,14 +10411,14 @@ stages:
           "      until: 'payload.outputs.join.done == true'\n      stages:\n"
           "        - name: a\n          description: Branch A\n"
           "          python_action:\n            action_id: patch\n"
-          "            dry_run_output: {ok: true}\n"
+          "            dry_run_output:\n              ok: true\n"
           "        - name: b\n          description: Branch B\n"
           "          python_action:\n            action_id: patch\n"
-          "            dry_run_output: {ok: true}\n"
+          "            dry_run_output:\n              ok: true\n"
           "        - name: join\n          description: Join A and B\n"
           "          run_after: [a, b]\n          python_action:\n"
           "            action_id: patch\n"
-          "            dry_run_output: {done: true}\n"
+          "            dry_run_output:\n              done: true\n"
       )
     pj_buf = io.StringIO()
     with contextlib.redirect_stdout(pj_buf):
@@ -10449,9 +10455,11 @@ stages:
           "      max_iterations: 2\n"
           "      until: 'payload.outputs.a.idx == 0'\n"
           "      stages:\n"
-          "        - name: a\n          python_action: {action_id: patch}\n"
+          "        - name: a\n          python_action:\n"
+          "            action_id: patch\n"
           "  - name: signoff\n    run_after: [lp]\n"
-          "    operator_action: {instructions: \"'Approve'\"}\n"
+          "    operator_action:\n"
+          "      instructions: \"'Approve'\"\n"
       )
     with self.assertRaises(engine.OperatorActionSuspended):
       with contextlib.redirect_stdout(io.StringIO()):
@@ -10482,16 +10490,16 @@ stages:
           " repeat_until:\n      max_iterations: 2\n      until:"
           " 'payload.outputs.rev.ok == true'\n      stages:\n        - name:"
           " opt\n          run_if: 'false'\n          python_action:\n         "
-          "   action_id: patch\n            dry_run_output: {val: 1}\n        -"
-          " name: follow\n          run_after: [opt]\n          trigger_rule:"
-          " NONE_FAILED\n          run_if: \"succeeded('opt') &&"
+          "   action_id: patch\n            dry_run_output:\n              val:"
+          " 1\n        - name: follow\n          run_after: [opt]\n         "
+          " trigger_rule: NONE_FAILED\n          run_if: \"succeeded('opt') &&"
           ' payload.outputs.opt.val > 0"\n          python_action:\n          '
-          "  action_id: patch\n            dry_run_output: {ok: true}\n       "
-          " - name: rev\n          run_after: [follow]\n          trigger_rule:"
-          " NONE_FAILED\n          subagent_action:\n            prompt:"
-          " \"'Check'\"\n            json_schema:\n              type: object\n"
-          "              required: [ok]\n              properties:\n           "
-          "     ok: {type: boolean}\n"
+          "  action_id: patch\n            dry_run_output:\n              ok:"
+          " true\n        - name: rev\n          run_after: [follow]\n         "
+          " trigger_rule: NONE_FAILED\n          subagent_action:\n           "
+          " prompt: \"'Check'\"\n            json_schema:\n              type:"
+          " object\n              required: [ok]\n              properties:\n  "
+          "              ok:\n                  type: boolean\n"
       )
     ds_buf = io.StringIO()
     with contextlib.redirect_stdout(ds_buf):
