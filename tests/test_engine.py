@@ -8217,7 +8217,7 @@ stages {
       )
       self.assertIn(init_mesh, prompts_seen[1][1])
       self.assertIn("fix_uv", prompts_seen[2][1])
-      self.assertEqual(prompts_seen[2][2], [init_mesh])
+      self.assertEqual(prompts_seen[2][2], [os.path.realpath(init_mesh)])
       init2_stamps = [
           s for s in pp.stamps if s.stage_name == "craft__2__build_initial"
       ]
@@ -8426,6 +8426,224 @@ stages {
         self.assertRaisesRegex(OSError, "other"),
     ):
       _try_symlink("src", "dst")
+
+  def test_issue62_subagent_model_loop_interpolation_and_validation(
+      self,
+  ) -> None:
+    wf = schema.Lightflow.from_dict({
+        "name": "oss_i62_model_ok",
+        "stages": [{
+            "name": "lp",
+            "repeat_until": {
+                "max_iterations": 2,
+                "until": "false",
+                "iteration_vars": {
+                    "tier": ["  pro  ", "flash"],
+                    "ver": ["2.5-pro", "2.5-flash"],
+                },
+                "stages": [
+                    {
+                        "name": "draft",
+                        "subagent_action": {
+                            "prompt_template": "Draft ${loop.index}",
+                            "model": "${loop.vars.tier}",
+                        },
+                    },
+                    {
+                        "name": "review",
+                        "run_after": ["draft"],
+                        "subagent_action": {
+                            "prompt_template": "Review ${loop.index}",
+                            "model": "gemini-${loop.vars.ver}",
+                        },
+                    },
+                    {
+                        "name": "final",
+                        "run_after": ["review"],
+                        "subagent_action": {
+                            "prompt_template": "Final ${loop.index}",
+                            "model": "${loop.is_first ? 'fast' : 'deep'}",
+                        },
+                    },
+                    {
+                        "name": "numbered",
+                        "run_after": ["final"],
+                        "subagent_action": {
+                            "prompt_template": "Num ${loop.index}",
+                            "model": "gemini-${loop.index}",
+                        },
+                    },
+                    {
+                        "name": "literal",
+                        "run_after": ["numbered"],
+                        "subagent_action": {
+                            "prompt_template": "Lit ${loop.index}",
+                            "model": "  trimmed-lit  ",
+                        },
+                    },
+                ],
+            },
+        }],
+    })
+    seen_models: list[tuple[str, str]] = []
+
+    def _exec(req):
+      seen_models.append((req.stage_name, req.model))
+      return {"ok": True}
+
+    eng = engine.LightflowEngine(wf, subagent_executor=_exec)
+    eng.compile()
+    with contextlib.redirect_stdout(io.StringIO()):
+      eng.execute(schema.Passport())
+    self.assertEqual(
+        seen_models,
+        [
+            ("lp__1__draft", "pro"),
+            ("lp__1__review", "gemini-2.5-pro"),
+            ("lp__1__final", "fast"),
+            ("lp__1__numbered", "gemini-1"),
+            ("lp__1__literal", "trimmed-lit"),
+            ("lp__2__draft", "flash"),
+            ("lp__2__review", "gemini-2.5-flash"),
+            ("lp__2__final", "deep"),
+            ("lp__2__numbered", "gemini-2"),
+            ("lp__2__literal", "trimmed-lit"),
+        ],
+    )
+
+    for bad_model, err_pat in (
+        ("${payload.tier}", r"payload\.\*.*subagent_action\.model"),
+        ("${loop.prev.s1.tier}", r"loop\.prev\.\*.*subagent_action\.model"),
+        ("${succeeded('s1')}", r"succeeded\(\).*subagent_action\.model"),
+        ("${missing_id}", r"undefined identifier.*subagent_action\.model"),
+        ("$${loop.vars.tier}", r"unresolved '\$\{\.\.\.\}'"),
+        ("${}", r"Empty '\$\{\}'"),
+        ("${''}", r"non-empty single-line string"),
+        ("${1 / 0}", r"repeat_until 'lp'.*subagent_action\.model.*division"),
+        ("gemini-${'a', 'b'}", r"string or finite number"),
+        ("gemini-${{'a', 'b'}}", r"string or finite number"),
+        ("gemini-${1e308 * 10}", r"string or finite number"),
+        ("${loop.vars.tier}\n", r"single-line string"),
+        ("\n${loop.vars.tier}", r"single-line string"),
+    ):
+      wf_bad = schema.Lightflow.from_dict({
+          "name": "oss_i62_bad_expr",
+          "stages": [{
+              "name": "lp",
+              "repeat_until": {
+                  "max_iterations": 2,
+                  "until": "true",
+                  "iteration_vars": {"tier": ["a", "b"]},
+                  "stages": [{
+                      "name": "s1",
+                      "subagent_action": {
+                          "prompt_template": "Work",
+                          "model": bad_model,
+                      },
+                  }],
+              },
+          }],
+      })
+      with self.assertRaisesRegex(engine.EngineError, err_pat):
+        engine.LightflowEngine(wf_bad).compile()
+
+    for bad_val, model_tpl, err_pat in (
+        (42, "${loop.vars.tier}", r"non-empty single-line"),
+        (42, " ${loop.vars.tier} ", r"non-empty single-line"),
+        (True, "gemini-${loop.vars.tier}", r"string or finite number"),
+        (None, "gemini-${loop.vars.tier}", r"string or finite number"),
+        ({"k": "v"}, "gemini-${loop.vars.tier}", r"string or finite number"),
+        (["a"], "gemini-${loop.vars.tier}", r"string or finite number"),
+        ("   ", "${loop.vars.tier}", r"non-empty single-line"),
+        ("pro\nflash", "${loop.vars.tier}", r"non-empty single-line"),
+        ("${payload.x}", "${loop.vars.tier}", r"unresolved '\$\{\.\.\.\}'"),
+    ):
+      wf_v = schema.Lightflow.from_dict({
+          "name": "oss_i62_bad_var",
+          "stages": [{
+              "name": "lp",
+              "repeat_until": {
+                  "max_iterations": 2,
+                  "until": "true",
+                  "iteration_vars": {"tier": [bad_val, "ok"]},
+                  "stages": [{
+                      "name": "s1",
+                      "subagent_action": {
+                          "prompt_template": "Work",
+                          "model": model_tpl,
+                      },
+                  }],
+              },
+          }],
+      })
+      with self.assertRaisesRegex(engine.EngineError, err_pat):
+        engine.expander.expand_loops(wf_v)
+
+    for bad_outer, err_pat in (
+        ("${payload.tier}", r"unresolved '\$\{\.\.\.\}'"),
+        ("   ", r"non-empty single-line model name"),
+        ("pro\nflash", r"non-empty single-line model name"),
+    ):
+      wf_o = schema.Lightflow.from_dict({
+          "name": "oss_i62_outer",
+          "stages": [{
+              "name": "review",
+              "subagent_action": {
+                  "prompt_template": "Review",
+                  "model": bad_outer,
+              },
+          }],
+      })
+      with self.assertRaisesRegex(engine.EngineError, err_pat):
+        engine.LightflowEngine(wf_o).compile()
+
+  def test_live_loop_skip_logs_and_stamps_compact_continuation_guard(
+      self,
+  ) -> None:
+    wf = schema.Lightflow.from_dict({
+        "name": "oss_live_compact_skip",
+        "stages": [{
+            "name": "lp",
+            "repeat_until": {
+                "max_iterations": 3,
+                "until": "payload.outputs.step.done == true",
+                "stages": [{
+                    "name": "step",
+                    "run_if": "payload.go == true",
+                    "subagent_action": {
+                        "prompt_template": "Pass ${loop.index}",
+                    },
+                }],
+            },
+        }],
+    })
+    eng = engine.LightflowEngine(wf, subagent_executor=lambda _: {"done": True})
+    eng.compile()
+    pp = schema.Passport()
+    engine.set_payload(pp.payload, {"go": True})
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+      eng.execute(pp)
+
+    out = buf.getvalue()
+    self.assertIn(
+        "skipped: run_if is false"
+        " (!(payload.outputs.step.done == true) && (payload.go == true))",
+        out,
+    )
+    self.assertNotIn("!failed('lp__1__step')", out)
+    self.assertNotIn("!skipped('lp__1__step')", out)
+
+    skip_stamps = [
+        s for s in pp.stamps if s.stage_name in ("lp__2__step", "lp__3__step")
+    ]
+    self.assertEqual(len(skip_stamps), 2)
+    for st_skip in skip_stamps:
+      self.assertEqual(
+          st_skip.message,
+          "Skipped via condition:"
+          " !(payload.outputs.step.done == true) && (payload.go == true)",
+      )
 
 
 if __name__ == "__main__":

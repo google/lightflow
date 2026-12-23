@@ -2104,7 +2104,10 @@ class LightflowEngine(
       if not should_run:
         if stage_name in passport.protected_path_snapshots:
           del passport.protected_path_snapshots[stage_name]
-        shown_run_if = self._redact(stage.run_if, payload_dict)
+        display_run_if, _, _ = self._loop_metadata.compact_run_if(
+            stage_name, stage.run_if
+        )
+        shown_run_if = self._redact(display_run_if, payload_dict)
         add_stamp(
             passport,
             stage_name,

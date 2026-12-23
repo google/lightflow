@@ -2070,8 +2070,8 @@ class _DryRunContext:
       meta_parts.append(f"subagent_type={subagent_action.subagent_type}")
     if workspace != "inherit":
       meta_parts.append(f"workspace={workspace}")
-    if subagent_action.model:
-      meta_parts.append(f"model={subagent_action.model}")
+    if subagent_action.model and subagent_action.model.strip():
+      meta_parts.append(f"model={subagent_action.model.strip()}")
     if role_display:
       meta_parts.append(f"role={role_display}")
     if subagent_action.inherit_context:

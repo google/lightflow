@@ -337,10 +337,13 @@ def _print_dispatched_subagents_status(
     *,
     has_failures: bool = False,
     payload_dict: Optional[dict[str, Any]] = None,
-) -> tuple[str, dict[str, tuple[str, str]]]:
+) -> tuple[str, dict[str, tuple[str, str]], str, bool]:
   """Prints handoff hints for currently `DISPATCHED` subagent stages."""
   dispatch_dir = subagent_dispatch.dispatch_dir_for_run(
       pm.resolved_path, create_root=False
+  )
+  mismatch_info = subagent_dispatch.dispatch_root_mismatch(
+      pm.resolved_path, warn_corrupt=False
   )
   resume_cmd = _continue_command(
       runner,
@@ -396,6 +399,7 @@ def _print_dispatched_subagents_status(
             ready_override=ready_all,
             receipt_statuses=receipt_statuses,
             explicit_state_dir=explicit_sd,
+            mismatch_info=mismatch_info,
         )
     )
     if has_failures:
@@ -404,7 +408,12 @@ def _print_dispatched_subagents_status(
           "  Note: bare 'resume' also re-arms failed stage(s). To ingest"
           f" receipt(s) without re-running failed stage(s): {ingest_cmds}"
       )
-  return primary_did, all_receipt_statuses
+  return (
+      primary_did,
+      all_receipt_statuses,
+      dispatch_dir,
+      (mismatch_info is not None),
+  )
 
 
 def _format_indented_instruction(
@@ -420,10 +429,13 @@ def _format_indented_instruction(
   )
 
 
-def _env_preservation_note(*, explicit_state_dir: bool = False) -> str:
+def _env_preservation_note(
+    *, explicit_state_dir: bool = False, include_dispatch_dir: bool = True
+) -> str:
   """Returns a one-line reminder to keep custom Lightflow env vars set."""
   env_note = subagent_dispatch.active_env_note(
-      explicit_state_dir=explicit_state_dir
+      explicit_state_dir=explicit_state_dir,
+      include_dispatch_dir=include_dispatch_dir,
   )
   if not env_note:
     return ""
@@ -808,18 +820,23 @@ class StatusViewMixin:
 
     dispatched_did = ""
     dispatched_receipt_statuses: dict[str, tuple[str, str]] = {}
+    dispatch_dir = ""
+    dispatch_mismatch = False
     if dispatched:
-      dispatched_did, dispatched_receipt_statuses = (
-          _print_dispatched_subagents_status(
-              active_workflow,
-              runner,
-              pm,
-              passport,
-              latest,
-              dispatched,
-              has_failures=bool(failed),
-              payload_dict=payload_dict,
-          )
+      (
+          dispatched_did,
+          dispatched_receipt_statuses,
+          dispatch_dir,
+          dispatch_mismatch,
+      ) = _print_dispatched_subagents_status(
+          active_workflow,
+          runner,
+          pm,
+          passport,
+          latest,
+          dispatched,
+          has_failures=bool(failed),
+          payload_dict=payload_dict,
       )
 
     failed_subagents = [
@@ -939,15 +956,11 @@ class StatusViewMixin:
         pm.workflow_id,
         include_lightflow=not passport.lightflow_path,
     )
-    dispatch_dir = ""
-    if dispatched:
-      dispatch_dir = subagent_dispatch.dispatch_dir_for_run(
-          pm.resolved_path, create_root=False, warn_on_mismatch=False
-      )
     json_env_note = ""
     if not running and state != "COMPLETED" and not loop_compat_error:
       json_env_note = _env_preservation_note(
-          explicit_state_dir=bool(norm_state_dir)
+          explicit_state_dir=bool(norm_state_dir),
+          include_dispatch_dir=not dispatch_mismatch,
       )
     self._last_json_result = state_lib.build_run_json_result(
         lightflow_name=lightflow_proto.name,

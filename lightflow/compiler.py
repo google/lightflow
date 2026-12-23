@@ -1162,6 +1162,23 @@ class CompilerMixin:
           f"Stage '{stage.name}': subagent_action cannot set both 'role' and"
           " 'role_template'; choose one."
       )
+    if action.model:
+      if "${" in action.model:
+        raise EngineError(
+            f"Stage '{stage.name}': subagent_action.model contains unresolved"
+            f" '${{...}}' template syntax ({action.model!r}). 'model' is a"
+            " static model name; inside repeat_until, only compile-time"
+            " loop.* / loop.vars.* templates are expanded."
+        )
+      if (
+          not action.model.strip()
+          or "\n" in action.model
+          or "\r" in action.model
+      ):
+        raise EngineError(
+            f"Stage '{stage.name}': subagent_action.model must be a non-empty"
+            " single-line model name."
+        )
     prompt_parsed = _parse_expr_or_template(
         stage.name,
         "subagent_action",

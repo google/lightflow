@@ -477,6 +477,55 @@ def read_recorded_dispatch_root(state_dir: str) -> str:
     return ""
 
 
+def _format_dispatch_mismatch_labels(
+    previous_root: str, previous_is_default: bool
+) -> tuple[str, str]:
+  """Returns `(prev_label, restore_hint)` for a mismatched dispatch root."""
+  prev_label = (
+      "existing default dispatch root"
+      if previous_is_default
+      else "recorded dispatch root"
+  )
+  restore_hint = (
+      "unset LIGHTFLOW_DISPATCH_DIR"
+      if previous_is_default
+      else f"unset LIGHTFLOW_DISPATCH_DIR or set it to {previous_root}"
+  )
+  return prev_label, restore_hint
+
+
+def dispatch_root_mismatch(
+    state_dir: str, *, warn_corrupt: bool = True
+) -> Optional[tuple[str, str, bool]]:
+  """Returns `(env_root, previous_root, previous_is_default)` on mismatch."""
+  env_dir = os.environ.get("LIGHTFLOW_DISPATCH_DIR", "").strip()
+  if not env_dir:
+    return None
+  root = dispatch_root_dir(create=False)
+  if warn_corrupt:
+    recorded = read_recorded_dispatch_root(state_dir)
+  else:
+    try:
+      recorded = _load_recorded_dispatch_root(state_dir)
+    except cel_lite.EngineError:
+      recorded = ""
+  previous_root = recorded
+  previous_is_default = False
+  if not previous_root:
+    default_root = _default_dispatch_root_dir()
+    default_run_dir = os.path.join(default_root, _state_dir_digest(state_dir))
+    if not os.path.islink(default_run_dir) and os.path.isdir(default_run_dir):
+      previous_root = default_root
+      previous_is_default = True
+  if not previous_root:
+    return None
+  if os.path.normcase(os.path.realpath(previous_root)) == os.path.normcase(
+      os.path.realpath(root)
+  ):
+    return None
+  return root, previous_root, previous_is_default
+
+
 def _resolve_run_dispatch_root(
     state_dir: str,
     *,
@@ -491,32 +540,17 @@ def _resolve_run_dispatch_root(
     _verify_private_dir_no_create(root, reject_mode_mask=0o002)
     if not create_root and not warn_on_mismatch:
       return root, True
-    recorded = read_recorded_dispatch_root(state_dir)
-    previous_root = recorded
-    previous_is_default = False
-    if not previous_root:
-      default_root = _default_dispatch_root_dir()
-      default_run_dir = os.path.join(default_root, _state_dir_digest(state_dir))
-      if not os.path.islink(default_run_dir) and os.path.isdir(default_run_dir):
-        previous_root = default_root
-        previous_is_default = True
-    mismatch = bool(
-        previous_root
-        and os.path.normcase(os.path.realpath(previous_root))
-        != os.path.normcase(os.path.realpath(root))
-    )
-    prev_label = (
-        "existing default dispatch root"
-        if previous_is_default
-        else "recorded dispatch root"
-    )
-    restore_hint = (
-        "unset LIGHTFLOW_DISPATCH_DIR"
-        if previous_is_default
-        else f"unset LIGHTFLOW_DISPATCH_DIR or set it to {previous_root}"
-    )
+    mismatch_info = dispatch_root_mismatch(state_dir)
+    previous_root = ""
+    prev_label = ""
+    restore_hint = ""
+    if mismatch_info is not None:
+      _, previous_root, previous_is_default = mismatch_info
+      prev_label, restore_hint = _format_dispatch_mismatch_labels(
+          previous_root, previous_is_default
+      )
     if not create_root:
-      if mismatch and warn_on_mismatch:
+      if mismatch_info is not None and warn_on_mismatch:
         notifications.safe_print(
             f"⚠️ LIGHTFLOW_DISPATCH_DIR ({root}) differs from this run's"
             f" {prev_label} ({previous_root}); pending receipts or bundles"
@@ -525,7 +559,7 @@ def _resolve_run_dispatch_root(
             file=sys.stderr,
         )
       return root, True
-    if mismatch and prior_inflight_stages:
+    if mismatch_info is not None and prior_inflight_stages:
       stages_str = ", ".join(sorted(set(prior_inflight_stages)))
       raise cel_lite.EngineError(
           f"LIGHTFLOW_DISPATCH_DIR ({root}) differs from this run's"
@@ -535,7 +569,7 @@ def _resolve_run_dispatch_root(
       )
     root = dispatch_root_dir(create=True)
     _record_dispatch_root(state_dir, root)
-    if mismatch and warn_on_mismatch:
+    if mismatch_info is not None and warn_on_mismatch:
       notifications.safe_print(
           f"⚠️ LIGHTFLOW_DISPATCH_DIR ({root}) differs from this run's"
           f" previous {prev_label} ({previous_root}); updated .dispatch_root to"
@@ -891,13 +925,15 @@ def _load_runner_template() -> str:
   )
 
 
-def active_env_note(*, explicit_state_dir: bool = False) -> str:
+def active_env_note(
+    *, explicit_state_dir: bool = False, include_dispatch_dir: bool = True
+) -> str:
   """Returns a concise env-preservation hint if custom dirs are set."""
-  env_vars = (
-      ("LIGHTFLOW_DISPATCH_DIR",)
-      if explicit_state_dir
-      else ("LIGHTFLOW_STATE_DIR", "LIGHTFLOW_DISPATCH_DIR")
-  )
+  env_vars: list[str] = []
+  if not explicit_state_dir:
+    env_vars.append("LIGHTFLOW_STATE_DIR")
+  if include_dispatch_dir:
+    env_vars.append("LIGHTFLOW_DISPATCH_DIR")
   custom_env = [var for var in env_vars if os.environ.get(var, "").strip()]
   if not custom_env:
     return ""
@@ -1974,6 +2010,7 @@ def format_status_dispatch_hint(
     ready_override: Optional[Sequence[str]] = None,
     receipt_statuses: Optional[dict[str, tuple[str, str]]] = None,
     explicit_state_dir: bool = False,
+    mismatch_info: Optional[tuple[str, str, bool]] = None,
 ) -> str:
   """Formats the `status` handoff hint for pending `subagent_action` stages."""
   if not dispatch_id:
@@ -2020,25 +2057,48 @@ def format_status_dispatch_hint(
           dispatch_dir, dispatch_id, bundle_stages, stage_names
       )
       bundle_valid = not extra_uncompleted
-  lines.extend(
-      _format_status_dispatch_body(
-          lightflow_name=lightflow_name,
-          batch_dir=batch_dir,
-          manifest_path=manifest_path,
-          runner_path=runner_path,
-          dispatch_id=dispatch_id,
-          stage_names=stage_names,
-          ready=ready,
-          resume_command=resume_command,
-          manifest=manifest,
-          bundle_valid=bundle_valid,
-          extra_uncompleted=extra_uncompleted,
-          bundle_files_present=bundle_files_present,
+  if mismatch_info is not None and not bundle_valid:
+    env_root, prev_root, prev_is_default = mismatch_info
+    prev_label, restore_hint = _format_dispatch_mismatch_labels(
+        prev_root, prev_is_default
+    )
+    lines.append(
+        f"  ⚠️ LIGHTFLOW_DISPATCH_DIR ({env_root}) differs from this run's"
+        f" {prev_label} ({prev_root}); dispatch bundle {dispatch_id} and"
+        f" receipts under {prev_root} are not visible here."
+    )
+    lines.append(
+        f"  {restore_hint[0].upper()}{restore_hint[1:]} before running:"
+        f" {resume_command}"
+    )
+    if len(stage_names) == 1:
+      stage_arg = shlex.quote(stage_names[0])
+      lines.append(
+          f"  Or submit manually (advances automatically): {resume_command}"
+          f" --stage={stage_arg} --payload=@result.json (or"
+          " --payload='<JSON>', or --status=FAILED --error='<reason>')"
       )
-  )
+  else:
+    lines.extend(
+        _format_status_dispatch_body(
+            lightflow_name=lightflow_name,
+            batch_dir=batch_dir,
+            manifest_path=manifest_path,
+            runner_path=runner_path,
+            dispatch_id=dispatch_id,
+            stage_names=stage_names,
+            ready=ready,
+            resume_command=resume_command,
+            manifest=manifest,
+            bundle_valid=bundle_valid,
+            extra_uncompleted=extra_uncompleted,
+            bundle_files_present=bundle_files_present,
+        )
+    )
   env_note = active_env_note(
       explicit_state_dir=explicit_state_dir
-      or _has_state_dir_flag(resume_command)
+      or _has_state_dir_flag(resume_command),
+      include_dispatch_dir=mismatch_info is None,
   )
   if env_note:
     lines.append(f"  Note: {env_note} when running the resume command above.")

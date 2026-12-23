@@ -175,7 +175,7 @@ EXIT_DISPATCHED = 6
 
 # Schema version for machine-readable `--json` CLI output envelopes.
 JSON_SCHEMA_VERSION = 1
-LIGHTFLOW_VERSION = "0.9.5"
+LIGHTFLOW_VERSION = "0.9.6"
 
 _VALUE_TAKING_CLI_FLAGS = frozenset({
     "--lightflow",

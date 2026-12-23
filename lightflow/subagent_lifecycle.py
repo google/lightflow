@@ -614,7 +614,7 @@ class SubagentLifecycleMixin:
         role=role_text,
         subagent_type=action.subagent_type or "",
         workspace=effective_subagent_workspace(action),
-        model=action.model or "",
+        model=(action.model or "").strip(),
         inherit_context=bool(action.inherit_context),
         timeout_seconds=timeout_s,
     )

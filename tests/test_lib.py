@@ -11448,15 +11448,64 @@ stages:
         dir_a,
     )
 
+    st_out = io.StringIO()
     st_err = io.StringIO()
     with (
-        mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_b}),
-        contextlib.redirect_stdout(io.StringIO()),
+        mock.patch.dict(
+            os.environ,
+            {"LIGHTFLOW_DISPATCH_DIR": dir_b, "LIGHTFLOW_STATE_DIR": sd_root},
+        ),
+        contextlib.redirect_stdout(st_out),
         contextlib.redirect_stderr(st_err),
         self.assertRaises(lib.LightflowSubagentDispatchedError),
     ):
-      cli.status(log_id="i58_run", state_dir=sd_root)
+      cli.status(log_id="i58_run")
     self.assertEqual(st_err.getvalue().count("differs from this run's"), 1)
+    self.assertNotIn(
+        "preserve active LIGHTFLOW_DISPATCH_DIR", st_out.getvalue()
+    )
+    self.assertNotIn("not yet materialized", st_out.getvalue())
+    self.assertIn("recorded dispatch root", st_out.getvalue())
+    self.assertIn(
+        f"Unset LIGHTFLOW_DISPATCH_DIR or set it to {dir_a} before running:",
+        st_out.getvalue(),
+    )
+    self.assertIn(
+        "Note: preserve active LIGHTFLOW_STATE_DIR when running",
+        st_out.getvalue(),
+    )
+    self.assertIsNotNone(cli._last_json_result)
+    assert cli._last_json_result is not None
+    self.assertEqual(
+        cli._last_json_result["env_note"],
+        "Note: preserve active LIGHTFLOW_STATE_DIR when running the resume"
+        " command above.",
+    )
+
+    st_explicit_out = io.StringIO()
+    with (
+        mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_b}),
+        contextlib.redirect_stdout(st_explicit_out),
+        contextlib.redirect_stderr(io.StringIO()),
+        self.assertRaises(lib.LightflowSubagentDispatchedError),
+    ):
+      cli.status(log_id="i58_run", state_dir=sd_root)
+    self.assertNotIn("Note: preserve active", st_explicit_out.getvalue())
+    self.assertIsNotNone(cli._last_json_result)
+    assert cli._last_json_result is not None
+    self.assertIsNone(cli._last_json_result["env_note"])
+
+    st_match_out = io.StringIO()
+    with (
+        mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_a}),
+        contextlib.redirect_stdout(st_match_out),
+        contextlib.redirect_stderr(io.StringIO()),
+        self.assertRaises(lib.LightflowSubagentDispatchedError),
+    ):
+      cli.status(log_id="i58_run", state_dir=sd_root)
+    self.assertIn(
+        "preserve active LIGHTFLOW_DISPATCH_DIR", st_match_out.getvalue()
+    )
 
     with (
         mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_b}),
@@ -11504,6 +11553,46 @@ stages:
           self.assertRaises(lib.LightflowSubagentDispatchedError),
       ):
         cli.start(lightflow=manifest, log_id="i58_def", state_dir=sd_root)
+      def_st_out = io.StringIO()
+      def_st_err = io.StringIO()
+      with (
+          mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_c}),
+          contextlib.redirect_stdout(def_st_out),
+          contextlib.redirect_stderr(def_st_err),
+          self.assertRaises(lib.LightflowSubagentDispatchedError),
+      ):
+        cli.status(log_id="i58_def", state_dir=sd_root)
+      self.assertIn("existing default dispatch root", def_st_out.getvalue())
+      self.assertIn(
+          "Unset LIGHTFLOW_DISPATCH_DIR before running:", def_st_out.getvalue()
+      )
+      self.assertNotIn("or set it to", def_st_out.getvalue())
+      self.assertNotIn("not yet materialized", def_st_out.getvalue())
+      self.assertNotIn("Note: preserve active", def_st_out.getvalue())
+      self.assertEqual(
+          def_st_err.getvalue().count("differs from this run's"), 1
+      )
+
+      def_pm_corrupt = lib.PassportManager("i58_def", state_root=sd_root)
+      corrupt_marker = os.path.join(
+          def_pm_corrupt.resolved_path, ".dispatch_root"
+      )
+      with open(corrupt_marker, "w", encoding="utf-8") as mf:
+        mf.write("relative/bad/path\n")
+      os.chmod(corrupt_marker, 0o600)
+      corrupt_err = io.StringIO()
+      with (
+          mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_c}),
+          contextlib.redirect_stdout(io.StringIO()),
+          contextlib.redirect_stderr(corrupt_err),
+          self.assertRaises(lib.LightflowSubagentDispatchedError),
+      ):
+        cli.status(log_id="i58_def", state_dir=sd_root)
+      self.assertEqual(
+          corrupt_err.getvalue().count("Skipping untrusted or corrupt"), 1
+      )
+      os.remove(corrupt_marker)
+
       with (
           mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_c}),
           contextlib.redirect_stdout(io.StringIO()),
@@ -11532,6 +11621,64 @@ stages:
         )
       self.assertFalse(os.path.exists(def_run_dir))
       self.assertNotIn("differs from this run's", force_err.getvalue())
+
+  def test_issue62_cli_subagent_model_interpolation_dry_run_and_dispatch(
+      self,
+  ) -> None:
+    manifest = self._write(
+        "i62_model/lightflow.yaml",
+        """
+name: oss_i62_model_cli
+stages:
+  - name: lp
+    repeat_until:
+      max_iterations: 2
+      until: "payload.outputs.step.done == true"
+      iteration_vars:
+        tier: ["gemini-2.5-pro", "gemini-2.5-flash"]
+      stages:
+        - name: step
+          subagent_action:
+            prompt_template: "Run pass ${loop.index}"
+            model: "${loop.vars.tier}"
+""",
+    )
+    cli = lib.LightflowRunnerCLI()
+    dry_buf = io.StringIO()
+    with contextlib.redirect_stdout(dry_buf):
+      cli.dry_run(lightflow=manifest)
+    self.assertIn("model=gemini-2.5-pro", dry_buf.getvalue())
+    self.assertIn("model=gemini-2.5-flash", dry_buf.getvalue())
+
+    sd_root = os.path.join(self.temp_dir, "i62_state")
+    with (
+        contextlib.redirect_stdout(io.StringIO()),
+        self.assertRaises(lib.LightflowSubagentDispatchedError) as d1,
+    ):
+      cli.start(lightflow=manifest, log_id="i62_run", state_dir=sd_root)
+    b1 = d1.exception.bundle
+    self.assertIsNotNone(b1)
+    assert b1 is not None
+    with open(b1.manifest_path, encoding="utf-8") as mf:
+      m1 = json.load(mf)
+    self.assertEqual(m1["stages"][0]["model"], "gemini-2.5-pro")
+
+    with (
+        contextlib.redirect_stdout(io.StringIO()),
+        self.assertRaises(lib.LightflowSubagentDispatchedError) as d2,
+    ):
+      cli.resume(
+          log_id="i62_run",
+          state_dir=sd_root,
+          stage="lp__1__step",
+          payload='{"done": false}',
+      )
+    b2 = d2.exception.bundle
+    self.assertIsNotNone(b2)
+    assert b2 is not None
+    with open(b2.manifest_path, encoding="utf-8") as mf:
+      m2 = json.load(mf)
+    self.assertEqual(m2["stages"][0]["model"], "gemini-2.5-flash")
 
 
 if __name__ == "__main__":

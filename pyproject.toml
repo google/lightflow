@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lightflow-dag"
-version = "0.9.5"
+version = "0.9.6"
 description = "Lightweight, local-first deterministic DAG workflow engine with operator gates, parallel execution, and isolated subagent stages for AI agents."
 readme = "README.md"
 license = {text = "Apache-2.0"}

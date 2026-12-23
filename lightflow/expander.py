@@ -21,6 +21,7 @@ import copy
 import dataclasses
 import graphlib
 import keyword
+import math
 from typing import Any, Collection, Mapping, Optional, Sequence
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
@@ -1135,8 +1136,9 @@ def _eval_static_loop_expr(
     ctx: _LoopIterCtx,
     *,
     context_label: str,
+    field_kind: str = "static_kwargs / dry_run_output",
 ) -> Any:
-  """Evaluates a compile-time-only `loop.*` expression for `static_kwargs`."""
+  """Evaluates a compile-time-only `loop.*` expression for static fields."""
   try:
     raw_tree = cel_lite.parse_expression(expr)
   except (SyntaxError, TypeError) as exc:
@@ -1146,20 +1148,39 @@ def _eval_static_loop_expr(
     ) from exc
   if raw_tree is None:
     return ""
+  is_action_struct = field_kind == "static_kwargs / dry_run_output"
   for sub in ast.walk(raw_tree):
     if _is_payload_node(sub):
+      if is_action_struct:
+        hint = (
+            "read runtime values from the action's `payload` argument (or"
+            " `loop['outputs']` with `loop=None`) instead."
+        )
+      else:
+        hint = (
+            "use static loop.* / loop.vars.* values or separate run_if"
+            " stages instead."
+        )
       raise cel_lite.EngineError(
           f"repeat_until '{ctx.loop_name}' ({context_label}): runtime"
-          " 'payload.*' cannot be interpolated into compile-time static_kwargs"
-          " / dry_run_output; read runtime values from the action's `payload`"
-          " argument (or `loop['outputs']` with `loop=None`) instead."
+          f" 'payload.*' cannot be interpolated into compile-time {field_kind};"
+          f" {hint}"
       )
     if _is_loop_attr(sub, "prev"):
+      if is_action_struct:
+        hint = (
+            "declare `loop=None` on the Python action and read `loop['prev']`"
+            " instead."
+        )
+      else:
+        hint = (
+            "use static loop.* / loop.vars.* values or separate run_if"
+            " stages instead."
+        )
       raise cel_lite.EngineError(
           f"repeat_until '{ctx.loop_name}' ({context_label}): runtime"
           " 'loop.prev.*' cannot be interpolated into compile-time"
-          " static_kwargs / dry_run_output; declare `loop=None` on the Python"
-          " action and read `loop['prev']` instead."
+          f" {field_kind}; {hint}"
       )
     if (
         isinstance(sub, ast.Call)
@@ -1168,8 +1189,7 @@ def _eval_static_loop_expr(
     ):
       raise cel_lite.EngineError(
           f"repeat_until '{ctx.loop_name}' ({context_label}): runtime"
-          f" '{sub.func.id}()' cannot be used inside compile-time"
-          " static_kwargs / dry_run_output."
+          f" '{sub.func.id}()' cannot be used inside compile-time {field_kind}."
       )
   rewritten = _rewrite_cel_expr(expr, ctx, context_label=context_label)
   rewritten_tree = cel_lite.parse_expression(rewritten)
@@ -1177,10 +1197,14 @@ def _eval_static_loop_expr(
   if undef:
     raise cel_lite.EngineError(
         f"repeat_until '{ctx.loop_name}' ({context_label}): undefined"
-        f" identifier '{undef[0]}' in static_kwargs / dry_run_output expression"
-        f" {expr!r}."
+        f" identifier '{undef[0]}' in {field_kind} expression {expr!r}."
     )
-  return cel_lite.evaluate_cel(rewritten, {}, strict=True)
+  try:
+    return cel_lite.evaluate_cel(rewritten, {}, strict=True)
+  except cel_lite.EngineError as exc:
+    raise type(exc)(
+        f"repeat_until '{ctx.loop_name}' ({context_label}): {exc}"
+    ) from exc
 
 
 def _rewrite_static_value(
@@ -1188,17 +1212,26 @@ def _rewrite_static_value(
     ctx: _LoopIterCtx,
     *,
     context_label: str,
+    field_kind: str = "static_kwargs / dry_run_output",
 ) -> Any:
-  """Recursively substitutes `${loop.*}` in `static_kwargs`/`dry_run_output`."""
+  """Recursively substitutes `${loop.*}` in compile-time static fields."""
   if isinstance(value, dict):
     return {
-        k: _rewrite_static_value(v, ctx, context_label=f"{context_label}.{k}")
+        k: _rewrite_static_value(
+            v,
+            ctx,
+            context_label=f"{context_label}.{k}",
+            field_kind=field_kind,
+        )
         for k, v in value.items()
     }
   if isinstance(value, list):
     return [
         _rewrite_static_value(
-            item, ctx, context_label=f"{context_label}[{idx}]"
+            item,
+            ctx,
+            context_label=f"{context_label}[{idx}]",
+            field_kind=field_kind,
         )
         for idx, item in enumerate(value)
     ]
@@ -1216,14 +1249,32 @@ def _rewrite_static_value(
       return chunks[0][1]
     if len(chunks) == 1 and chunks[0][0] == "expr":
       return _eval_static_loop_expr(
-          chunks[0][1], ctx, context_label=context_label
+          chunks[0][1],
+          ctx,
+          context_label=context_label,
+          field_kind=field_kind,
       )
     parts: list[str] = []
     for kind, content in chunks:
       if kind == "text":
         parts.append(content)
       else:
-        val = _eval_static_loop_expr(content, ctx, context_label=context_label)
+        val = _eval_static_loop_expr(
+            content,
+            ctx,
+            context_label=context_label,
+            field_kind=field_kind,
+        )
+        if field_kind == "subagent_action.model" and (
+            isinstance(val, bool)
+            or not isinstance(val, (str, int, float))
+            or (isinstance(val, float) and not math.isfinite(val))
+        ):
+          raise cel_lite.EngineError(
+              f"repeat_until '{ctx.loop_name}' ({context_label}): model"
+              " template interpolation must evaluate to a string or finite"
+              f" number, got {val!r}."
+          )
         parts.append(cel_lite.format_cel_string(val))
     return "".join(parts)
   return value
@@ -1696,6 +1747,37 @@ def _rewrite_expanded_inner_stage(
           context_label=f"{ctx_base}.subagent_action.role_template",
           allow_iter1_prev=body_allow_prev,
       )
+    if sub.model and "${" in sub.model:
+      if "\n" in sub.model or "\r" in sub.model:
+        raise cel_lite.EngineError(
+            f"repeat_until '{ctx.loop_name}'"
+            f" ({ctx_base}.subagent_action.model): model template must be a"
+            " single-line string (no literal newlines)."
+        )
+      rewritten_model = _rewrite_static_value(
+          sub.model.strip(),
+          ctx,
+          context_label=f"{ctx_base}.subagent_action.model",
+          field_kind="subagent_action.model",
+      )
+      if (
+          not isinstance(rewritten_model, str)
+          or not rewritten_model.strip()
+          or "\n" in rewritten_model
+          or "\r" in rewritten_model
+      ):
+        raise cel_lite.EngineError(
+            f"repeat_until '{ctx.loop_name}'"
+            f" ({ctx_base}.subagent_action.model): expanded model must be a"
+            f" non-empty single-line string, got {rewritten_model!r}."
+        )
+      if "${" in rewritten_model:
+        raise cel_lite.EngineError(
+            f"repeat_until '{ctx.loop_name}'"
+            f" ({ctx_base}.subagent_action.model): expanded model contains"
+            f" unresolved '${{...}}' template syntax ({rewritten_model!r})."
+        )
+      sub.model = rewritten_model.strip()
     if sub.context_files:
       rewritten_files = [
           _rewrite_cel_expr(
