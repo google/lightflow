@@ -11494,6 +11494,19 @@ stages:
     self.assertIsNotNone(cli._last_json_result)
     assert cli._last_json_result is not None
     self.assertIsNone(cli._last_json_result["env_note"])
+    disp_json = cli._last_json_result["dispatched"]
+    self.assertIsNone(disp_json["batch_dir"])
+    self.assertIsNone(disp_json["manifest_path"])
+    self.assertIsNone(disp_json["runner_script_path"])
+    self.assertEqual(
+        disp_json["dispatch_root_mismatch"],
+        {
+            "active_root": dir_b,
+            "expected_root": dir_a,
+            "expected_is_default": False,
+            "hint": f"Unset LIGHTFLOW_DISPATCH_DIR or set it to {dir_a}.",
+        },
+    )
 
     st_match_out = io.StringIO()
     with (
@@ -11506,6 +11519,12 @@ stages:
     self.assertIn(
         "preserve active LIGHTFLOW_DISPATCH_DIR", st_match_out.getvalue()
     )
+    self.assertIsNotNone(cli._last_json_result)
+    assert cli._last_json_result is not None
+    self.assertNotIn(
+        "dispatch_root_mismatch", cli._last_json_result["dispatched"]
+    )
+    self.assertIsNotNone(cli._last_json_result["dispatched"]["manifest_path"])
 
     with (
         mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_b}),
@@ -11572,6 +11591,19 @@ stages:
       self.assertEqual(
           def_st_err.getvalue().count("differs from this run's"), 1
       )
+      self.assertIsNotNone(cli._last_json_result)
+      assert cli._last_json_result is not None
+      def_disp_json = cli._last_json_result["dispatched"]
+      self.assertIsNone(def_disp_json["batch_dir"])
+      self.assertIsNone(def_disp_json["manifest_path"])
+      self.assertIsNone(def_disp_json["runner_script_path"])
+      self.assertTrue(
+          def_disp_json["dispatch_root_mismatch"]["expected_is_default"]
+      )
+      self.assertEqual(
+          def_disp_json["dispatch_root_mismatch"]["hint"],
+          "Unset LIGHTFLOW_DISPATCH_DIR.",
+      )
 
       def_pm_corrupt = lib.PassportManager("i58_def", state_root=sd_root)
       corrupt_marker = os.path.join(
@@ -11622,6 +11654,59 @@ stages:
       self.assertFalse(os.path.exists(def_run_dir))
       self.assertNotIn("differs from this run's", force_err.getvalue())
 
+    par_manifest = self._write(
+        "i58_par/lightflow.yaml",
+        """
+name: oss_i58_par_wf
+strict_expressions: true
+max_concurrency: 2
+stages:
+  - name: sa
+    subagent_action:
+      prompt_template: "A"
+  - name: sb
+    subagent_action:
+      prompt_template: "B"
+""",
+    )
+    with (
+        mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_a}),
+        contextlib.redirect_stdout(io.StringIO()),
+        self.assertRaises(lib.LightflowSubagentDispatchedError),
+    ):
+      cli.start(lightflow=par_manifest, log_id="i58_multi", state_dir=sd_root)
+    pm_multi = lib.PassportManager("i58_multi", state_root=sd_root)
+    pp_multi = pm_multi.load_passport()
+    self.assertIsNotNone(pp_multi)
+    assert pp_multi is not None
+    st_b = engine.add_stamp(
+        pp_multi,
+        "sb",
+        schema.StampStatus.PENDING,
+        "Dispatched in secondary batch",
+        reason=schema.StampReason.SUBAGENT_DISPATCH,
+    )
+    st_b.dispatch_id = "d0099_otherbatch"
+    pm_multi.save_passport(pp_multi)
+    with (
+        mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_b}),
+        contextlib.redirect_stdout(io.StringIO()),
+        contextlib.redirect_stderr(io.StringIO()),
+        self.assertRaises(lib.LightflowSubagentDispatchedError),
+    ):
+      cli.status(log_id="i58_multi", state_dir=sd_root)
+    self.assertIsNotNone(cli._last_json_result)
+    assert cli._last_json_result is not None
+    disp_multi = cli._last_json_result["dispatched"]
+    self.assertEqual(
+        disp_multi["dispatch_root_mismatch"]["expected_root"], dir_a
+    )
+    self.assertEqual(len(disp_multi["batches"]), 2)
+    for b_entry in disp_multi["batches"]:
+      self.assertIsNone(b_entry["batch_dir"])
+      self.assertIsNone(b_entry["manifest_path"])
+      self.assertIsNone(b_entry["runner_script_path"])
+
   def test_issue62_cli_subagent_model_interpolation_dry_run_and_dispatch(
       self,
   ) -> None:
@@ -11639,6 +11724,7 @@ stages:
       stages:
         - name: step
           subagent_action:
+            role_template: "Worker Pass ${loop.index}"
             prompt_template: "Run pass ${loop.index}"
             model: "${loop.vars.tier}"
 """,
@@ -11663,6 +11749,14 @@ stages:
       m1 = json.load(mf)
     self.assertEqual(m1["stages"][0]["model"], "gemini-2.5-pro")
 
+    st_buf = io.StringIO()
+    with (
+        contextlib.redirect_stdout(st_buf),
+        self.assertRaises(lib.LightflowSubagentDispatchedError),
+    ):
+      cli.status(log_id="i62_run", state_dir=sd_root)
+    self.assertIn("role=Worker Pass 1, model=gemini-2.5-pro", st_buf.getvalue())
+
     with (
         contextlib.redirect_stdout(io.StringIO()),
         self.assertRaises(lib.LightflowSubagentDispatchedError) as d2,
@@ -11679,6 +11773,131 @@ stages:
     with open(b2.manifest_path, encoding="utf-8") as mf:
       m2 = json.load(mf)
     self.assertEqual(m2["stages"][0]["model"], "gemini-2.5-flash")
+
+  def test_dry_run_blocked_status_and_compact_collector_render(self) -> None:
+    manifest = self._write(
+        "blocked_compact/lightflow.yaml",
+        """
+name: oss_blocked_compact
+strict_expressions: true
+stages:
+  - name: prep
+    run_if: "payload.run_prep == true"
+    subagent_action:
+      prompt_template: "Prep"
+  - name: lp
+    run_after: [prep]
+    repeat_until:
+      max_iterations: 2
+      until: "payload.outputs.join.ok == true"
+      on_max_iterations: FAIL
+      stages:
+        - name: init
+          run_if: "loop.is_first"
+          subagent_action:
+            prompt_template: "Init"
+        - name: ref
+          run_if: "!loop.is_first"
+          subagent_action:
+            prompt_template: "Ref"
+        - name: join
+          run_after: [init, ref]
+          trigger_rule: NONE_FAILED
+          subagent_action:
+            prompt_template: "Join"
+            json_schema:
+              type: object
+              required: [ok]
+              properties:
+                ok:
+                  const: false
+  - name: publish
+    run_after: [lp]
+    subagent_action:
+      prompt_template: "Publish"
+""",
+    )
+    cli = lib.LightflowRunnerCLI()
+    dry_buf = io.StringIO()
+    with (
+        contextlib.redirect_stdout(dry_buf),
+        self.assertRaises(lib.LightflowRunFailedError),
+    ):
+      cli.dry_run(
+          lightflow=manifest,
+          payload=(
+              '{"run_prep": true, "outputs": {"lp__1__init": {},'
+              ' "lp__1__join": {"ok": false}, "lp__2__ref": {},'
+              ' "lp__2__join": {"ok": false}}}'
+          ),
+      )
+    out = dry_buf.getvalue()
+    self.assertIn("Status: [BLOCKED]", out)
+    self.assertIn("1 blocked", out)
+    self.assertNotIn("succeeded('lp__1__init')", out)
+    self.assertNotIn("succeeded('lp__2__init')", out)
+    self.assertNotIn("Condition '' ->", out)
+    self.assertIsNotNone(cli._last_json_result)
+    assert cli._last_json_result is not None
+    self.assertEqual(cli._last_json_result["summary"]["blocked"], 1)
+
+    skip_buf = io.StringIO()
+    with contextlib.redirect_stdout(skip_buf):
+      cli.dry_run(lightflow=manifest, payload='{"run_prep": false}')
+    skip_out = skip_buf.getvalue()
+    self.assertIn(
+        "Condition 'upstream loop dependency skipped' -> False", skip_out
+    )
+    self.assertNotIn("Condition '' ->", skip_out)
+    self.assertNotIn("succeeded('lp__1__init')", skip_out)
+
+    rend_buf = io.StringIO()
+    with contextlib.redirect_stdout(rend_buf):
+      cli.render(lightflow=manifest)
+    self.assertNotIn("succeeded('lp__1__init')", rend_buf.getvalue())
+    self.assertNotIn("succeeded('lp__2__init')", rend_buf.getvalue())
+
+    viz_html = visualizer.generate_visualizer_html(
+        engine.load_lightflow(manifest)
+    )
+    self.assertIn('"lp": ""', viz_html)
+    self.assertIn('"lp__1__join": ""', viz_html)
+    self.assertIn("function getDisplayRunIf(", viz_html)
+
+    col_manifest = self._write(
+        "collapsed_blocked/lightflow.yaml",
+        """
+name: oss_collapsed_blocked
+strict_expressions: true
+stages:
+  - name: lp_col
+    repeat_until:
+      max_iterations: 4
+      until: "payload.outputs.step.done == true"
+      stages:
+        - name: step
+          post_condition: "payload.force_fail == true"
+          subagent_action:
+            prompt_template: "Step"
+        - name: after_step
+          run_after: [step]
+          subagent_action:
+            prompt_template: "After"
+""",
+    )
+    col_buf = io.StringIO()
+    with (
+        contextlib.redirect_stdout(col_buf),
+        self.assertRaises(lib.LightflowRunFailedError),
+    ):
+      cli.dry_run(lightflow=col_manifest, payload='{"force_fail": false}')
+    col_out = col_buf.getvalue()
+    self.assertRegex(
+        col_out, r"\.\.\. \[lp_col\] iteration 3 validated \(.*blocked"
+    )
+    self.assertIsNotNone(cli._last_json_result)
+    assert cli._last_json_result is not None
+    self.assertGreaterEqual(cli._last_json_result["summary"]["blocked"], 2)
 
 
 if __name__ == "__main__":

@@ -330,6 +330,7 @@ def build_run_json_result(
     dispatched: Sequence[str] = (),
     dispatched_id: str = "",
     dispatch_dir: str = "",
+    dispatch_mismatch_info: Optional[tuple[str, str, bool]] = None,
     bundle: Any = None,
     receipt_statuses: Optional[Mapping[str, tuple[str, str]]] = None,
     paused: Sequence[str] = (),
@@ -426,7 +427,12 @@ def build_run_json_result(
     runner_script_path = (
         getattr(bundle, "runner_script_path", "") if bundle is not None else ""
     )
-    if bundle is None and did and dispatch_dir:
+    if (
+        bundle is None
+        and did
+        and dispatch_dir
+        and dispatch_mismatch_info is None
+    ):
       try:
         batch_dir = engine.subagent_dispatch.batch_dir_for_dispatch(
             dispatch_dir, did
@@ -459,13 +465,26 @@ def build_run_json_result(
         "resume_command": resume_command or None,
         "receipts": receipts_map,
     }
+    if dispatch_mismatch_info is not None:
+      env_root, prev_root, prev_is_default = dispatch_mismatch_info
+      _, restore_hint = (
+          engine.subagent_dispatch.format_dispatch_mismatch_labels(
+              prev_root, prev_is_default
+          )
+      )
+      dispatched_obj["dispatch_root_mismatch"] = {
+          "active_root": env_root,
+          "expected_root": prev_root,
+          "expected_is_default": prev_is_default,
+          "hint": f"{restore_hint[0].upper()}{restore_hint[1:]}.",
+      }
     if len(by_did) > 1:
       batches_list: list[dict[str, Any]] = []
       for b_did, b_stages in by_did.items():
         b_dir = ""
         b_man = ""
         b_run = ""
-        if dispatch_dir:
+        if dispatch_dir and dispatch_mismatch_info is None:
           try:
             b_dir = engine.subagent_dispatch.batch_dir_for_dispatch(
                 dispatch_dir, b_did

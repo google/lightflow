@@ -2107,7 +2107,11 @@ class LightflowEngine(
         display_run_if, _, _ = self._loop_metadata.compact_run_if(
             stage_name, stage.run_if
         )
-        shown_run_if = self._redact(display_run_if, payload_dict)
+        shown_run_if = (
+            self._redact(display_run_if, payload_dict)
+            if display_run_if
+            else "upstream loop dependency skipped"
+        )
         add_stamp(
             passport,
             stage_name,

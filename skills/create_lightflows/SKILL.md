@@ -316,20 +316,23 @@ def fetch_metrics(
     (single-line dynamic title), `subagent_type` (explicit host override, e.g.
     `research`, `self`, `Explore`), `workspace` (`INHERIT`/`inherit`,
     `BRANCH`/`branch`, `SHARE`/`share`; `branch`/`share` are ephemeral —
-    commit/push or return patches in JSON output), `model`, `inherit_context`
-    (`false` default; set `true` to forward bounded parent context), and
-    `max_repairs` (`0`–`10`, default `0`: automatic exit-6 re-dispatch with
-    redacted failure feedback when `json_schema`, serialization, or
-    `post_condition` fails). Subagent outputs are always written strictly to
-    `payload.outputs.<stage>` (even when `max_concurrency: 1`). Supports
-    stage-level `timeout_seconds`, `post_condition`, `protected_paths`,
-    `effects`, and `rollback_action` (not `retry_policy`); `secret_keys` are
-    rejected in `prompt`/`prompt_template`, `role_template`, `context_files`,
-    and repair-enabled `post_condition` at compile time and redacted at runtime.
-    Exits with code `6` (`DISPATCHED`). Use `operator_action` (`exit 2`) when
-    you need the main agent or a human with full conversation context; use
-    `subagent_action` (`exit 6`) when you want isolated subagent(s) with
-    controlled files and tools. See `examples/subagent_review_pipeline/`:
+    commit/push or return patches in JSON output), `model` (static model name;
+    inside `repeat_until`, supports compile-time `${loop.*}` / `${loop.vars.*}`
+    templates — quote YAML version strings like `"3.0"` so YAML does not parse
+    floats), `inherit_context` (`false` default; set `true` to forward bounded
+    parent context), and `max_repairs` (`0`–`10`, default `0`: automatic exit-6
+    re-dispatch with redacted failure feedback when `json_schema`,
+    serialization, or `post_condition` fails). Subagent outputs are always
+    written strictly to `payload.outputs.<stage>` (even when
+    `max_concurrency: 1`). Supports stage-level `timeout_seconds`,
+    `post_condition`, `protected_paths`, `effects`, and `rollback_action` (not
+    `retry_policy`); `secret_keys` are rejected in `prompt`/`prompt_template`,
+    `role_template`, `context_files`, and repair-enabled `post_condition` at
+    compile time and redacted at runtime. Exits with code `6` (`DISPATCHED`).
+    Use `operator_action` (`exit 2`) when you need the main agent or a human
+    with full conversation context; use `subagent_action` (`exit 6`) when you
+    want isolated subagent(s) with controlled files and tools. See
+    `examples/subagent_review_pipeline/`:
 
     ```yaml
     - name: breaking_check
@@ -416,18 +419,24 @@ def fetch_metrics(
     `loop.index` (`1..N`), `loop.is_first`, `loop.is_last`,
     `loop.max_iterations`, `loop.vars.<k>`, `loop.prev.<inner>.<field>` (guard
     on pass 1 with `!loop.is_first`, `loop.is_first ? ... : ...`, or
-    `has(loop.prev.<inner>.<field>)`), and `payload.outputs.<inner>` (never
-    `loop.*` outside the loop). Inner stages and collector `<loop>` always write
-    outputs-only (`payload.outputs.<stage>`). Inside Python `actions.py`, inner
-    `python_action`, `poll_tick_action`, and `rollback_action` callables can opt
-    into loop context by declaring `loop: dict[str, Any] | None = None` (or
-    setting `fn.supports_loop = True`; never injected into `**kwargs`, stays
-    `None` outside a loop, and `static_kwargs` cannot declare reserved key
-    `"loop"` inside `repeat_until`). The injected `loop` dict provides `name`,
-    `stage`, `index`, `max_iterations`, `is_first`, `is_last`, `vars`, `outputs`
-    (unmangled current-pass ancestor outputs, plus self on rollback/polling),
-    and `prev` (unmangled prior-pass outputs, `{}` on pass 1; skipped stages
-    omitted; deep-copied; also injected during `dry_run`) — no manual
+    `has(loop.prev.<inner>.<field>)`; inner stages whose `run_if` statically
+    folds to `false` on pass 1—such as `run_if: "!loop.is_first"`—and their
+    `ALL_SUCCESS` dependents can reference `loop.prev.<inner>` directly without
+    pass-1 ternary guards), and `payload.outputs.<inner>` (never `loop.*`
+    outside the loop). Inside `repeat_until`, `subagent_action.model` also
+    expands compile-time `${loop.*}` / `${loop.vars.*}` templates (quote numeric
+    version suffixes like `"3.0"` in YAML). Inner stages and collector `<loop>`
+    always write outputs-only (`payload.outputs.<stage>`). Inside Python
+    `actions.py`, inner `python_action`, `poll_tick_action`, and
+    `rollback_action` callables can opt into loop context by declaring
+    `loop: dict[str, Any] | None = None` (or setting `fn.supports_loop = True`;
+    never injected into `**kwargs`, stays `None` outside a loop, and
+    `static_kwargs` cannot declare reserved key `"loop"` inside `repeat_until`).
+    The injected `loop` dict provides `name`, `stage`, `index`,
+    `max_iterations`, `is_first`, `is_last`, `vars`, `outputs` (unmangled
+    current-pass ancestor outputs, plus self on rollback/polling), and `prev`
+    (unmangled prior-pass outputs, `{}` on pass 1; skipped stages omitted;
+    deep-copied; also injected during `dry_run`) — no manual
     `f"{loop}__{pass_idx}__{inner}"` key-mangling needed. For an
     `operator_action` inside `repeat_until`, resolve with `--resolution=APPROVE`
     plus a verdict/score field checked by `until` (`--resolution=REJECT` fails

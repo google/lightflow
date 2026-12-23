@@ -8645,6 +8645,149 @@ stages {
           " !(payload.outputs.step.done == true) && (payload.go == true)",
       )
 
+  def test_compact_run_if_hides_non_entry_join_and_collector_wrappers(
+      self,
+  ) -> None:
+    wf = schema.Lightflow.from_dict({
+        "name": "oss_split_phase_compact",
+        "stages": [
+            {
+                "name": "prep",
+                "run_if": "payload.run_prep == true",
+                "subagent_action": {"prompt_template": "Prep"},
+            },
+            {
+                "name": "lp",
+                "run_after": ["prep"],
+                "repeat_until": {
+                    "max_iterations": 2,
+                    "until": "payload.outputs.join.done == true",
+                    "stages": [
+                        {
+                            "name": "init",
+                            "run_if": "loop.is_first",
+                            "subagent_action": {"prompt_template": "Init"},
+                        },
+                        {
+                            "name": "refine",
+                            "run_if": "!loop.is_first",
+                            "subagent_action": {"prompt_template": "Refine"},
+                        },
+                        {
+                            "name": "join",
+                            "run_after": ["init", "refine"],
+                            "trigger_rule": "NONE_FAILED",
+                            "subagent_action": {"prompt_template": "Join"},
+                        },
+                    ],
+                },
+            },
+        ],
+    })
+    eng = engine.LightflowEngine(wf, subagent_executor=lambda _: {"done": True})
+    eng.compile()
+    by_name = {s.name: s for s in eng.workflow.stages}
+    col_disp, _, _ = eng.loop_metadata.compact_run_if(
+        "lp", by_name["lp"].run_if
+    )
+    self.assertEqual(col_disp, "")
+    join1_disp, is_entry_1, _ = eng.loop_metadata.compact_run_if(
+        "lp__1__join", by_name["lp__1__join"].run_if
+    )
+    self.assertEqual(join1_disp, "")
+    self.assertFalse(is_entry_1)
+    join2_disp, is_entry, _ = eng.loop_metadata.compact_run_if(
+        "lp__2__join", by_name["lp__2__join"].run_if
+    )
+    self.assertEqual(join2_disp, "!(payload.outputs.join.done == true)")
+    self.assertFalse(is_entry)
+
+    pp = schema.Passport()
+    engine.set_payload(pp.payload, {"run_prep": True})
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+      eng.execute(pp)
+    self.assertNotIn("succeeded('lp__2__", buf.getvalue())
+    j2_stamps = [s for s in pp.stamps if s.stage_name == "lp__2__join"]
+    self.assertEqual(len(j2_stamps), 1)
+    self.assertEqual(
+        j2_stamps[0].message,
+        "Skipped via condition: !(payload.outputs.join.done == true)",
+    )
+
+    pp_skip = schema.Passport()
+    engine.set_payload(pp_skip.payload, {"run_prep": False})
+    skip_buf = io.StringIO()
+    with contextlib.redirect_stdout(skip_buf):
+      eng.execute(pp_skip)
+    self.assertNotIn("succeeded(", skip_buf.getvalue())
+    j1_skip = [s for s in pp_skip.stamps if s.stage_name == "lp__1__join"]
+    self.assertEqual(len(j1_skip), 1)
+    self.assertEqual(
+        j1_skip[0].message,
+        "Skipped via condition: upstream loop dependency skipped",
+    )
+    col_stamps = [s for s in pp_skip.stamps if s.stage_name == "lp"]
+    self.assertEqual(len(col_stamps), 1)
+    self.assertEqual(
+        col_stamps[0].message,
+        "Skipped via condition: upstream loop dependency skipped",
+    )
+
+    wf2 = schema.Lightflow.from_dict({
+        "name": "oss_split_phase_outer_inner_compact",
+        "stages": [
+            {
+                "name": "prep",
+                "subagent_action": {"prompt_template": "Prep"},
+            },
+            {
+                "name": "lp",
+                "run_after": ["prep"],
+                "run_if": "payload.allow_loop == true",
+                "repeat_until": {
+                    "max_iterations": 2,
+                    "until": "payload.outputs.join.done == true",
+                    "stages": [
+                        {
+                            "name": "init",
+                            "run_if": "loop.is_first",
+                            "subagent_action": {"prompt_template": "Init"},
+                        },
+                        {
+                            "name": "join",
+                            "run_after": ["init"],
+                            "trigger_rule": "NONE_FAILED",
+                            "run_if": "payload.allow_join == true",
+                            "subagent_action": {"prompt_template": "Join"},
+                        },
+                    ],
+                },
+            },
+        ],
+    })
+    eng2 = engine.LightflowEngine(
+        wf2, subagent_executor=lambda _: {"done": True}
+    )
+    eng2.compile()
+    by_name2 = {s.name: s for s in eng2.workflow.stages}
+    self.assertEqual(
+        eng2.loop_metadata.compact_run_if("lp", by_name2["lp"].run_if)[0],
+        "payload.allow_loop == true",
+    )
+    self.assertEqual(
+        eng2.loop_metadata.compact_run_if(
+            "lp__1__join", by_name2["lp__1__join"].run_if
+        )[0],
+        "(payload.allow_loop == true) && (payload.allow_join == true)",
+    )
+    self.assertEqual(
+        eng2.loop_metadata.compact_run_if(
+            "lp__2__join", by_name2["lp__2__join"].run_if
+        )[0],
+        "!(payload.outputs.join.done == true) && (payload.allow_join == true)",
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

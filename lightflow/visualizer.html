@@ -633,6 +633,15 @@
       return meta.collectors[loopName];
     }
 
+    function getDisplayRunIf(stage) {
+      if (!stage || !stage.run_if) return "";
+      const compactMap = getLoopMeta()?.compact_run_if;
+      if (compactMap && Object.prototype.hasOwnProperty.call(compactMap, stage.name)) {
+        return String(compactMap[stage.name]);
+      }
+      return String(stage.run_if);
+    }
+
     function computeLoopIterationStates(loopName, spec) {
       const maxIters = Number(spec.max_iterations || 0);
       const bodyStages = Array.isArray(spec.body_stage_names) ? spec.body_stage_names : [];
@@ -1398,11 +1407,12 @@
           path.setAttribute("d", `M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`);
           path.setAttribute("fill", "none");
           path.setAttribute("stroke-width", "2.5");
+          const displayRunIf = getDisplayRunIf(stage);
           if (bridged) {
             path.setAttribute("stroke", "#22d3ee");
             path.setAttribute("stroke-dasharray", "4 4");
             path.setAttribute("marker-end", "url(#arrow-loop)");
-          } else if (stage.run_if) {
+          } else if (displayRunIf) {
             path.setAttribute("stroke", "#f59e0b");
             path.setAttribute("stroke-dasharray", "5 5");
             path.setAttribute("marker-end", "url(#arrow-cond)");
@@ -1413,13 +1423,8 @@
           edgesGroup.appendChild(path);
         });
 
-        if (stage.run_if && parentCount > 0) {
-          const compactMap = getLoopMeta()?.compact_run_if;
-          const rawCond = String(
-            compactMap && Object.prototype.hasOwnProperty.call(compactMap, stage.name)
-              ? compactMap[stage.name]
-              : stage.run_if
-          );
+        const rawCond = getDisplayRunIf(stage);
+        if (rawCond && parentCount > 0) {
           const shortCond = rawCond.length > 34 ? `${rawCond.slice(0, 31)}...` : rawCond;
           const labelText = `if: ${shortCond}`;
           const pillW = Math.min(252, Math.max(48, Math.round(labelText.length * 6.2 + 14)));
@@ -1538,7 +1543,7 @@
               </span>
               <div class="flex items-center gap-1 shrink-0">
                 ${iterChip}
-                ${stage.run_if ? '<span class="text-amber-400 font-mono text-[11px] font-semibold" title="Conditional">⚡if</span>' : ''}
+                ${getDisplayRunIf(stage) ? '<span class="text-amber-400 font-mono text-[11px] font-semibold" title="Conditional">⚡if</span>' : ''}
               </div>
             </div>
           </div>
@@ -1776,13 +1781,10 @@
       document.getElementById("inspect-parents").textContent = parents;
 
       const condBox = document.getElementById("inspect-condition-box");
-      if (stage.run_if) {
+      const displayCond = getDisplayRunIf(stage);
+      if (displayCond) {
         condBox.classList.remove("hidden");
-        const compactMap = getLoopMeta()?.compact_run_if;
-        document.getElementById("inspect-condition").textContent =
-          compactMap && Object.prototype.hasOwnProperty.call(compactMap, stage.name)
-            ? compactMap[stage.name]
-            : stage.run_if;
+        document.getElementById("inspect-condition").textContent = displayCond;
       } else {
         condBox.classList.add("hidden");
       }

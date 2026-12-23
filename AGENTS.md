@@ -11,7 +11,7 @@ When working via a shell/bash tool (`python3 -m lightflow` is equivalent to
 `lightflow` whenever the console script is not on `PATH`):
 
 ```bash
-# 1. Validate manifest
+# 1. Validate manifest (or print CLI version with `lightflow --version`)
 lightflow dry_run --lightflow=lightflow.yaml
 
 # 2. Start run (supports --payload='{...}', --payload=@file.json, --payload_file=file.json,

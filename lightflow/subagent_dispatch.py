@@ -477,7 +477,7 @@ def read_recorded_dispatch_root(state_dir: str) -> str:
     return ""
 
 
-def _format_dispatch_mismatch_labels(
+def format_dispatch_mismatch_labels(
     previous_root: str, previous_is_default: bool
 ) -> tuple[str, str]:
   """Returns `(prev_label, restore_hint)` for a mismatched dispatch root."""
@@ -546,7 +546,7 @@ def _resolve_run_dispatch_root(
     restore_hint = ""
     if mismatch_info is not None:
       _, previous_root, previous_is_default = mismatch_info
-      prev_label, restore_hint = _format_dispatch_mismatch_labels(
+      prev_label, restore_hint = format_dispatch_mismatch_labels(
           previous_root, previous_is_default
       )
     if not create_root:
@@ -1949,8 +1949,15 @@ def _format_status_dispatch_body(
       if s_name in pending_set:
         schema_str = json.dumps(st.get("json_schema") or default_json_schema())
         toolset_str = format_toolset_label(str(st.get("toolset", "READ_WRITE")))
+        meta_parts = [f"toolset={toolset_str}"]
+        role_val = st.get("role")
+        if isinstance(role_val, str) and role_val:
+          meta_parts.append(f"role={role_val}")
+        model_val = st.get("model")
+        if isinstance(model_val, str) and model_val:
+          meta_parts.append(f"model={model_val}")
         lines.append(
-            f"  Pending '{s_name}' [toolset={toolset_str}]: Output"
+            f"  Pending '{s_name}' [{', '.join(meta_parts)}]: Output"
             f" Schema={schema_str}"
         )
         cf_list = st.get("context_files")
@@ -2059,7 +2066,7 @@ def format_status_dispatch_hint(
       bundle_valid = not extra_uncompleted
   if mismatch_info is not None and not bundle_valid:
     env_root, prev_root, prev_is_default = mismatch_info
-    prev_label, restore_hint = _format_dispatch_mismatch_labels(
+    prev_label, restore_hint = format_dispatch_mismatch_labels(
         prev_root, prev_is_default
     )
     lines.append(

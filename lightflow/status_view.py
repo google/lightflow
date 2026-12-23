@@ -337,7 +337,12 @@ def _print_dispatched_subagents_status(
     *,
     has_failures: bool = False,
     payload_dict: Optional[dict[str, Any]] = None,
-) -> tuple[str, dict[str, tuple[str, str]], str, bool]:
+) -> tuple[
+    str,
+    dict[str, tuple[str, str]],
+    str,
+    Optional[tuple[str, str, bool]],
+]:
   """Prints handoff hints for currently `DISPATCHED` subagent stages."""
   dispatch_dir = subagent_dispatch.dispatch_dir_for_run(
       pm.resolved_path, create_root=False
@@ -408,12 +413,7 @@ def _print_dispatched_subagents_status(
           "  Note: bare 'resume' also re-arms failed stage(s). To ingest"
           f" receipt(s) without re-running failed stage(s): {ingest_cmds}"
       )
-  return (
-      primary_did,
-      all_receipt_statuses,
-      dispatch_dir,
-      (mismatch_info is not None),
-  )
+  return primary_did, all_receipt_statuses, dispatch_dir, mismatch_info
 
 
 def _format_indented_instruction(
@@ -821,13 +821,13 @@ class StatusViewMixin:
     dispatched_did = ""
     dispatched_receipt_statuses: dict[str, tuple[str, str]] = {}
     dispatch_dir = ""
-    dispatch_mismatch = False
+    dispatch_mismatch_info: Optional[tuple[str, str, bool]] = None
     if dispatched:
       (
           dispatched_did,
           dispatched_receipt_statuses,
           dispatch_dir,
-          dispatch_mismatch,
+          dispatch_mismatch_info,
       ) = _print_dispatched_subagents_status(
           active_workflow,
           runner,
@@ -960,7 +960,7 @@ class StatusViewMixin:
     if not running and state != "COMPLETED" and not loop_compat_error:
       json_env_note = _env_preservation_note(
           explicit_state_dir=bool(norm_state_dir),
-          include_dispatch_dir=not dispatch_mismatch,
+          include_dispatch_dir=dispatch_mismatch_info is None,
       )
     self._last_json_result = state_lib.build_run_json_result(
         lightflow_name=lightflow_proto.name,
@@ -984,6 +984,7 @@ class StatusViewMixin:
         dispatched=dispatched,
         dispatched_id=dispatched_did,
         dispatch_dir=dispatch_dir,
+        dispatch_mismatch_info=dispatch_mismatch_info,
         receipt_statuses=dispatched_receipt_statuses,
         paused=paused,
         failed=failed,

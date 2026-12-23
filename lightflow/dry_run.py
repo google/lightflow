@@ -860,6 +860,7 @@ class _DryRunContext:
   gate_count: int = 0
   subagent_count: int = 0
   skipped_count: int = 0
+  blocked_count: int = 0
   deferred_stages: set[str] = dataclasses.field(default_factory=set)
   deferred_status_stages: set[str] = dataclasses.field(default_factory=set)
   would_fail_stages: list[str] = dataclasses.field(default_factory=list)
@@ -2266,8 +2267,12 @@ class _DryRunContext:
                 f" '{target_label}' (ALL_SUCCESS skips it when any branch was"
                 " skipped; ALL_DONE would also run it after a failure)."
             )
-        print("  Status: [SKIPPED]\n")
-        self.skipped_count += 1
+        if target_status == schema.StampStatus.FAILED:
+          print("  Status: [BLOCKED]\n")
+          self.blocked_count += 1
+        else:
+          print("  Status: [SKIPPED]\n")
+          self.skipped_count += 1
         sim_stamp = self.sim_passport.stamps.add()
         sim_stamp.stage_name = stage_name
         sim_stamp.status = target_status
@@ -2325,7 +2330,7 @@ class _DryRunContext:
       else:
         run_res = self.inspect_expr(stage_name, stage_proto.run_if, stage_input)
         detail = run_res.detail
-        if detail and display_run_if != stage_proto.run_if:
+        if detail and display_run_if and display_run_if != stage_proto.run_if:
           shown_cond = self.redact(display_run_if)
           detail = detail.replace(stage_proto.run_if, shown_cond).replace(
               self.redact(stage_proto.run_if), shown_cond
@@ -2334,16 +2339,24 @@ class _DryRunContext:
           print(f"  Condition evaluation failed: {detail}")
           would_fail = True
         elif run_res.kind == "deferred":
-          print(
-              f"  Condition '{self.redact(display_run_if)}' -> [DEFERRED TO"
-              f" RUNTIME ({detail})]"
-          )
+          if display_run_if:
+            print(
+                f"  Condition '{self.redact(display_run_if)}' -> [DEFERRED TO"
+                f" RUNTIME ({detail})]"
+            )
+          else:
+            print(f"  Condition -> [DEFERRED TO RUNTIME ({detail})]")
           self.deferred_stages.add(stage_name)
           self.deferred_status_stages.add(stage_name)
           should_run = True
         else:
           should_run = bool(run_res.value)
-          print(f"  Condition '{self.redact(display_run_if)}' -> {should_run}")
+          if display_run_if:
+            print(
+                f"  Condition '{self.redact(display_run_if)}' -> {should_run}"
+            )
+          elif not should_run:
+            print("  Condition 'upstream loop dependency skipped' -> False")
 
     if would_fail:
       # At runtime this stage is stamped FAILED, not SKIPPED: say so, and
@@ -2484,6 +2497,8 @@ class _DryRunContext:
         f"{len(self.deferred_stages)} deferred to runtime",
         f"{self.skipped_count} skipped",
     ])
+    if self.blocked_count:
+      parts.append(f"{self.blocked_count} blocked")
     if self.would_fail_stages:
       parts.append(f"❌ {len(self.would_fail_stages)} would fail")
     print("Summary: " + " · ".join(parts))
@@ -2559,6 +2574,8 @@ def _flush_collapsed_loop(
     parts.append(f"{st['ran']} traced")
   if st["skipped"]:
     parts.append(f"{st['skipped']} skipped")
+  if st.get("blocked"):
+    parts.append(f"{st['blocked']} blocked")
   if st["deferred"]:
     parts.append(f"{st['deferred']} deferred")
   if st.get("warnings"):
@@ -2636,6 +2653,7 @@ def _populate_dry_run_json_sink(
           "subagents": ctx.subagent_count,
           "deferred": len(ctx.deferred_stages),
           "skipped": ctx.skipped_count,
+          "blocked": ctx.blocked_count,
           "would_fail": len(ctx.would_fail_stages),
       },
       "would_fail_stages": list(ctx.would_fail_stages),
@@ -2949,6 +2967,7 @@ def run_dry_run(
       col_loop_name, col_iter_idx, _ = loop_info
       pre_fail = len(ctx.would_fail_stages)
       pre_skip = ctx.skipped_count
+      pre_blocked = ctx.blocked_count
       pre_not_sim = ctx.not_simulated_count
       buf = io.StringIO()
       try:
@@ -2966,6 +2985,7 @@ def run_dry_run(
               "stages": 0,
               "ran": 0,
               "skipped": 0,
+              "blocked": 0,
               "deferred": 0,
               "warnings": 0,
               "failed": 0,
@@ -2991,10 +3011,14 @@ def run_dry_run(
         if not sim_raised:
           if ctx.skipped_count > pre_skip:
             col_st["skipped"] += 1
+          elif ctx.blocked_count > pre_blocked:
+            col_st["blocked"] += 1
           else:
             col_st["ran"] += 1
       elif ctx.skipped_count > pre_skip:
         col_st["skipped"] += 1
+      elif ctx.blocked_count > pre_blocked:
+        col_st["blocked"] += 1
       else:
         col_st["ran"] += 1
       if stage_name in ctx.deferred_stages:

@@ -212,6 +212,9 @@ class LoopMetadata:
     guard_inner_run_if: Mapping from each `C_i`-guarded stage name to
       `(is_entry, rewritten_inner_run_if)` for compact guard display and
       deferred dry-run validation.
+    iter1_compact_run_if: Mapping from each iteration-1 non-`ALL_SUCCESS`
+      guarded stage name to its compacted display condition (omitting synthetic
+      `succeeded(...)` wrappers).
   """
 
   collectors: Mapping[str, LoopCollectorSpec] = dataclasses.field(
@@ -224,6 +227,9 @@ class LoopMetadata:
       default_factory=dict
   )
   guard_inner_run_if: Mapping[str, tuple[bool, str]] = dataclasses.field(
+      default_factory=dict
+  )
+  iter1_compact_run_if: Mapping[str, str] = dataclasses.field(
       default_factory=dict
   )
 
@@ -258,6 +264,11 @@ class LoopMetadata:
     """Returns `(display_run_if, is_entry_compact, inner_run_if)`."""
     if not run_if or not self.has_loops:
       return run_if, False, None
+    collector_spec = self.collectors.get(stage_name)
+    if collector_spec is not None:
+      return collector_spec.outer_run_if, False, None
+    if stage_name in self.iter1_compact_run_if:
+      return self.iter1_compact_run_if[stage_name], False, None
     guard_info = self.until_guard_stages.get(stage_name)
     if guard_info is None:
       return run_if, False, None
@@ -267,11 +278,11 @@ class LoopMetadata:
     short_until = f"!({spec.raw_until})"
     meta = self.guard_inner_run_if.get(stage_name)
     inner_cond = meta[1] if meta is not None else ""
-    if meta is not None and meta[0]:
+    if meta is not None:
       display = (
           f"{short_until} && ({inner_cond})" if inner_cond else short_until
       )
-      return display, True, (inner_cond or None)
+      return display, meta[0], (inner_cond or None)
     cont_guard = spec.continuation_guard(guard_info[1])
     if cont_guard in run_if:
       return (
@@ -1866,6 +1877,7 @@ def expand_loops(
   stage_to_loop: dict[str, tuple[str, int, str]] = {}
   until_guard_stages: dict[str, tuple[str, int]] = {}
   guard_inner_run_if: dict[str, tuple[bool, str]] = {}
+  iter1_compact_run_if: dict[str, str] = {}
   total_stage_count = 0
 
   for stage in lightflow.stages:
@@ -2013,9 +2025,15 @@ def expand_loops(
                   if anc_ok
                   else outer_full_guard
               )
+              raw_inner_rif = expanded_inner.run_if.strip()
+              pre_guard_rif = "" if raw_inner_rif == "true" else raw_inner_rif
               expanded_inner.run_if = _and_expr(
                   iter1_guard, expanded_inner.run_if
               )
+              if expanded_inner.run_if != "false":
+                iter1_compact_run_if[expanded_inner.name] = _and_expr(
+                    outer_run_if, pre_guard_rif
+                )
         else:
           if is_entry:
             expanded_inner.run_after.extend(prev_barriers)
@@ -2140,5 +2158,6 @@ def expand_loops(
           stage_to_loop=stage_to_loop,
           until_guard_stages=until_guard_stages,
           guard_inner_run_if=guard_inner_run_if,
+          iter1_compact_run_if=iter1_compact_run_if,
       ),
   )
