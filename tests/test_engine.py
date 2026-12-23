@@ -22,6 +22,7 @@ import ast
 import asyncio
 import contextlib
 import copy
+import functools
 import io
 import json
 import os
@@ -54,6 +55,17 @@ except (ImportError, ValueError):
   from lightflow import schema  # pyrefly: ignore[missing-import]
   from lightflow import subagent_runner_template  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
+
+
+def _try_symlink(src: str, dst: str) -> bool:
+  """Creates a symlink, returning False if Windows lacks symlink privilege."""
+  try:
+    os.symlink(src, dst)
+    return True
+  except OSError as exc:
+    if getattr(exc, "winerror", None) == 1314:
+      return False
+    raise
 
 
 # Sample test actions registered in this module
@@ -3380,11 +3392,29 @@ stages:
       with open(mf, "w", encoding="utf-8") as f:
         f.write("name: sym_test\nstages: []\n")
 
+      # 3. Pinned engine does not increment _PARALLEL_IMPORT_DEPTH.
+      wf = schema.Lightflow.from_dict(
+          {"name": "sym_test", "max_concurrency": 2, "strict_expressions": True}
+      )
+      eng_pinned = engine.LightflowEngine(
+          wf, lightflow_path=mf, allowed_import_prefixes=("trusted_pkg.",)
+      )
+      before_depth = engine.executor_lib._PARALLEL_IMPORT_DEPTH
+      with eng_pinned._parallel_import_scope():
+        self.assertEqual(
+            engine.executor_lib._PARALLEL_IMPORT_DEPTH, before_depth
+        )
+
       marker_leaf = os.path.join(tmp, "leaf_ran")
       outside_leaf = os.path.join(out_dir, "evil_leaf.py")
       with open(outside_leaf, "w", encoding="utf-8") as f:
         f.write(f"open({marker_leaf!r}, 'w').write('ran')\n")
-      os.symlink(outside_leaf, os.path.join(wf_dir, "sym_leaf_mod.py"))
+      if not _try_symlink(
+          outside_leaf, os.path.join(wf_dir, "sym_leaf_mod.py")
+      ):
+        self.skipTest(
+            "symlink privilege unavailable on Windows (WinError 1314)"
+        )
 
       marker_init = os.path.join(tmp, "init_ran")
       outside_init = os.path.join(out_dir, "evil_init.py")
@@ -3396,9 +3426,6 @@ stages:
       with open(os.path.join(pkg_dir, "mod.py"), "w", encoding="utf-8") as f:
         f.write("def fn(p):\n  return {'ok': True}\n")
 
-      wf = schema.Lightflow.from_dict(
-          {"name": "sym_test", "max_concurrency": 2, "strict_expressions": True}
-      )
       eng = engine.LightflowEngine(wf, lightflow_path=mf)
       orig_sys_path = list(sys.path)
 
@@ -3422,16 +3449,6 @@ stages:
       ):
         eng._import_action_module("sym_escape_pkg.mod")
       self.assertFalse(os.path.exists(marker_init))
-
-      # 3. Pinned engine does not increment _PARALLEL_IMPORT_DEPTH.
-      eng_pinned = engine.LightflowEngine(
-          wf, lightflow_path=mf, allowed_import_prefixes=("trusted_pkg.",)
-      )
-      before_depth = engine.executor_lib._PARALLEL_IMPORT_DEPTH
-      with eng_pinned._parallel_import_scope():
-        self.assertEqual(
-            engine.executor_lib._PARALLEL_IMPORT_DEPTH, before_depth
-        )
 
   def test_runfiles_symlink_forest_allowed_and_symlink_dir_rejected(
       self,
@@ -3460,7 +3477,10 @@ stages:
 
       # 1. Symlinked manifest + symlinked leaf inside runfiles succeeds.
       rf_mf = os.path.join(rf_wf, "lightflow.yaml")
-      os.symlink(real_mf, rf_mf)
+      if not _try_symlink(real_mf, rf_mf):
+        self.skipTest(
+            "symlink privilege unavailable on Windows (WinError 1314)"
+        )
       os.symlink(real_act, os.path.join(rf_wf, "rf_ok_actions.py"))
       os.symlink(outside_sub, os.path.join(rf_wf, "rf_sym_dir"))
 
@@ -5092,9 +5112,9 @@ stages {
       with open(locked, "w", encoding="utf-8") as f:
         f.write("v1")
       root_ln = os.path.join(tmp, "root_ln")
-      os.symlink("/", root_ln)
-      with self.assertRaisesRegex(engine.EngineError, "filesystem root"):
-        engine.integrity.resolve_protected_path("root_ln", base_dir=tmp)
+      if _try_symlink(os.path.abspath(os.sep), root_ln):
+        with self.assertRaisesRegex(engine.EngineError, "filesystem root"):
+          engine.integrity.resolve_protected_path("root_ln", base_dir=tmp)
 
       # Tamper during in-process subagent skips max_repairs immediately.
       calls = {"n": 0}
@@ -7160,6 +7180,1252 @@ stages {
         payload_dict={"api_key": "SKIP_SEC_999"},
     )
     self.assertNotIn("SKIP_SEC_999", briefing)
+
+  def test_repeat_until_loop_kwarg_contract_and_isolation(self) -> None:
+    observed: list[dict[str, Any]] = []
+
+    def branch_a(payload, loop=None):
+      self.assertIsNotNone(loop)
+      observed.append(copy.deepcopy(loop))
+      loop["vars"]["cfg"]["mutated"] = True
+      loop["outputs"]["injected"] = {"bad": 1}
+      loop["prev"]["injected"] = {"bad": 1}
+      payload["a_val"] = loop["index"] * 10
+      payload["meta"] = {"tags": [loop["index"]]}
+      return payload, f"a-{loop['index']}"
+
+    def branch_b(payload, loop=None):
+      del payload
+      self.assertIsNotNone(loop)
+      observed.append(copy.deepcopy(loop))
+      return {}, f"b-{loop['index']}"
+
+    def maybe_skip(payload, loop=None):
+      del payload
+      self.assertIsNotNone(loop)
+      return {"ran_at": loop["index"]}, "maybe"
+
+    def join_step(payload, loop=None):
+      del payload
+      self.assertIsNotNone(loop)
+      observed.append(copy.deepcopy(loop))
+      prev_total = loop["prev"].get("join", {}).get("total", 0)
+      cur_a = loop["outputs"]["branch_a"]["a_val"]
+      loop["outputs"]["branch_a"]["meta"]["tags"].append("corrupted")
+      if "join" in loop["prev"]:
+        loop["prev"]["join"]["total"] = -999
+      if "branch_a" in loop["prev"]:
+        loop["prev"]["branch_a"]["meta"]["tags"].append("corrupted_prev")
+      return {"total": prev_total + cur_a}, f"join-{loop['index']}"
+
+    mod_name = "oss_loop_kw_mod"
+    mod: Any = types.ModuleType(mod_name)
+    mod.branch_a = branch_a
+    mod.branch_b = branch_b
+    mod.maybe_skip = maybe_skip
+    mod.join_step = join_step
+
+    for max_conc in (1, 2):
+      with self.subTest(max_concurrency=max_conc):
+        observed.clear()
+
+        wf = schema.Lightflow.from_dict({
+            "name": f"oss_loop_kw_c{max_conc}",
+            "max_concurrency": max_conc,
+            "strict_expressions": True,
+            "actions": [
+                {"id": "a", "python_import": f"{mod_name}.branch_a"},
+                {"id": "b", "python_import": f"{mod_name}.branch_b"},
+                {"id": "m", "python_import": f"{mod_name}.maybe_skip"},
+                {"id": "j", "python_import": f"{mod_name}.join_step"},
+            ],
+            "stages": [{
+                "name": "refine",
+                "repeat_until": {
+                    "max_iterations": 3,
+                    "until": "false",
+                    "on_max_iterations": "COMPLETE",
+                    "iteration_vars": {
+                        "step_num": [1.0, 2.0, 3.0],
+                        "weight": [1.5, 2.5, 3.5],
+                        "cfg": [{"tag": "x"}, {"tag": "y"}, {"tag": "z"}],
+                    },
+                    "stages": [
+                        {
+                            "name": "branch_a",
+                            "python_action": {"action_id": "a"},
+                        },
+                        {
+                            "name": "branch_b",
+                            "python_action": {"action_id": "b"},
+                        },
+                        {
+                            "name": "maybe_skip",
+                            "run_after": ["branch_a"],
+                            "run_if": "loop.index != 2",
+                            "python_action": {"action_id": "m"},
+                        },
+                        {
+                            "name": "join",
+                            "run_after": ["branch_a", "branch_b", "maybe_skip"],
+                            "trigger_rule": "NONE_FAILED",
+                            "python_action": {"action_id": "j"},
+                        },
+                    ],
+                },
+            }],
+        })
+        eng = engine.LightflowEngine(wf)
+        eng.compile()
+        spec = eng.loop_metadata.get_collector("refine")
+        self.assertIsNotNone(spec)
+        with self.assertRaises(KeyError):
+          spec.vars_for_iteration(0)
+        with self.assertRaises(KeyError):
+          spec.vars_for_iteration(4)
+        with self.assertRaises(KeyError):
+          spec.vars_for_iteration(True)
+
+        with (
+            mock.patch.dict(sys.modules, {mod_name: mod}),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+          pp = eng.execute(schema.Passport())
+
+        by_key = {(o["index"], o["stage"]): o for o in observed}
+        a1 = by_key[(1, "branch_a")]
+        self.assertEqual(a1["name"], "refine")
+        self.assertEqual(a1["max_iterations"], 3)
+        self.assertTrue(a1["is_first"])
+        self.assertFalse(a1["is_last"])
+        self.assertEqual(a1["vars"]["step_num"], 1)
+        self.assertIs(type(a1["vars"]["step_num"]), int)
+        self.assertEqual(a1["vars"]["weight"], 1.5)
+        self.assertEqual(a1["vars"]["cfg"], {"tag": "x"})
+        self.assertEqual(a1["outputs"], {})
+        self.assertEqual(a1["prev"], {})
+
+        self.assertNotIn("branch_a", by_key[(1, "branch_b")]["outputs"])
+        j1 = by_key[(1, "join")]
+        self.assertEqual(
+            j1["outputs"]["branch_a"], {"a_val": 10, "meta": {"tags": [1]}}
+        )
+        self.assertEqual(j1["outputs"]["branch_b"], {})
+        self.assertEqual(j1["outputs"]["maybe_skip"], {"ran_at": 1})
+        self.assertEqual(j1["prev"], {})
+
+        a2 = by_key[(2, "branch_a")]
+        self.assertFalse(a2["is_first"])
+        self.assertFalse(a2["is_last"])
+        self.assertEqual(a2["vars"]["cfg"], {"tag": "y"})
+        self.assertEqual(a2["prev"]["branch_b"], {})
+        self.assertEqual(a2["prev"]["join"], {"total": 10})
+        j2 = by_key[(2, "join")]
+        self.assertNotIn("maybe_skip", j2["outputs"])
+        self.assertEqual(j2["outputs"]["branch_b"], {})
+
+        j3 = by_key[(3, "join")]
+        self.assertTrue(j3["is_last"])
+        self.assertNotIn("maybe_skip", j3["prev"])
+        self.assertEqual(j3["prev"]["join"], {"total": 30})
+        self.assertEqual(j3["prev"]["branch_b"], {})
+
+        self.assertEqual(spec.vars_for_iteration(1)["cfg"], {"tag": "x"})
+        final_p = engine.payload_to_dict(pp.payload)
+        self.assertNotIn("loop", final_p)
+        self.assertNotIn("loop", final_p["outputs"]["refine__1__branch_a"])
+        self.assertEqual(
+            final_p["outputs"]["refine__1__branch_a"]["meta"]["tags"], [1]
+        )
+        self.assertEqual(final_p["outputs"]["refine__1__join"]["total"], 10)
+        self.assertEqual(
+            final_p["outputs"]["refine"]["last"]["join"], {"total": 60}
+        )
+
+  def test_repeat_until_loop_kwarg_signature_opt_in_matrix(self) -> None:
+    def fn_default(payload, loop=None):
+      return {}
+
+    def fn_kwonly(payload, *, loop=None):
+      return {}
+
+    def fn_mixed(payload, dry_run=False, loop=None, **kw):
+      return {}
+
+    def fn_varargs(*args, loop=None):
+      return {}
+
+    def fn_required(payload, loop):
+      return {}
+
+    def fn_partial_target(cfg, payload, loop=None):
+      return {}
+
+    class CallableObj:
+      """Callable helper covering __call__, classmethod, and staticmethod."""
+
+      def __call__(self, payload, loop=None):
+        return {}
+
+      @classmethod
+      def cls_accept(cls, payload, loop=None):
+        return {}
+
+      @classmethod
+      def cls_no_loop(cls, payload):
+        return {}
+
+      @staticmethod
+      def static_accept(payload, loop=None):
+        return {}
+
+      @staticmethod
+      def static_no_loop(payload):
+        return {}
+
+    def fn_flagged(*args, **kwargs):
+      return {}
+
+    setattr(fn_flagged, "supports_loop", True)
+
+    def fn_opt_out(payload, loop=None, extra=0):
+      return {}
+
+    setattr(fn_opt_out, "supports_loop", False)
+
+    def fn_truthy_nonbool(*args, **kwargs):
+      return {}
+
+    setattr(fn_truthy_nonbool, "supports_loop", 1)
+
+    def fn_no_loop(payload):
+      return {}
+
+    def fn_kwargs_only(payload, **kwargs):
+      return {}
+
+    def fn_dry_kwargs(payload, dry_run=False, **static_kwargs):
+      return {}
+
+    def fn_slot0(loop):
+      return {}
+
+    def fn_slot0_two(loop, payload=None):
+      return {}
+
+    def fn_posonly(payload, loop=None, /):
+      return {}
+
+    def fn_var_pos(payload, *loop):
+      return {}
+
+    def fn_var_kw(payload, **loop):
+      return {}
+
+    for pos_fn in (
+        fn_default,
+        fn_kwonly,
+        fn_mixed,
+        fn_varargs,
+        fn_required,
+        functools.partial(fn_partial_target, "cfg"),
+        functools.partial(fn_flagged, extra=1),
+        CallableObj(),
+        CallableObj.cls_accept,
+        CallableObj.static_accept,
+        fn_flagged,
+    ):
+      self.assertTrue(
+          engine.executor_lib._callable_accepts_kwarg(
+              pos_fn, "loop", "supports_loop"
+          )
+      )
+
+    for neg_fn in (
+        fn_no_loop,
+        fn_kwargs_only,
+        fn_dry_kwargs,
+        fn_slot0,
+        fn_slot0_two,
+        fn_posonly,
+        fn_var_pos,
+        fn_var_kw,
+        functools.partial(fn_default, loop="bound"),
+        functools.partial(fn_default, "bound_payload"),
+        functools.partial(fn_opt_out, extra=1),
+        functools.partial(fn_flagged, loop="pinned"),
+        fn_opt_out,
+        fn_truthy_nonbool,
+        CallableObj.cls_no_loop,
+        CallableObj.static_no_loop,
+        dict,
+        int,
+        mock.Mock(),
+    ):
+      self.assertFalse(
+          engine.executor_lib._callable_accepts_kwarg(
+              neg_fn, "loop", "supports_loop"
+          )
+      )
+
+    seen: dict[str, Any] = {}
+
+    def legacy_kw(payload, **kwargs):
+      seen["legacy_kw"] = dict(kwargs)
+      return {"ok": True}
+
+    def flagged_wrapper(*args, **kwargs):
+      seen["flagged"] = kwargs.get("loop")
+      return {"ok": True}
+
+    setattr(flagged_wrapper, "supports_loop", True)
+
+    def outer_opt(payload, loop=None):
+      seen["outer_opt"] = loop
+      return {"ok": True}
+
+    def outer_req(payload, loop):
+      seen["outer_req"] = loop
+      return {"ok": True}
+
+    mod_name = "oss_loop_sig_mod"
+    mod: Any = types.ModuleType(mod_name)
+    mod.legacy_kw = legacy_kw
+    mod.flagged_wrapper = flagged_wrapper
+    mod.outer_opt = outer_opt
+    mod.outer_req = outer_req
+
+    wf = schema.Lightflow.from_dict({
+        "name": "oss_sig_wf",
+        "actions": [
+            {"id": "leg", "python_import": f"{mod_name}.legacy_kw"},
+            {"id": "flg", "python_import": f"{mod_name}.flagged_wrapper"},
+            {"id": "out_opt", "python_import": f"{mod_name}.outer_opt"},
+            {"id": "out_req", "python_import": f"{mod_name}.outer_req"},
+        ],
+        "stages": [
+            {
+                "name": "outside_default",
+                "python_action": {"action_id": "out_opt"},
+            },
+            {
+                "name": "outside_manual",
+                "python_action": {
+                    "action_id": "out_req",
+                    "static_kwargs": {"loop": "manual"},
+                },
+            },
+            {
+                "name": "lp",
+                "repeat_until": {
+                    "max_iterations": 1,
+                    "until": "true",
+                    "stages": [
+                        {
+                            "name": "leg_s",
+                            "python_action": {
+                                "action_id": "leg",
+                                "static_kwargs": {"mode": "fast"},
+                            },
+                        },
+                        {
+                            "name": "flg_s",
+                            "python_action": {"action_id": "flg"},
+                        },
+                    ],
+                },
+            },
+        ],
+    })
+    eng = engine.LightflowEngine(wf)
+    eng.compile()
+    with (
+        mock.patch.dict(sys.modules, {mod_name: mod}),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+      eng.execute(schema.Passport())
+    self.assertEqual(seen["legacy_kw"], {"mode": "fast"})
+    self.assertNotIn("loop", seen["legacy_kw"])
+    self.assertEqual(seen["flagged"]["stage"], "flg_s")
+    self.assertIsNone(seen["outer_opt"])
+    self.assertEqual(seen["outer_req"], "manual")
+
+    wf_bad = schema.Lightflow.from_dict({
+        "name": "oss_sig_wf_bad",
+        "actions": [
+            {"id": "out_req", "python_import": f"{mod_name}.outer_req"}
+        ],
+        "stages": [{"name": "s1", "python_action": {"action_id": "out_req"}}],
+    })
+    eng_bad = engine.LightflowEngine(wf_bad)
+    eng_bad.compile()
+    with (
+        mock.patch.dict(sys.modules, {mod_name: mod}),
+        self.assertRaises(TypeError),
+    ):
+      eng_bad._execute_action("s1", wf_bad.stages[0].python_action, {})
+
+  def test_repeat_until_loop_static_kwargs_collision_and_hints(self) -> None:
+    for kind, inner_stage in (
+        (
+            "python",
+            {
+                "name": "s1",
+                "python_action": {
+                    "action_id": "act",
+                    "static_kwargs": {"loop": 1},
+                },
+            },
+        ),
+        (
+            "poll",
+            {
+                "name": "s1",
+                "polling_policy": {
+                    "condition": "payload.outputs.s1.ok == true",
+                    "poll_tick_action": {
+                        "action_id": "act",
+                        "static_kwargs": {"loop": 1},
+                    },
+                },
+            },
+        ),
+        (
+            "rollback",
+            {
+                "name": "s1",
+                "python_action": {"action_id": "act"},
+                "rollback_action": {
+                    "action_id": "act",
+                    "static_kwargs": {"loop": 1},
+                },
+            },
+        ),
+    ):
+      with self.subTest(kind=kind):
+        wf = schema.Lightflow.from_dict({
+            "name": f"oss_col_{kind}",
+            "actions": [{"id": "act", "python_import": "mods.f"}],
+            "stages": [{
+                "name": "lp",
+                "repeat_until": {
+                    "max_iterations": 1,
+                    "until": "true",
+                    "stages": [inner_stage],
+                },
+            }],
+        })
+        with self.assertRaisesRegex(
+            engine.EngineError, "cannot declare reserved key 'loop'"
+        ):
+          engine.LightflowEngine(wf).compile()
+
+    wf_ok = schema.Lightflow.from_dict({
+        "name": "oss_loop_key_ok",
+        "actions": [{"id": "act", "python_import": "mods.f"}],
+        "stages": [
+            {
+                "name": "outer",
+                "python_action": {
+                    "action_id": "act",
+                    "static_kwargs": {"loop": "custom"},
+                },
+            },
+            {
+                "name": "lp",
+                "repeat_until": {
+                    "max_iterations": 1,
+                    "until": "true",
+                    "stages": [{
+                        "name": "s1",
+                        "python_action": {
+                            "action_id": "act",
+                            "dry_run_output": {"loop": "val"},
+                        },
+                    }],
+                },
+            },
+        ],
+    })
+    engine.LightflowEngine(wf_ok).compile()
+
+    for expr, pattern in (
+        ("${loop.prev.s1.x}", "declare `loop=None`"),
+        ("${payload.x}", "loop\\['outputs'\\]"),
+    ):
+      wf_h = schema.Lightflow.from_dict({
+          "name": "oss_hint_wf",
+          "actions": [{"id": "act", "python_import": "mods.f"}],
+          "stages": [{
+              "name": "lp",
+              "repeat_until": {
+                  "max_iterations": 2,
+                  "until": "true",
+                  "stages": [{
+                      "name": "s1",
+                      "python_action": {
+                          "action_id": "act",
+                          "static_kwargs": {"v": expr},
+                      },
+                  }],
+              },
+          }],
+      })
+      with self.assertRaisesRegex(engine.EngineError, pattern):
+        engine.LightflowEngine(wf_h).compile()
+
+  def test_repeat_until_loop_kwarg_rollback_retry_polling_and_secrets(
+      self,
+  ) -> None:
+    retry_seen: list[dict[str, Any]] = []
+    retry_attempts = {"n": 0}
+
+    def retry_act(payload, loop=None):
+      self.assertIsNotNone(loop)
+      retry_seen.append(copy.deepcopy(loop["outputs"]))
+      retry_attempts["n"] += 1
+      return {"ok": retry_attempts["n"] >= 2, "attempt": retry_attempts["n"]}
+
+    rb_seen: list[dict[str, Any]] = []
+
+    def fail_pc_act(payload, loop=None):
+      return {"created_id": "res-42", "ok": False}
+
+    def crash_act(payload, loop=None):
+      raise RuntimeError("boom_before_return")
+
+    def rb_act(payload, loop=None):
+      self.assertIsNotNone(loop)
+      rb_seen.append(copy.deepcopy(loop))
+      return {"cleaned": True}
+
+    poll_seen: list[dict[str, Any]] = []
+
+    def poll_tick(payload, loop=None):
+      self.assertIsNotNone(loop)
+      poll_seen.append(copy.deepcopy(loop))
+      prior_ticks = loop["outputs"].get("wait", {}).get("ticks", 0)
+      cur = prior_ticks + 1
+      return {"ticks": cur, "done": cur >= 3}
+
+    secret_val = "OSS_LOOP_CTX_TOP_SECRET_8821"
+
+    def emit_sec(payload, loop=None):
+      return {"api_token": secret_val}
+
+    def leak_sec(payload, loop=None):
+      self.assertIsNotNone(loop)
+      tok = loop["outputs"]["emit"]["api_token"]
+      if not loop["is_first"]:
+        prev_tok = loop["prev"]["emit"]["api_token"]
+        raise RuntimeError(f"failed with {tok} and {prev_tok}")
+      return {"ok": True}, f"saw {tok}"
+
+    mod_name = "oss_loop_edge_mod"
+    mod: Any = types.ModuleType(mod_name)
+    mod.retry_act = retry_act
+    mod.fail_pc_act = fail_pc_act
+    mod.crash_act = crash_act
+    mod.rb_act = rb_act
+    mod.poll_tick = poll_tick
+    mod.emit_sec = emit_sec
+    mod.leak_sec = leak_sec
+
+    with mock.patch.dict(sys.modules, {mod_name: mod}):
+      wf_r = schema.Lightflow.from_dict({
+          "name": "oss_retry_loop",
+          "actions": [{"id": "r", "python_import": f"{mod_name}.retry_act"}],
+          "stages": [{
+              "name": "lp",
+              "repeat_until": {
+                  "max_iterations": 1,
+                  "until": "true",
+                  "stages": [{
+                      "name": "work",
+                      "post_condition": "payload.outputs.work.ok == true",
+                      "python_action": {"action_id": "r"},
+                      "retry_policy": {
+                          "max_attempts": 2,
+                          "initial_backoff_seconds": 1,
+                      },
+                  }],
+              },
+          }],
+      })
+      eng_r = engine.LightflowEngine(wf_r)
+      eng_r.compile()
+      with (
+          mock.patch.object(time, "sleep"),
+          contextlib.redirect_stdout(io.StringIO()),
+      ):
+        eng_r.execute(schema.Passport())
+      self.assertEqual(retry_seen, [{}, {}])
+
+      for mode, act_id, expect_self in (
+          ("pc_fail", "fpc", True),
+          ("crash", "cr", False),
+      ):
+        rb_seen.clear()
+        wf_rb = schema.Lightflow.from_dict({
+            "name": f"oss_rb_{mode}",
+            "actions": [
+                {"id": "fpc", "python_import": f"{mod_name}.fail_pc_act"},
+                {"id": "cr", "python_import": f"{mod_name}.crash_act"},
+                {"id": "rb", "python_import": f"{mod_name}.rb_act"},
+            ],
+            "stages": [{
+                "name": "lp",
+                "repeat_until": {
+                    "max_iterations": 1,
+                    "until": "true",
+                    "stages": [{
+                        "name": "work",
+                        "post_condition": "payload.outputs.work.ok == true",
+                        "python_action": {"action_id": act_id},
+                        "rollback_action": {"action_id": "rb"},
+                    }],
+                },
+            }],
+        })
+        eng_rb = engine.LightflowEngine(wf_rb)
+        eng_rb.compile()
+        with contextlib.redirect_stdout(io.StringIO()):
+          eng_rb.execute(schema.Passport())
+        self.assertEqual(len(rb_seen), 1)
+        self.assertEqual(rb_seen[0]["stage"], "work")
+        if expect_self:
+          self.assertEqual(
+              rb_seen[0]["outputs"]["work"],
+              {"created_id": "res-42", "ok": False},
+          )
+        else:
+          self.assertNotIn("work", rb_seen[0]["outputs"])
+
+      rb_seen.clear()
+      wf_sub = schema.Lightflow.from_dict({
+          "name": "oss_sub_rb",
+          "actions": [{"id": "rb", "python_import": f"{mod_name}.rb_act"}],
+          "stages": [{
+              "name": "lp",
+              "repeat_until": {
+                  "max_iterations": 1,
+                  "until": "true",
+                  "stages": [{
+                      "name": "audit",
+                      "post_condition": "payload.outputs.audit.ok == true",
+                      "subagent_action": {"prompt_template": "Audit"},
+                      "rollback_action": {"action_id": "rb"},
+                  }],
+              },
+          }],
+      })
+      eng_sub = engine.LightflowEngine(
+          wf_sub, subagent_executor=lambda req: {"ok": False, "draft": "v1"}
+      )
+      eng_sub.compile()
+      with contextlib.redirect_stdout(io.StringIO()):
+        eng_sub.execute(schema.Passport())
+      self.assertEqual(len(rb_seen), 1)
+      self.assertEqual(
+          rb_seen[0]["outputs"]["audit"], {"ok": False, "draft": "v1"}
+      )
+
+      rb_seen.clear()
+      wf_gate = schema.Lightflow.from_dict({
+          "name": "oss_gate_rb",
+          "actions": [{"id": "rb", "python_import": f"{mod_name}.rb_act"}],
+          "stages": [{
+              "name": "lp",
+              "repeat_until": {
+                  "max_iterations": 1,
+                  "until": "true",
+                  "stages": [{
+                      "name": "gate",
+                      "operator_action": {"instructions_template": "Approve?"},
+                      "rollback_action": {"action_id": "rb"},
+                  }],
+              },
+          }],
+      })
+      eng_g = engine.LightflowEngine(wf_gate)
+      eng_g.compile()
+      pp_g = schema.Passport()
+      with contextlib.redirect_stdout(io.StringIO()):
+        with self.assertRaises(engine.OperatorActionSuspended):
+          eng_g.execute_stage("lp__1__gate", pp_g)
+        p_dict = engine.payload_to_dict(pp_g.payload)
+        eng_g.apply_stage_result(p_dict, "lp__1__gate", {"reason": "no"})
+        engine.set_payload(pp_g.payload, p_dict)
+        failed_st = engine.add_stamp(
+            pp_g,
+            "lp__1__gate",
+            schema.StampStatus.FAILED,
+            "rejected",
+            reason=schema.Stamp.REJECTED,
+        )
+        st_g_exp = eng_g.get_stage("lp__1__gate")
+        self.assertIsNotNone(st_g_exp)
+        assert st_g_exp is not None
+        eng_g.run_rollback_if_defined(
+            "lp__1__gate", st_g_exp, pp_g, p_dict, failed_st
+        )
+      self.assertEqual(len(rb_seen), 1)
+      self.assertEqual(rb_seen[0]["outputs"]["gate"], {"reason": "no"})
+
+      wf_p = schema.Lightflow.from_dict({
+          "name": "oss_poll_loop",
+          "actions": [{"id": "pt", "python_import": f"{mod_name}.poll_tick"}],
+          "stages": [{
+              "name": "lp",
+              "repeat_until": {
+                  "max_iterations": 2,
+                  "until": "false",
+                  "stages": [{
+                      "name": "wait",
+                      "polling_policy": {
+                          "condition": "payload.outputs.wait.done == true",
+                          "interval_seconds": 1,
+                          "timeout_seconds": 30,
+                          "max_attempts": 2,
+                          "poll_tick_action": {"action_id": "pt"},
+                      },
+                  }],
+              },
+          }],
+      })
+      eng_p = engine.LightflowEngine(wf_p)
+      eng_p.compile()
+      pp_p = schema.Passport()
+      with (
+          mock.patch.object(time, "sleep"),
+          contextlib.redirect_stdout(io.StringIO()),
+      ):
+        eng_p.execute(pp_p)
+        engine.add_stamp(
+            pp_p,
+            "lp__1__wait",
+            schema.StampStatus.PENDING,
+            "resumed",
+            reason=schema.Stamp.POLL_RESUME,
+        )
+        eng_p.execute(pp_p)
+        engine.add_stamp(
+            pp_p,
+            "lp__2__wait",
+            schema.StampStatus.PENDING,
+            "resumed",
+            reason=schema.Stamp.POLL_RESUME,
+        )
+        eng_p.execute(pp_p)
+      self.assertNotIn("wait", poll_seen[0]["outputs"])
+      self.assertEqual(
+          poll_seen[1]["outputs"]["wait"], {"ticks": 1, "done": False}
+      )
+      self.assertEqual(
+          poll_seen[2]["outputs"]["wait"], {"ticks": 2, "done": False}
+      )
+      self.assertEqual(poll_seen[3]["index"], 2)
+      self.assertNotIn("wait", poll_seen[3]["outputs"])
+      self.assertEqual(poll_seen[3]["prev"]["wait"], {"ticks": 3, "done": True})
+
+      rb_seen.clear()
+      poll_crash_n = {"n": 0}
+
+      def poll_crash_tick(payload, loop=None):
+        self.assertIsNotNone(loop)
+        poll_crash_n["n"] += 1
+        if poll_crash_n["n"] == 1:
+          return {"job_id": "job-7", "done": False}
+        raise RuntimeError("poll_tick_2_boom")
+
+      mod.poll_crash_tick = poll_crash_tick
+      wf_prb = schema.Lightflow.from_dict({
+          "name": "oss_poll_rb_loop",
+          "actions": [
+              {"id": "pc", "python_import": f"{mod_name}.poll_crash_tick"},
+              {"id": "rb", "python_import": f"{mod_name}.rb_act"},
+          ],
+          "stages": [{
+              "name": "lp",
+              "repeat_until": {
+                  "max_iterations": 1,
+                  "until": "true",
+                  "stages": [{
+                      "name": "wait",
+                      "python_action": {"action_id": "pc"},
+                      "polling_policy": {
+                          "condition": "payload.outputs.wait.done == true",
+                          "interval_seconds": 1,
+                          "timeout_seconds": 30,
+                      },
+                      "rollback_action": {"action_id": "rb"},
+                  }],
+              },
+          }],
+      })
+      eng_prb = engine.LightflowEngine(wf_prb)
+      eng_prb.compile()
+      with (
+          mock.patch.object(time, "sleep"),
+          contextlib.redirect_stdout(io.StringIO()),
+      ):
+        eng_prb.execute(schema.Passport())
+      self.assertEqual(len(rb_seen), 1)
+      self.assertEqual(rb_seen[0]["stage"], "wait")
+      self.assertEqual(
+          rb_seen[0]["outputs"]["wait"], {"job_id": "job-7", "done": False}
+      )
+
+      wf_s = schema.Lightflow.from_dict({
+          "name": "oss_sec_loop",
+          "secret_keys": ["api_token"],
+          "actions": [
+              {"id": "em", "python_import": f"{mod_name}.emit_sec"},
+              {"id": "lk", "python_import": f"{mod_name}.leak_sec"},
+          ],
+          "stages": [{
+              "name": "lp",
+              "repeat_until": {
+                  "max_iterations": 2,
+                  "until": "false",
+                  "stages": [
+                      {"name": "emit", "python_action": {"action_id": "em"}},
+                      {
+                          "name": "check",
+                          "run_after": ["emit"],
+                          "python_action": {"action_id": "lk"},
+                      },
+                  ],
+              },
+          }],
+      })
+      eng_s = engine.LightflowEngine(wf_s)
+      eng_s.compile()
+      sec_buf = io.StringIO()
+      with contextlib.redirect_stdout(sec_buf):
+        pp_s = eng_s.execute(schema.Passport())
+      self.assertNotIn(secret_val, sec_buf.getvalue())
+      for st in pp_s.stamps:
+        self.assertNotIn(secret_val, st.message)
+      completed_check = [
+          s
+          for s in pp_s.stamps
+          if s.stage_name == "lp__1__check"
+          and s.status == schema.StampStatus.COMPLETED
+      ]
+      self.assertEqual(len(completed_check), 1)
+      self.assertEqual(completed_check[0].message, "saw <redacted>")
+      failed_stamps = [
+          s
+          for s in pp_s.stamps
+          if s.stage_name == "lp__2__check"
+          and s.status == schema.StampStatus.FAILED
+      ]
+      self.assertEqual(len(failed_stamps), 1)
+      self.assertIn(
+          "failed with <redacted> and <redacted>", failed_stamps[0].message
+      )
+
+      def fail_sec_pc(payload, loop=None):
+        return {"api_token": secret_val, "ok": False}
+
+      def rb_sec(payload, loop=None):
+        self.assertIsNotNone(loop)
+        tok = loop["outputs"]["work"]["api_token"]
+        return {"cleaned": True}, f"rolled back {tok}"
+
+      mod.fail_sec_pc = fail_sec_pc
+      mod.rb_sec = rb_sec
+      wf_rbs = schema.Lightflow.from_dict({
+          "name": "oss_rb_sec_loop",
+          "secret_keys": ["api_token"],
+          "actions": [
+              {"id": "w", "python_import": f"{mod_name}.fail_sec_pc"},
+              {"id": "rb", "python_import": f"{mod_name}.rb_sec"},
+          ],
+          "stages": [{
+              "name": "lp",
+              "repeat_until": {
+                  "max_iterations": 1,
+                  "until": "true",
+                  "stages": [{
+                      "name": "work",
+                      "post_condition": "payload.outputs.work.ok == true",
+                      "python_action": {"action_id": "w"},
+                      "rollback_action": {"action_id": "rb"},
+                  }],
+              },
+          }],
+      })
+      eng_rbs = engine.LightflowEngine(wf_rbs)
+      eng_rbs.compile()
+      rbs_buf = io.StringIO()
+      with contextlib.redirect_stdout(rbs_buf):
+        pp_rbs = eng_rbs.execute(schema.Passport())
+      self.assertNotIn(secret_val, rbs_buf.getvalue())
+      for st in pp_rbs.stamps:
+        self.assertNotIn(secret_val, st.message)
+
+      bump_seen: list[dict[str, Any]] = []
+
+      def bump_act(payload, loop=None):
+        self.assertIsNotNone(loop)
+        bump_seen.append(copy.deepcopy(loop))
+        return {
+            "score": loop["vars"]["target_score"],
+            "prev_score": loop["prev"].get("score", {}).get("score", 0),
+        }
+
+      mod.bump_act = bump_act
+
+      def _make_bump_wf(n: int, scores: list[int]) -> schema.Lightflow:
+        return schema.Lightflow.from_dict({
+            "name": "oss_bump_loop",
+            "actions": [{"id": "b", "python_import": f"{mod_name}.bump_act"}],
+            "stages": [{
+                "name": "lp",
+                "repeat_until": {
+                    "max_iterations": n,
+                    "until": "payload.outputs.score.score >= 9",
+                    "on_max_iterations": "FAIL",
+                    "iteration_vars": {"target_score": scores},
+                    "stages": [
+                        {"name": "score", "python_action": {"action_id": "b"}}
+                    ],
+                },
+            }],
+        })
+
+      eng_b1 = engine.LightflowEngine(_make_bump_wf(1, [5]))
+      eng_b1.compile()
+      pp_b = schema.Passport()
+      with contextlib.redirect_stdout(io.StringIO()):
+        eng_b1.execute(pp_b)
+      eng_b2 = engine.LightflowEngine(_make_bump_wf(2, [5, 10]))
+      eng_b2.compile()
+      engine.add_stamp(pp_b, "lp", schema.StampStatus.PENDING, "re-armed")
+      with contextlib.redirect_stdout(io.StringIO()):
+        eng_b2.execute(pp_b)
+      self.assertEqual(len(bump_seen), 2)
+      self.assertEqual(bump_seen[1]["index"], 2)
+      self.assertEqual(bump_seen[1]["max_iterations"], 2)
+      self.assertEqual(bump_seen[1]["vars"], {"target_score": 10})
+      self.assertEqual(bump_seen[1]["prev"]["score"]["score"], 5)
+
+  def test_issue59_iter1_unreachable_prev_and_and_expr_folding(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      init_mesh = os.path.join(tmp, "init.blend")
+      with open(init_mesh, "w", encoding="utf-8") as f:
+        f.write("mesh-v1")
+      prompts_seen: list[tuple[str, str, list[str]]] = []
+
+      def sub_exec(req):
+        prompts_seen.append(
+            (req.stage_name, req.prompt, list(req.context_files))
+        )
+        if req.stage_name.endswith("__build_initial"):
+          return {"mesh": init_mesh, "score": 6}
+        if req.stage_name.endswith("__plan"):
+          return {"plan": "fix_uv"}
+        if req.stage_name.endswith("__refine"):
+          return {"mesh": "refined.blend", "score": 9}
+        return {"ok": True}
+
+      wf = schema.Lightflow.from_dict({
+          "name": "oss_issue59_wf",
+          "strict_expressions": True,
+          "stages": [{
+              "name": "craft",
+              "repeat_until": {
+                  "max_iterations": 3,
+                  "until": (
+                      "(succeeded('build_initial') &&"
+                      " payload.outputs.build_initial.score >= 9) ||"
+                      " (succeeded('refine') && payload.outputs.refine.score"
+                      " >= 9)"
+                  ),
+                  "stages": [
+                      {
+                          "name": "refine",
+                          "run_after": ["plan"],
+                          "run_if": "loop.prev.build_initial.score < 9",
+                          "post_condition": (
+                              "payload.outputs.refine.score >"
+                              " loop.prev.build_initial.score"
+                          ),
+                          "subagent_action": {
+                              "prompt_template": (
+                                  "Refine ${loop.prev.build_initial.mesh} via"
+                                  " ${payload.outputs.plan.plan}"
+                              ),
+                              "context_files": ["loop.prev.build_initial.mesh"],
+                          },
+                      },
+                      {
+                          "name": "build_initial",
+                          "run_if": "loop.is_first",
+                          "subagent_action": {
+                              "prompt_template": "Build initial mesh"
+                          },
+                      },
+                      {
+                          "name": "plan",
+                          "run_if": "!loop.is_first",
+                          "subagent_action": {
+                              "prompt_template": (
+                                  "Plan fixes for"
+                                  " ${loop.prev.build_initial.mesh}"
+                              ),
+                              "role_template": (
+                                  "Planner after"
+                                  " ${loop.prev.build_initial.mesh}"
+                              ),
+                          },
+                      },
+                  ],
+              },
+          }],
+      })
+      eng = engine.LightflowEngine(wf, subagent_executor=sub_exec)
+      eng.compile()
+      by_name = {st.name: st for st in eng.workflow.stages}
+      self.assertEqual(by_name["craft__1__refine"].run_if, "false")
+      self.assertEqual(by_name["craft__2__build_initial"].run_if, "false")
+      self.assertEqual(by_name["craft__3__build_initial"].run_if, "false")
+      self.assertIsNone(
+          eng.loop_metadata.until_guard_for_stage("craft__2__build_initial")
+      )
+      self.assertNotIn("&& (true)", by_name["craft__2__plan"].run_if)
+      self.assertIsNotNone(
+          eng.loop_metadata.until_guard_for_stage("craft__2__plan")
+      )
+      craft_spec = eng.loop_metadata.get_collector("craft")
+      self.assertIsNotNone(craft_spec)
+      assert craft_spec is not None
+      self.assertEqual(craft_spec.reachable_iterations("build_initial"), 1)
+      self.assertEqual(craft_spec.reachable_iterations("plan"), 2)
+      self.assertEqual(craft_spec.reachable_iterations("refine"), 2)
+
+      with contextlib.redirect_stdout(io.StringIO()):
+        pp = eng.execute(schema.Passport())
+      final_p = engine.payload_to_dict(pp.payload)
+      self.assertEqual(final_p["outputs"]["craft"]["iterations_run"], 2)
+      self.assertTrue(final_p["outputs"]["craft"]["converged"])
+      self.assertEqual(
+          [p[0] for p in prompts_seen],
+          ["craft__1__build_initial", "craft__2__plan", "craft__2__refine"],
+      )
+      self.assertIn(init_mesh, prompts_seen[1][1])
+      self.assertIn("fix_uv", prompts_seen[2][1])
+      self.assertEqual(prompts_seen[2][2], [init_mesh])
+      init2_stamps = [
+          s for s in pp.stamps if s.stage_name == "craft__2__build_initial"
+      ]
+      self.assertEqual(len(init2_stamps), 1)
+      self.assertEqual(init2_stamps[0].message, "Skipped via condition: false")
+
+    wf_typo = schema.Lightflow.from_dict({
+        "name": "oss_i59_typo",
+        "stages": [{
+            "name": "lp",
+            "repeat_until": {
+                "max_iterations": 2,
+                "until": "true",
+                "stages": [{
+                    "name": "s1",
+                    "run_if": "!loop.is_first",
+                    "subagent_action": {
+                        "prompt_template": "${loop.prev.ghost.x}"
+                    },
+                }],
+            },
+        }],
+    })
+    with self.assertRaisesRegex(engine.EngineError, "unknown inner stage"):
+      engine.LightflowEngine(wf_typo).compile()
+
+    for rule in ("NONE_FAILED", "ALL_DONE"):
+      wf_nf = schema.Lightflow.from_dict({
+          "name": f"oss_i59_{rule}",
+          "stages": [{
+              "name": "lp",
+              "repeat_until": {
+                  "max_iterations": 2,
+                  "until": "true",
+                  "stages": [
+                      {
+                          "name": "a",
+                          "run_if": "!loop.is_first",
+                          "subagent_action": {"prompt_template": "A"},
+                      },
+                      {
+                          "name": "join",
+                          "run_after": ["a"],
+                          "trigger_rule": rule,
+                          "subagent_action": {
+                              "prompt_template": "${loop.prev.a.x}"
+                          },
+                      },
+                  ],
+              },
+          }],
+      })
+      with self.assertRaisesRegex(
+          engine.EngineError, "unconditionally on iteration 1"
+      ):
+        engine.LightflowEngine(wf_nf).compile()
+
+    wf_dead = schema.Lightflow.from_dict({
+        "name": "oss_i59_all_dead_iter",
+        "stages": [{
+            "name": "lp",
+            "repeat_until": {
+                "max_iterations": 3,
+                "until": "false",
+                "stages": [{
+                    "name": "step",
+                    "run_if": "loop.index != 2",
+                    "subagent_action": {"prompt_template": "Go"},
+                }],
+            },
+        }],
+    })
+    eng_dead = engine.LightflowEngine(wf_dead)
+    eng_dead.compile()
+    dead_spec = eng_dead.loop_metadata.get_collector("lp")
+    self.assertIsNotNone(dead_spec)
+    assert dead_spec is not None
+    self.assertEqual(dead_spec.reachable_iterations("step"), 1)
+
+    wf_sk = schema.Lightflow.from_dict({
+        "name": "oss_i59_sk",
+        "actions": [{"id": "a", "python_import": "mods.f"}],
+        "stages": [{
+            "name": "lp",
+            "repeat_until": {
+                "max_iterations": 2,
+                "until": "true",
+                "stages": [{
+                    "name": "s1",
+                    "run_if": "!loop.is_first",
+                    "python_action": {
+                        "action_id": "a",
+                        "static_kwargs": {"x": "${loop.prev.s1.v}"},
+                    },
+                }],
+            },
+        }],
+    })
+    with self.assertRaisesRegex(engine.EngineError, "loop\\.prev\\.\\*"):
+      engine.LightflowEngine(wf_sk).compile()
+
+  def test_issue58_dispatch_dir_mismatch_and_issue57_try_symlink(self) -> None:
+    sd = engine.subagent_dispatch
+    with tempfile.TemporaryDirectory() as tmp:
+      state_dir = os.path.join(tmp, "run_state")
+      dir_a = os.path.join(tmp, "dispatch_a")
+      dir_b = os.path.join(tmp, "dispatch_b")
+      os.makedirs(state_dir, mode=0o700)
+      os.makedirs(dir_a, mode=0o700)
+
+      with mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_a}):
+        sd.dispatch_dir_for_run(state_dir, create_root=True)
+      self.assertEqual(sd.read_recorded_dispatch_root(state_dir), dir_a)
+
+      parent_link = os.path.join(tmp, "parent_alias")
+      if _try_symlink(tmp, parent_link):
+        alias_a = os.path.join(parent_link, "dispatch_a")
+        err_alias = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": alias_a}),
+            contextlib.redirect_stderr(err_alias),
+        ):
+          sd.dispatch_dir_for_run(state_dir, create_root=False)
+        self.assertEqual(err_alias.getvalue(), "")
+
+      bad_file = os.path.join(tmp, "not_a_dir")
+      with open(bad_file, "w", encoding="utf-8") as f:
+        f.write("x")
+      for create_flag in (False, True):
+        err_bad = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": bad_file}),
+            contextlib.redirect_stderr(err_bad),
+            self.assertRaises(engine.EngineError),
+        ):
+          sd.dispatch_dir_for_run(state_dir, create_root=create_flag)
+        self.assertEqual(err_bad.getvalue(), "")
+
+      err_ro = io.StringIO()
+      with (
+          mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_b}),
+          contextlib.redirect_stderr(err_ro),
+      ):
+        sd.dispatch_dir_for_run(state_dir, create_root=False)
+      self.assertIn(dir_a, err_ro.getvalue())
+      self.assertIn(dir_b, err_ro.getvalue())
+
+      with (
+          mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_b}),
+          self.assertRaisesRegex(
+              engine.EngineError, r"still DISPATCHED.*Refusing to overwrite"
+          ),
+      ):
+        sd.dispatch_dir_for_run(
+            state_dir, create_root=True, prior_inflight_stages=["review"]
+        )
+      self.assertEqual(sd.read_recorded_dispatch_root(state_dir), dir_a)
+      self.assertFalse(os.path.exists(dir_b))
+
+      err_wr = io.StringIO()
+      with (
+          mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_b}),
+          contextlib.redirect_stderr(err_wr),
+      ):
+        sd.dispatch_dir_for_run(state_dir, create_root=True)
+      self.assertIn(dir_a, err_wr.getvalue())
+      self.assertIn(dir_b, err_wr.getvalue())
+      self.assertEqual(sd.read_recorded_dispatch_root(state_dir), dir_b)
+
+      state_def = os.path.join(tmp, "run_default")
+      dir_c = os.path.join(tmp, "dispatch_c")
+      os.makedirs(state_def, mode=0o700)
+      with (
+          mock.patch.object(tempfile, "gettempdir", return_value=tmp),
+          mock.patch.dict(os.environ, {}, clear=False),
+      ):
+        os.environ.pop("LIGHTFLOW_DISPATCH_DIR", None)
+        sd.dispatch_dir_for_run(state_def, create_root=True)
+        self.assertEqual(sd.read_recorded_dispatch_root(state_def), "")
+        err_def = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_c}),
+            contextlib.redirect_stderr(err_def),
+        ):
+          sd.dispatch_dir_for_run(state_def, create_root=False)
+        self.assertIn("existing default dispatch root", err_def.getvalue())
+        self.assertIn(dir_c, err_def.getvalue())
+        with (
+            mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_c}),
+            self.assertRaisesRegex(
+                engine.EngineError, r"still DISPATCHED.*Refusing to overwrite"
+            ),
+        ):
+          sd.dispatch_dir_for_run(
+              state_def, create_root=True, prior_inflight_stages=["audit"]
+          )
+        self.assertFalse(os.path.exists(dir_c))
+
+    # #57: _try_symlink returns False on WinError 1314 and re-raises others.
+    win_err = OSError("privilege not held")
+    setattr(win_err, "winerror", 1314)
+    with mock.patch.object(os, "symlink", side_effect=win_err):
+      self.assertFalse(_try_symlink("src", "dst"))
+    with (
+        mock.patch.object(os, "symlink", side_effect=OSError("other")),
+        self.assertRaisesRegex(OSError, "other"),
+    ):
+      _try_symlink("src", "dst")
 
 
 if __name__ == "__main__":

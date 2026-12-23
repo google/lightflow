@@ -225,6 +225,14 @@ def generate_visualizer_html(
   wf_data = lightflow_to_dict(target_lf)
   if loop_metadata is not None and loop_metadata.has_loops:
     wf_data = dict(wf_data)
+    compact_run_ifs: dict[str, str] = {}
+    for st in wf_data.get("stages") or []:
+      st_name = st.get("name", "")
+      raw_rif = st.get("run_if") or st.get("runIf") or ""
+      if st_name and raw_rif:
+        compacted, _, _ = loop_metadata.compact_run_if(st_name, str(raw_rif))
+        if compacted != raw_rif:
+          compact_run_ifs[st_name] = compacted
     wf_data["loop_metadata"] = {
         "collectors": {
             l_name: {
@@ -234,6 +242,9 @@ def generate_visualizer_html(
                 "on_max_iterations": spec.on_max_iterations,
                 "include_history": spec.include_history,
                 "until": spec.raw_until,
+                "reachable_iterations": dict(
+                    spec.reachable_iterations_by_stage
+                ),
             }
             for l_name, spec in loop_metadata.collectors.items()
         },
@@ -249,6 +260,7 @@ def generate_visualizer_html(
                 inner_name,
             ) in loop_metadata.stage_to_loop.items()
         },
+        "compact_run_if": compact_run_ifs,
     }
   pp_data = passport_to_dict(passport)
   # The standalone HTML is made to be shared: hide secret payload values.

@@ -1004,7 +1004,7 @@ class ResumeHandlersMixin:
     if post_eff == "DISPATCHED":
       did = getattr(post_stamp, "dispatch_id", "") or ""
       d_dir = subagent_dispatch.dispatch_dir_for_run(
-          ctx.pm.resolved_path, create_root=False
+          ctx.pm.resolved_path, create_root=False, warn_on_mismatch=False
       )
       path_hint = subagent_dispatch.format_expected_receipt_hint(
           d_dir, did, stage
@@ -1137,7 +1137,7 @@ class ResumeHandlersMixin:
     ):
       did = getattr(ctx.latest_stamp_by_stage[stage], "dispatch_id", "") or ""
       d_dir = subagent_dispatch.dispatch_dir_for_run(
-          ctx.pm.resolved_path, create_root=False
+          ctx.pm.resolved_path, create_root=False, warn_on_mismatch=False
       )
       seen_dids = engine.trailing_dispatch_ids(ctx.passport.stamps, stage)
       path_hint = subagent_dispatch.format_expected_receipt_hint(

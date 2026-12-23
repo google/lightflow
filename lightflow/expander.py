@@ -97,6 +97,10 @@ class LoopCollectorSpec:
     outer_run_if: Original outer `run_if` expression on the loop stage.
     raw_until: Original unrewritten `until` expression for display/diagnostics.
     body_run_after: Ordered `(inner_stage_name, (direct_inner_deps...))` pairs.
+    iteration_vars: Ordered `(var_name, (per_iter_values...))` pairs for
+      `1..max_iterations`.
+    reachable_iterations_by_stage: Ordered `(inner_stage_name, count)` pairs
+      counting iterations where each stage is not statically unreachable.
   """
 
   loop_name: str
@@ -112,6 +116,8 @@ class LoopCollectorSpec:
   outer_run_if: str
   raw_until: str
   body_run_after: tuple[tuple[str, tuple[str, ...]], ...] = ()
+  iteration_vars: tuple[tuple[str, tuple[Any, ...]], ...] = ()
+  reachable_iterations_by_stage: tuple[tuple[str, int], ...] = ()
 
   def until_for_iteration(self, iteration: int) -> str:
     """Returns the rewritten `until` expression for 1-based `iteration`."""
@@ -121,6 +127,17 @@ class LoopCollectorSpec:
     raise KeyError(
         f"Iteration {iteration} out of range for loop '{self.loop_name}'."
     )
+
+  def vars_for_iteration(self, iteration: int) -> dict[str, Any]:
+    """Returns a deep-copied `{var: value}` dict for 1-based `iteration`."""
+    if isinstance(iteration, bool) or not 1 <= iteration <= self.max_iterations:
+      raise KeyError(
+          f"Iteration {iteration} out of range for loop '{self.loop_name}'."
+      )
+    return {
+        key: copy.deepcopy(values[iteration - 1])
+        for key, values in self.iteration_vars
+    }
 
   def stages_for_iteration(self, iteration: int) -> tuple[str, ...]:
     """Returns expanded stage names for 1-based `iteration`."""
@@ -142,6 +159,13 @@ class LoopCollectorSpec:
         self.body_stage_names,
         self.until_for_iteration(prev_iter),
     )
+
+  def reachable_iterations(self, inner_name: str) -> int:
+    """Returns max statically reachable iterations for `inner_name`."""
+    for name, count in self.reachable_iterations_by_stage:
+      if name == inner_name:
+        return count
+    return self.max_iterations
 
 
 def collect_loop_iteration_snapshots(
@@ -184,6 +208,9 @@ class LoopMetadata:
     until_guard_stages: Mapping from every `C_i`-guarded stage name (iter `i >
       1` entry stages and non-`ALL_SUCCESS` inner stages) to `(loop_name,
       prev_iteration)` for runtime strict-boolean `until` checks.
+    guard_inner_run_if: Mapping from each `C_i`-guarded stage name to
+      `(is_entry, rewritten_inner_run_if)` for compact guard display and
+      deferred dry-run validation.
   """
 
   collectors: Mapping[str, LoopCollectorSpec] = dataclasses.field(
@@ -193,6 +220,9 @@ class LoopMetadata:
       default_factory=dict
   )
   until_guard_stages: Mapping[str, tuple[str, int]] = dataclasses.field(
+      default_factory=dict
+  )
+  guard_inner_run_if: Mapping[str, tuple[bool, str]] = dataclasses.field(
       default_factory=dict
   )
 
@@ -221,6 +251,72 @@ class LoopMetadata:
     """Returns `(loop_name, prev_iteration)` if `stage_name` carries `C_i`."""
     return self.until_guard_stages.get(stage_name)
 
+  def compact_run_if(
+      self, stage_name: str, run_if: str
+  ) -> tuple[str, bool, Optional[str]]:
+    """Returns `(display_run_if, is_entry_compact, inner_run_if)`."""
+    if not run_if or not self.has_loops:
+      return run_if, False, None
+    guard_info = self.until_guard_stages.get(stage_name)
+    if guard_info is None:
+      return run_if, False, None
+    spec = self.collectors.get(guard_info[0])
+    if spec is None:
+      return run_if, False, None
+    short_until = f"!({spec.raw_until})"
+    meta = self.guard_inner_run_if.get(stage_name)
+    inner_cond = meta[1] if meta is not None else ""
+    if meta is not None and meta[0]:
+      display = (
+          f"{short_until} && ({inner_cond})" if inner_cond else short_until
+      )
+      return display, True, (inner_cond or None)
+    cont_guard = spec.continuation_guard(guard_info[1])
+    if cont_guard in run_if:
+      return (
+          run_if.replace(cont_guard, short_until),
+          False,
+          (inner_cond or None),
+      )
+    return run_if, False, (inner_cond or None)
+
+  def build_loop_context(
+      self,
+      stage_name: str,
+      outputs_map: Mapping[str, Any],
+      allowed_stages: Collection[str],
+  ) -> Optional[dict[str, Any]]:
+    """Builds the injected `loop` dict for an expanded `repeat_until` stage."""
+    info = self.stage_to_loop.get(stage_name)
+    if info is None:
+      return None
+    loop_name, iter_idx, inner_name = info
+    spec = self.collectors.get(loop_name)
+    if spec is None:
+      return None
+
+    def _iter_outputs(it: int) -> dict[str, dict[str, Any]]:
+      out: dict[str, dict[str, Any]] = {}
+      for body_stage in spec.body_stage_names:
+        exp_name = spec.expanded_stage_name(it, body_stage)
+        if exp_name in allowed_stages:
+          raw_out = outputs_map.get(exp_name)
+          if isinstance(raw_out, dict):
+            out[body_stage] = copy.deepcopy(raw_out)
+      return out
+
+    return {
+        "name": loop_name,
+        "stage": inner_name,
+        "index": iter_idx,
+        "max_iterations": spec.max_iterations,
+        "is_first": iter_idx == 1,
+        "is_last": iter_idx == spec.max_iterations,
+        "vars": spec.vars_for_iteration(iter_idx),
+        "outputs": _iter_outputs(iter_idx),
+        "prev": _iter_outputs(iter_idx - 1) if iter_idx > 1 else {},
+    }
+
 
 def _and_expr(left: str, right: str) -> str:
   """Conjoins two CEL boolean expressions with safe parenthesization."""
@@ -229,6 +325,12 @@ def _and_expr(left: str, right: str) -> str:
   if not left_s:
     return right_s
   if not right_s:
+    return left_s
+  if left_s == "false" or right_s == "false":
+    return "false"
+  if left_s == "true":
+    return right_s
+  if right_s == "true":
     return left_s
   return f"({left_s}) && ({right_s})"
 
@@ -676,6 +778,7 @@ def _rewrite_cel_expr(
     ctx: _LoopIterCtx,
     *,
     context_label: str,
+    allow_iter1_prev: bool = False,
 ) -> str:
   """Rewrites `loop.*` and intra-loop stage refs for a single iteration."""
   if not expr or not expr.strip():
@@ -824,6 +927,8 @@ def _rewrite_cel_expr(
         return _make_outputs_stage_attr(
             ctx.expand_name(prev_target, ctx.iteration - 1)
         )
+      if allow_iter1_prev:
+        return ast.Constant(value=None)
       return ast.Attribute(
           value=ast.Name(id=_LOOP_PREV_SENTINEL, ctx=ast.Load()),
           attr=prev_target,
@@ -996,6 +1101,7 @@ def _rewrite_template_field(
     ctx: _LoopIterCtx,
     *,
     context_label: str,
+    allow_iter1_prev: bool = False,
 ) -> str:
   """Rewrites `${...}` holes inside a `*_template` field while re-escaping `$`."""
   if not template:
@@ -1014,7 +1120,12 @@ def _rewrite_template_field(
       # `"$$${loop.index}"`) round-trips cleanly through `scan_template`.
       parts.append(content.replace("$", "$$"))
     else:
-      rewritten = _rewrite_cel_expr(content, ctx, context_label=context_label)
+      rewritten = _rewrite_cel_expr(
+          content,
+          ctx,
+          context_label=context_label,
+          allow_iter1_prev=allow_iter1_prev,
+      )
       parts.append(f"${{{rewritten}}}")
   return "".join(parts)
 
@@ -1041,14 +1152,14 @@ def _eval_static_loop_expr(
           f"repeat_until '{ctx.loop_name}' ({context_label}): runtime"
           " 'payload.*' cannot be interpolated into compile-time static_kwargs"
           " / dry_run_output; read runtime values from the action's `payload`"
-          " argument instead."
+          " argument (or `loop['outputs']` with `loop=None`) instead."
       )
     if _is_loop_attr(sub, "prev"):
       raise cel_lite.EngineError(
           f"repeat_until '{ctx.loop_name}' ({context_label}): runtime"
           " 'loop.prev.*' cannot be interpolated into compile-time"
-          " static_kwargs / dry_run_output; read prior outputs from `payload`"
-          " instead."
+          " static_kwargs / dry_run_output; declare `loop=None` on the Python"
+          " action and read `loop['prev']` instead."
       )
     if (
         isinstance(sub, ast.Call)
@@ -1127,6 +1238,12 @@ def _rewrite_python_action_structs(
   """Rewrites `${loop.*}` in `static_kwargs` and optional `dry_run_output`."""
   sk = payload_lib.static_kwargs_dict(action)
   if sk:
+    if "loop" in sk:
+      raise cel_lite.EngineError(
+          f"repeat_until '{ctx.loop_name}' ({context_prefix}.static_kwargs)"
+          " cannot declare reserved key 'loop'; Lightflow injects `loop`"
+          " automatically for actions declaring a `loop` parameter."
+      )
     rewritten_sk = _rewrite_static_value(
         sk, ctx, context_label=f"{context_prefix}.static_kwargs"
     )
@@ -1498,6 +1615,8 @@ def _outer_trigger_guard(
 def _rewrite_expanded_inner_stage(
     inner: schema.Stage,
     ctx: _LoopIterCtx,
+    *,
+    upstream_unreachable_iter1: bool = False,
 ) -> schema.Stage:
   """Clones and rewrites all expressions/templates/structs on one inner stage."""
   cloned = payload_lib.clone_stage(inner)
@@ -1506,11 +1625,22 @@ def _rewrite_expanded_inner_stage(
 
   if cloned.run_if:
     cloned.run_if = _rewrite_cel_expr(
-        cloned.run_if, ctx, context_label=f"{ctx_base}.run_if"
+        cloned.run_if,
+        ctx,
+        context_label=f"{ctx_base}.run_if",
+        allow_iter1_prev=upstream_unreachable_iter1,
     )
+    if upstream_unreachable_iter1:
+      cloned.run_if = "false"
+  body_allow_prev = upstream_unreachable_iter1 or (
+      ctx.iteration == 1 and cloned.run_if.strip() == "false"
+  )
   if cloned.post_condition:
     cloned.post_condition = _rewrite_cel_expr(
-        cloned.post_condition, ctx, context_label=f"{ctx_base}.post_condition"
+        cloned.post_condition,
+        ctx,
+        context_label=f"{ctx_base}.post_condition",
+        allow_iter1_prev=body_allow_prev,
     )
 
   if cloned.HasField("python_action") and cloned.python_action:
@@ -1533,12 +1663,14 @@ def _rewrite_expanded_inner_stage(
           op.instructions,
           ctx,
           context_label=f"{ctx_base}.operator_action.instructions",
+          allow_iter1_prev=body_allow_prev,
       )
     if op.instructions_template:
       op.instructions_template = _rewrite_template_field(
           op.instructions_template,
           ctx,
           context_label=f"{ctx_base}.operator_action.instructions_template",
+          allow_iter1_prev=body_allow_prev,
       )
 
   if cloned.HasField("subagent_action") and cloned.subagent_action:
@@ -1548,18 +1680,21 @@ def _rewrite_expanded_inner_stage(
           sub.prompt,
           ctx,
           context_label=f"{ctx_base}.subagent_action.prompt",
+          allow_iter1_prev=body_allow_prev,
       )
     if sub.prompt_template:
       sub.prompt_template = _rewrite_template_field(
           sub.prompt_template,
           ctx,
           context_label=f"{ctx_base}.subagent_action.prompt_template",
+          allow_iter1_prev=body_allow_prev,
       )
     if sub.role_template:
       sub.role_template = _rewrite_template_field(
           sub.role_template,
           ctx,
           context_label=f"{ctx_base}.subagent_action.role_template",
+          allow_iter1_prev=body_allow_prev,
       )
     if sub.context_files:
       rewritten_files = [
@@ -1567,6 +1702,7 @@ def _rewrite_expanded_inner_stage(
               cf,
               ctx,
               context_label=f"{ctx_base}.subagent_action.context_files[{idx}]",
+              allow_iter1_prev=body_allow_prev,
           )
           for idx, cf in enumerate(sub.context_files)
       ]
@@ -1580,12 +1716,14 @@ def _rewrite_expanded_inner_stage(
           poll.condition,
           ctx,
           context_label=f"{ctx_base}.polling_policy.condition",
+          allow_iter1_prev=body_allow_prev,
       )
     if poll.waiting_instructions:
       poll.waiting_instructions = _rewrite_cel_expr(
           poll.waiting_instructions,
           ctx,
           context_label=f"{ctx_base}.polling_policy.waiting_instructions",
+          allow_iter1_prev=body_allow_prev,
       )
     if poll.waiting_instructions_template:
       poll.waiting_instructions_template = _rewrite_template_field(
@@ -1594,6 +1732,7 @@ def _rewrite_expanded_inner_stage(
           context_label=(
               f"{ctx_base}.polling_policy.waiting_instructions_template"
           ),
+          allow_iter1_prev=body_allow_prev,
       )
     if poll.HasField("poll_tick_action") and poll.poll_tick_action:
       _rewrite_python_action_structs(
@@ -1644,6 +1783,7 @@ def expand_loops(
   collectors: dict[str, LoopCollectorSpec] = {}
   stage_to_loop: dict[str, tuple[str, int, str]] = {}
   until_guard_stages: dict[str, tuple[str, int]] = {}
+  guard_inner_run_if: dict[str, tuple[bool, str]] = {}
   total_stage_count = 0
 
   for stage in lightflow.stages:
@@ -1711,6 +1851,12 @@ def expand_loops(
 
     until_by_iter_list: list[tuple[int, str]] = []
     iter_stage_names_list: list[tuple[int, tuple[str, ...]]] = []
+    topo_inner = list(
+        graphlib.TopologicalSorter(direct_inner_deps).static_order()
+    )
+    inner_by_name = {st.name: st for st in inner_stages}
+    reachable_counts: dict[str, int] = {name: 0 for name in body_stage_names}
+    loop_statically_dead = False
 
     for iteration in range(1, max_iterations + 1):
       iter_ctx = _LoopIterCtx(
@@ -1743,10 +1889,20 @@ def expand_loops(
             until_by_iter_list[prev_it - 1][1],
         )
 
-      expanded_this_iter: list[str] = []
-      for inner in inner_stages:
-        expanded_inner = _rewrite_expanded_inner_stage(inner, iter_ctx)
-        is_entry = inner.name in entry_name_set
+      dead_this_iter: set[str] = set()
+      expanded_by_inner: dict[str, schema.Stage] = {}
+      for inner_name in topo_inner:
+        inner = inner_by_name[inner_name]
+        upstream_dead = (
+            inner.trigger_rule == schema.TriggerRule.ALL_SUCCESS
+            and any(dep in dead_this_iter for dep in inner.run_after)
+        )
+        expanded_inner = _rewrite_expanded_inner_stage(
+            inner,
+            iter_ctx,
+            upstream_unreachable_iter1=(iteration == 1 and upstream_dead),
+        )
+        is_entry = inner_name in entry_name_set
         is_non_all_success = (
             expanded_inner.trigger_rule != schema.TriggerRule.ALL_SUCCESS
         )
@@ -1767,7 +1923,7 @@ def expand_loops(
             if is_non_all_success and outer_full_guard:
               anc_names = [
                   expanded_loop_stage_name(loop_name, 1, a)
-                  for a in inner_ancestors[inner.name]
+                  for a in inner_ancestors[inner_name]
               ]
               anc_ok = " || ".join(f"succeeded({a!r})" for a in anc_names)
               iter1_guard = (
@@ -1782,11 +1938,15 @@ def expand_loops(
           if is_entry:
             expanded_inner.run_after.extend(prev_barriers)
             expanded_inner.trigger_rule = schema.TriggerRule.NONE_FAILED
+            raw_inner_rif = expanded_inner.run_if.strip()
+            pre_guard_rif = "" if raw_inner_rif == "true" else raw_inner_rif
             expanded_inner.run_if = _and_expr(cont_guard, expanded_inner.run_if)
-            until_guard_stages[expanded_inner.name] = (
-                loop_name,
-                iteration - 1,
-            )
+            if expanded_inner.run_if != "false":
+              until_guard_stages[expanded_inner.name] = (
+                  loop_name,
+                  iteration - 1,
+              )
+              guard_inner_run_if[expanded_inner.name] = (True, pre_guard_rif)
           else:
             expanded_inner.run_after.extend(
                 expanded_loop_stage_name(loop_name, iteration, dep)
@@ -1795,27 +1955,41 @@ def expand_loops(
             if is_non_all_success:
               anc_names = [
                   expanded_loop_stage_name(loop_name, iteration, a)
-                  for a in inner_ancestors[inner.name]
+                  for a in inner_ancestors[inner_name]
               ]
               anc_ok = " || ".join(f"succeeded({a!r})" for a in anc_names)
               iter_n_guard = (
                   f"({anc_ok}) || ({cont_guard})" if anc_ok else cont_guard
               )
+              raw_inner_rif = expanded_inner.run_if.strip()
+              pre_guard_rif = "" if raw_inner_rif == "true" else raw_inner_rif
               expanded_inner.run_if = _and_expr(
                   iter_n_guard, expanded_inner.run_if
               )
-              until_guard_stages[expanded_inner.name] = (
-                  loop_name,
-                  iteration - 1,
-              )
+              if expanded_inner.run_if != "false":
+                until_guard_stages[expanded_inner.name] = (
+                    loop_name,
+                    iteration - 1,
+                )
+                guard_inner_run_if[expanded_inner.name] = (False, pre_guard_rif)
 
-        payload_lib.append_stage(expanded, expanded_inner)
-        expanded_this_iter.append(expanded_inner.name)
-        stage_to_loop[expanded_inner.name] = (
-            loop_name,
-            iteration,
-            inner.name,
-        )
+        if upstream_dead or expanded_inner.run_if.strip() == "false":
+          dead_this_iter.add(inner_name)
+        expanded_by_inner[inner_name] = expanded_inner
+
+      if len(dead_this_iter) == len(body_stage_names):
+        loop_statically_dead = True
+      if not loop_statically_dead:
+        for name in body_stage_names:
+          if name not in dead_this_iter:
+            reachable_counts[name] += 1
+
+      expanded_this_iter: list[str] = []
+      for inner in inner_stages:
+        exp_st = expanded_by_inner[inner.name]
+        payload_lib.append_stage(expanded, exp_st)
+        expanded_this_iter.append(exp_st.name)
+        stage_to_loop[exp_st.name] = (loop_name, iteration, inner.name)
 
       iter_stage_names_list.append((iteration, tuple(expanded_this_iter)))
 
@@ -1859,6 +2033,12 @@ def expand_loops(
         body_run_after=tuple(
             (st.name, direct_inner_deps[st.name]) for st in inner_stages
         ),
+        iteration_vars=tuple(
+            (key, tuple(copy.deepcopy(vals))) for key, vals in iter_vars.items()
+        ),
+        reachable_iterations_by_stage=tuple(
+            (name, reachable_counts[name]) for name in body_stage_names
+        ),
     )
 
   for orig_stage in lightflow.stages:
@@ -1877,5 +2057,6 @@ def expand_loops(
           collectors=collectors,
           stage_to_loop=stage_to_loop,
           until_guard_stages=until_guard_stages,
+          guard_inner_run_if=guard_inner_run_if,
       ),
   )

@@ -42,7 +42,7 @@ import stat
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Collection, Optional, Sequence
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -373,6 +373,26 @@ def _read_private_file_bytes(
       os.close(fd)
 
 
+def _default_dispatch_root_dir() -> str:
+  """Returns the default per-user dispatch root path without creating it."""
+  if hasattr(os, "getuid"):
+    owner_tag = str(os.getuid())
+  else:
+    try:
+      raw_user = os.environ.get("USERNAME") or getpass.getuser() or "user"
+    except Exception:  # pylint: disable=broad-exception-caught
+      raw_user = "user"
+    owner_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_user) or "user"
+  return os.path.join(tempfile.gettempdir(), f"lightflow_dispatch_{owner_tag}")
+
+
+def _state_dir_digest(state_dir: str) -> str:
+  """Returns the 16-hex directory key scoping a run under a dispatch root."""
+  return hashlib.sha256(os.path.abspath(state_dir).encode("utf-8")).hexdigest()[
+      :16
+  ]
+
+
 def dispatch_root_dir(*, create: bool = True) -> str:
   """Returns the local private root directory for subagent dispatch bundles."""
   env_dir = os.environ.get("LIGHTFLOW_DISPATCH_DIR", "").strip()
@@ -384,17 +404,7 @@ def dispatch_root_dir(*, create: bool = True) -> str:
       )
     root = os.path.abspath(os.path.expanduser(env_dir))
   else:
-    if hasattr(os, "getuid"):
-      owner_tag = str(os.getuid())
-    else:
-      try:
-        raw_user = os.environ.get("USERNAME") or getpass.getuser() or "user"
-      except Exception:  # pylint: disable=broad-exception-caught
-        raw_user = "user"
-      owner_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_user) or "user"
-    root = os.path.join(
-        tempfile.gettempdir(), f"lightflow_dispatch_{owner_tag}"
-    )
+    root = _default_dispatch_root_dir()
   _validate_dispatch_root_path(root)
   if create:
     _ensure_private_dir(root, enforce_private_existing=not bool(env_dir))
@@ -468,16 +478,71 @@ def read_recorded_dispatch_root(state_dir: str) -> str:
 
 
 def _resolve_run_dispatch_root(
-    state_dir: str, *, create_root: bool
+    state_dir: str,
+    *,
+    create_root: bool,
+    prior_inflight_stages: Collection[str] = (),
+    warn_on_mismatch: bool = True,
 ) -> tuple[str, bool]:
   """Resolves the dispatch root for `state_dir`, honoring env then marker."""
   env_dir = os.environ.get("LIGHTFLOW_DISPATCH_DIR", "").strip()
   if env_dir:
-    root = dispatch_root_dir(create=create_root)
+    root = dispatch_root_dir(create=False)
+    _verify_private_dir_no_create(root, reject_mode_mask=0o002)
+    if not create_root and not warn_on_mismatch:
+      return root, True
+    recorded = read_recorded_dispatch_root(state_dir)
+    previous_root = recorded
+    previous_is_default = False
+    if not previous_root:
+      default_root = _default_dispatch_root_dir()
+      default_run_dir = os.path.join(default_root, _state_dir_digest(state_dir))
+      if not os.path.islink(default_run_dir) and os.path.isdir(default_run_dir):
+        previous_root = default_root
+        previous_is_default = True
+    mismatch = bool(
+        previous_root
+        and os.path.normcase(os.path.realpath(previous_root))
+        != os.path.normcase(os.path.realpath(root))
+    )
+    prev_label = (
+        "existing default dispatch root"
+        if previous_is_default
+        else "recorded dispatch root"
+    )
+    restore_hint = (
+        "unset LIGHTFLOW_DISPATCH_DIR"
+        if previous_is_default
+        else f"unset LIGHTFLOW_DISPATCH_DIR or set it to {previous_root}"
+    )
     if not create_root:
-      _verify_private_dir_no_create(root, reject_mode_mask=0o002)
-    else:
-      _record_dispatch_root(state_dir, root)
+      if mismatch and warn_on_mismatch:
+        notifications.safe_print(
+            f"⚠️ LIGHTFLOW_DISPATCH_DIR ({root}) differs from this run's"
+            f" {prev_label} ({previous_root}); pending receipts or bundles"
+            f" under {previous_root} will not be found."
+            f" {restore_hint[0].upper()}{restore_hint[1:]}.",
+            file=sys.stderr,
+        )
+      return root, True
+    if mismatch and prior_inflight_stages:
+      stages_str = ", ".join(sorted(set(prior_inflight_stages)))
+      raise cel_lite.EngineError(
+          f"LIGHTFLOW_DISPATCH_DIR ({root}) differs from this run's"
+          f" {prev_label} ({previous_root}) while subagent stage(s)"
+          f" [{stages_str}] are still DISPATCHED. Refusing to overwrite"
+          f" .dispatch_root and orphan pending receipts; {restore_hint}."
+      )
+    root = dispatch_root_dir(create=True)
+    _record_dispatch_root(state_dir, root)
+    if mismatch and warn_on_mismatch:
+      notifications.safe_print(
+          f"⚠️ LIGHTFLOW_DISPATCH_DIR ({root}) differs from this run's"
+          f" previous {prev_label} ({previous_root}); updated .dispatch_root to"
+          f" {root} (earlier dispatch artifacts under {previous_root} may no"
+          " longer be tracked by cleanup).",
+          file=sys.stderr,
+      )
     return root, True
   recorded = _load_recorded_dispatch_root(state_dir)
   if recorded:
@@ -492,13 +557,21 @@ def _resolve_run_dispatch_root(
   return root, False
 
 
-def dispatch_dir_for_run(state_dir: str, *, create_root: bool = True) -> str:
+def dispatch_dir_for_run(
+    state_dir: str,
+    *,
+    create_root: bool = True,
+    prior_inflight_stages: Collection[str] = (),
+    warn_on_mismatch: bool = True,
+) -> str:
   """Returns the dispatch directory scoped to a run's `state_dir`."""
-  root, _ = _resolve_run_dispatch_root(state_dir, create_root=create_root)
-  digest = hashlib.sha256(
-      os.path.abspath(state_dir).encode("utf-8")
-  ).hexdigest()[:16]
-  run_dir = os.path.join(root, digest)
+  root, _ = _resolve_run_dispatch_root(
+      state_dir,
+      create_root=create_root,
+      prior_inflight_stages=prior_inflight_stages,
+      warn_on_mismatch=warn_on_mismatch,
+  )
+  run_dir = os.path.join(root, _state_dir_digest(state_dir))
   if create_root:
     _ensure_private_dir(run_dir)
   return run_dir
@@ -544,7 +617,16 @@ def cleanup_dispatch_dir(
     )
     if norm_rec != os.path.normcase(os.path.abspath(active_root)):
       candidates.append((rec, True, True))
-  digest = hashlib.sha256(norm_sd.encode("utf-8")).hexdigest()[:16]
+  if env_dir:
+    default_root = _default_dispatch_root_dir()
+    norm_def = os.path.normcase(os.path.abspath(default_root))
+    if all(
+        os.path.normcase(os.path.abspath(c[0])) != norm_def
+        for c in candidates
+        if "\x00" not in c[0] and "\n" not in c[0] and "\r" not in c[0]
+    ):
+      candidates.append((default_root, False, True))
+  digest = _state_dir_digest(norm_sd)
   removed_any = False
   for candidate_root, candidate_custom, is_recorded in candidates:
     try:

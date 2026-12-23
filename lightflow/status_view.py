@@ -942,7 +942,7 @@ class StatusViewMixin:
     dispatch_dir = ""
     if dispatched:
       dispatch_dir = subagent_dispatch.dispatch_dir_for_run(
-          pm.resolved_path, create_root=False
+          pm.resolved_path, create_root=False, warn_on_mismatch=False
       )
     json_env_note = ""
     if not running and state != "COMPLETED" and not loop_compat_error:

@@ -20,6 +20,7 @@ import contextlib
 import copy
 import dataclasses
 import enum
+import functools
 import hashlib
 import importlib
 import importlib.util
@@ -30,7 +31,15 @@ import sys
 import threading
 import time
 import traceback
-from typing import Any, Callable, Collection, NamedTuple, Optional, Sequence
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    NamedTuple,
+    Optional,
+    Sequence,
+    TYPE_CHECKING,
+)
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -291,6 +300,39 @@ def _is_python_stage(stage: Optional[schema.Stage]) -> bool:
   return bool(stage and stage.HasField("python_action") and stage.python_action)
 
 
+def _callable_accepts_kwarg(
+    func: Callable[..., Any], param_name: str, flag_attr: str
+) -> bool:
+  """Returns True when `func` opts into `param_name` as a keyword arg."""
+  flag = getattr(func, flag_attr, None)
+  if isinstance(flag, bool):
+    return flag
+  if isinstance(func, functools.partial):
+    if param_name in func.keywords:
+      return False
+    inner_flag = getattr(func.func, flag_attr, None)
+    if isinstance(inner_flag, bool):
+      return inner_flag
+  try:
+    sig = inspect.signature(func)
+  except (TypeError, ValueError):
+    return False
+  param = sig.parameters.get(param_name)
+  if param is None:
+    return False
+  params = list(sig.parameters.values())
+  if (
+      params
+      and params[0] is param
+      and param.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+  ):
+    return False
+  return param.kind in (
+      inspect.Parameter.POSITIONAL_OR_KEYWORD,
+      inspect.Parameter.KEYWORD_ONLY,
+  )
+
+
 class _PrepKind(enum.Enum):
   """Outcome of coordinator stage preparation before optional worker run."""
 
@@ -347,6 +389,15 @@ class ActionExecutorMixin:
   allowed_import_prefixes: Optional[tuple[str, ...]] = None
   last_dry_run_error: str = ""
   last_dry_run_invalid_return: bool = False
+
+  if TYPE_CHECKING:
+    # pylint: disable=unused-argument,missing-function-docstring
+    _loop_metadata: Any
+
+    def get_ancestors(self, stage_name: str) -> frozenset[str]:
+      ...
+
+    # pylint: enable=unused-argument,missing-function-docstring
 
   def redact_text(
       self,
@@ -735,21 +786,56 @@ class ActionExecutorMixin:
       )
     return func
 
+  def _prepare_action_kwargs(
+      self,
+      stage_name: str,
+      action: schema.PythonAction,
+      func: Callable[..., Any],
+      payload_dict: dict[str, Any],
+      *,
+      include_self: bool = False,
+  ) -> dict[str, Any]:
+    """Builds kwargs for a Python action, injecting `loop` when opted in."""
+    call_kwargs = static_kwargs_dict(action)
+    loop_meta = getattr(self, "_loop_metadata", None)
+    if (
+        loop_meta is not None
+        and loop_meta.is_loop_internal(stage_name)
+        and _callable_accepts_kwarg(func, "loop", "supports_loop")
+    ):
+      allowed = set(self.get_ancestors(stage_name))
+      if include_self:
+        allowed.add(stage_name)
+      raw_outputs = payload_dict.get(payload_lib.STAGE_OUTPUTS_KEY)
+      outputs_map = raw_outputs if isinstance(raw_outputs, dict) else {}
+      loop_ctx = loop_meta.build_loop_context(stage_name, outputs_map, allowed)
+      if loop_ctx is not None:
+        call_kwargs["loop"] = loop_ctx
+    return call_kwargs
+
   def _execute_action(
       self,
       stage_name: str,
       action: schema.PythonAction,
       payload_dict: dict[str, Any],
+      *,
+      include_self_output: bool = False,
   ) -> tuple[dict[str, Any], str]:
     """Runs a PythonAction helper in-process and returns (new_payload, message)."""
     action_id = action.action_id
     func = self._resolve_action_callable(action_id)
-    static_kwargs = static_kwargs_dict(action)
+    call_kwargs = self._prepare_action_kwargs(
+        stage_name,
+        action,
+        func,
+        payload_dict,
+        include_self=include_self_output,
+    )
 
     try:
       res = func(
           payload_lib.TrackedPayload(copy.deepcopy(payload_dict)),
-          **static_kwargs,
+          **call_kwargs,
       )
     except SystemExit as e:
       raw_code = e.code
@@ -810,12 +896,9 @@ class ActionExecutorMixin:
     """Returns True if `action_id` resolves to a callable with `dry_run`."""
     try:
       func = self._resolve_action_callable(action_id)
-      sig = inspect.signature(func)
     except Exception:  # pylint: disable=broad-exception-caught
       return False
-    return "dry_run" in sig.parameters or bool(
-        getattr(func, "supports_dry_run", False)
-    )
+    return _callable_accepts_kwarg(func, "dry_run", "supports_dry_run")
 
   def simulate_dry_run_action(
       self,
@@ -824,7 +907,6 @@ class ActionExecutorMixin:
       payload_dict: dict[str, Any],
   ) -> Optional[tuple[dict[str, Any], str]]:
     """Simulates a PythonAction if its callable explicitly accepts `dry_run`."""
-    del stage_name
     self.last_dry_run_error = ""
     self.last_dry_run_invalid_return = False
     if not self.action_accepts_dry_run(action.action_id):
@@ -837,13 +919,16 @@ class ActionExecutorMixin:
       )
       return None
 
+    call_kwargs = self._prepare_action_kwargs(
+        stage_name, action, func, payload_dict
+    )
+
     try:
-      static_kwargs = static_kwargs_dict(action)
-      static_kwargs["dry_run"] = True
+      call_kwargs["dry_run"] = True
       sim_copy = copy.deepcopy(payload_dict)
       sim_copy["dry_run"] = True
       sim_payload = payload_lib.TrackedPayload(sim_copy)
-      res = func(sim_payload, **static_kwargs)
+      res = func(sim_payload, **call_kwargs)
       payload_res = res[0] if isinstance(res, tuple) and len(res) == 2 else res
       message_res = (
           str(res[1])
@@ -898,13 +983,19 @@ class ActionExecutorMixin:
       timeout: Optional[int] = None,
       *,
       cancel_event: Optional[threading.Event] = None,
+      include_self_output: bool = False,
   ) -> tuple[dict[str, Any], str]:
     """Runs `_execute_action` optionally bounded by timeout / `cancel_event`."""
     _raise_if_cancelled(cancel_event)
     has_timeout = bool(timeout and timeout > 0)
     if not has_timeout:
       try:
-        res = self._execute_action(stage_name, action, payload_dict)
+        res = self._execute_action(
+            stage_name,
+            action,
+            payload_dict,
+            include_self_output=include_self_output,
+        )
       except Exception:
         if cancel_event is not None and cancel_event.is_set():
           raise _RunCancelledError() from None
@@ -916,7 +1007,12 @@ class ActionExecutorMixin:
 
     def run_worker():
       try:
-        res = self._execute_action(stage_name, action, payload_dict)
+        res = self._execute_action(
+            stage_name,
+            action,
+            payload_dict,
+            include_self_output=include_self_output,
+        )
         result_queue.put((True, res))
       except BaseException as exc:  # pylint: disable=broad-exception-caught
         result_queue.put((False, exc))
@@ -1022,6 +1118,7 @@ class ActionExecutorMixin:
           payload_dict,
           timeout=rollback_timeout,
           cancel_event=cancel_event,
+          include_self_output=True,
       )
       _raise_if_cancelled(cancel_event)
       suffix = f": {rollback_msg}" if rollback_msg else "."

@@ -188,6 +188,7 @@ class PollingMixin:
         timeout: Optional[int] = None,
         *,
         cancel_event: Optional[threading.Event] = None,
+        include_self_output: bool = False,
     ) -> tuple[dict[str, Any], str]:
       ...
 
@@ -480,6 +481,7 @@ class PollingMixin:
             local_payload,
             timeout=tick_budget,
             cancel_event=cancel_event,
+            include_self_output=True,
         )
       except Exception as e:  # pylint: disable=broad-exception-caught
         if cancel_event is not None and cancel_event.is_set():

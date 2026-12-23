@@ -213,7 +213,11 @@ def fetch_metrics(
     never crash. Prefer returning a delta dict of only this stage's keys (or
     mutating the input `payload` in place, which is tracked by `TrackedPayload`
     so untouched pass-through keys are omitted from `payload.outputs.<stage>`);
-    avoid shallow copies like `{**payload, "k": v}`.
+    avoid shallow copies like `{**payload, "k": v}`. Inside a `repeat_until`
+    loop, declare `loop: dict[str, Any] | None = None` on inner actions to read
+    unmangled `loop["outputs"]`, `loop["prev"]`, `loop["index"]`, and
+    `loop["vars"]` directly (in both runtime and `dry_run`; never injected into
+    `**kwargs`).
 3.  **Cross-Check `payload.outputs.<stage>` Against `run_after`**: Any stage
     whose `run_if`, `post_condition`, `instructions[_template]`,
     `waiting_instructions[_template]`, `subagent_action.prompt[_template]`,
@@ -414,13 +418,20 @@ def fetch_metrics(
     on pass 1 with `!loop.is_first`, `loop.is_first ? ... : ...`, or
     `has(loop.prev.<inner>.<field>)`), and `payload.outputs.<inner>` (never
     `loop.*` outside the loop). Inner stages and collector `<loop>` always write
-    outputs-only (`payload.outputs.<stage>`); inside Python `actions.py`, read
-    sibling or prior-pass inner outputs under expanded keys
-    `payload["outputs"][f"<loop>__{pass_idx}__<inner>"]` (pass
-    `pass_idx: "${loop.index}"` in `static_kwargs`). For an `operator_action`
-    inside `repeat_until`, resolve with `--resolution=APPROVE` plus a
-    verdict/score field checked by `until` (`--resolution=REJECT` fails the
-    stage and stops the loop). Downstream stages depend on `<loop>` and read
+    outputs-only (`payload.outputs.<stage>`). Inside Python `actions.py`, inner
+    `python_action`, `poll_tick_action`, and `rollback_action` callables can opt
+    into loop context by declaring `loop: dict[str, Any] | None = None` (or
+    setting `fn.supports_loop = True`; never injected into `**kwargs`, stays
+    `None` outside a loop, and `static_kwargs` cannot declare reserved key
+    `"loop"` inside `repeat_until`). The injected `loop` dict provides `name`,
+    `stage`, `index`, `max_iterations`, `is_first`, `is_last`, `vars`, `outputs`
+    (unmangled current-pass ancestor outputs, plus self on rollback/polling),
+    and `prev` (unmangled prior-pass outputs, `{}` on pass 1; skipped stages
+    omitted; deep-copied; also injected during `dry_run`) — no manual
+    `f"{loop}__{pass_idx}__{inner}"` key-mangling needed. For an
+    `operator_action` inside `repeat_until`, resolve with `--resolution=APPROVE`
+    plus a verdict/score field checked by `until` (`--resolution=REJECT` fails
+    the stage and stops the loop). Downstream stages depend on `<loop>` and read
     `payload.outputs.<loop>.converged`, `iterations_run`, `max_iterations`,
     `last.<inner>`, and `history`. After `on_max_iterations: FAIL`, bumping
     `max_iterations` (and extending `iteration_vars`) and running `resume`

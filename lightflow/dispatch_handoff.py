@@ -240,7 +240,12 @@ class DispatchHandoffMixin:
         },
         key=lambda d: (subagent_dispatch.dispatch_sequence_number(d), d),
     )
-    dispatch_dir = subagent_dispatch.dispatch_dir_for_run(pm.resolved_path)
+    prior_inflight = [
+        s for s in dispatched if not runner.has_pending_subagent_request(s)
+    ]
+    dispatch_dir = subagent_dispatch.dispatch_dir_for_run(
+        pm.resolved_path, prior_inflight_stages=prior_inflight
+    )
     resume_cmd = _continue_command(
         runner,
         pm.workflow_id,

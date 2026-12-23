@@ -693,7 +693,7 @@ class LightflowEngine(
     if self.state_dir:
       try:
         d_dir = subagent_dispatch.dispatch_dir_for_run(
-            self.state_dir, create_root=False
+            self.state_dir, create_root=False, warn_on_mismatch=False
         )
       except Exception:  # pylint: disable=broad-exception-caught
         d_dir = ""

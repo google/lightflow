@@ -902,19 +902,26 @@
             if (seenLoopEffects.has(key)) return;
             seenLoopEffects.add(key);
             const spec = getLoopCollectorSpec(info.loop);
-            const maxIters = spec ? spec.max_iterations : 1;
+            const reachMap = spec && spec.reachable_iterations;
+            const maxIters =
+              reachMap && Object.prototype.hasOwnProperty.call(reachMap, info.inner)
+                ? Number(reachMap[info.inner])
+                : (spec ? Number(spec.max_iterations || 1) : 1);
+            if (maxIters <= 0) return;
             effectItems.push(`${info.loop} → ${info.inner} (×${maxIters} max): ${s.effects.join(", ")}`);
           } else {
             effectItems.push(`${s.name}: ${s.effects.join(", ")}`);
           }
         });
-        effectsList.innerHTML = effectItems
-          .map(
-            label =>
-              `<span class="px-2 py-0.5 rounded bg-slate-800 border border-slate-700">${escapeHtml(label)}</span>`
-          )
-          .join("");
-        effectsBar.classList.remove("hidden");
+        if (effectItems.length > 0) {
+          effectsList.innerHTML = effectItems
+            .map(
+              label =>
+                `<span class="px-2 py-0.5 rounded bg-slate-800 border border-slate-700">${escapeHtml(label)}</span>`
+            )
+            .join("");
+          effectsBar.classList.remove("hidden");
+        }
       }
 
       if (getLoopMeta()) {
@@ -1407,7 +1414,12 @@
         });
 
         if (stage.run_if && parentCount > 0) {
-          const rawCond = String(stage.run_if);
+          const compactMap = getLoopMeta()?.compact_run_if;
+          const rawCond = String(
+            compactMap && Object.prototype.hasOwnProperty.call(compactMap, stage.name)
+              ? compactMap[stage.name]
+              : stage.run_if
+          );
           const shortCond = rawCond.length > 34 ? `${rawCond.slice(0, 31)}...` : rawCond;
           const labelText = `if: ${shortCond}`;
           const pillW = Math.min(252, Math.max(48, Math.round(labelText.length * 6.2 + 14)));
@@ -1766,7 +1778,11 @@
       const condBox = document.getElementById("inspect-condition-box");
       if (stage.run_if) {
         condBox.classList.remove("hidden");
-        document.getElementById("inspect-condition").textContent = stage.run_if;
+        const compactMap = getLoopMeta()?.compact_run_if;
+        document.getElementById("inspect-condition").textContent =
+          compactMap && Object.prototype.hasOwnProperty.call(compactMap, stage.name)
+            ? compactMap[stage.name]
+            : stage.run_if;
       } else {
         condBox.classList.add("hidden");
       }

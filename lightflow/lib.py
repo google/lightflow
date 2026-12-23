@@ -218,7 +218,7 @@ class LightflowRunnerCLI(
         if cand_did and cand_did != "unknown":
           dispatched_did = cand_did
       dispatch_dir = subagent_dispatch.dispatch_dir_for_run(
-          pm.resolved_path, create_root=False
+          pm.resolved_path, create_root=False, warn_on_mismatch=False
       )
     if resume_command is not None:
       rcmd = resume_command

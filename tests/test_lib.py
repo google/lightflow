@@ -19,6 +19,7 @@ from __future__ import annotations
 # pylint: disable=g-import-not-at-top,g-bad-import-order,missing-function-docstring,protected-access,unused-argument,g-import-not-at-top
 
 import contextlib
+import copy
 import errno
 import importlib
 import importlib.machinery
@@ -8585,9 +8586,16 @@ stages:
     victim = os.path.join(state_root, "lightflow_state_cl6_oss_victim")
     os.makedirs(victim, exist_ok=True)
     sym_state = os.path.join(state_root, "lightflow_state_cl6_oss_pre_sym")
-    os.symlink(victim, sym_state)
-    with self.assertRaisesRegex(ValueError, "symlinked Lightflow state path"):
-      lib.PassportManager("cl6_oss_pre_sym")
+    try:
+      os.symlink(victim, sym_state)
+      symlink_ok = True
+    except OSError as exc:
+      if getattr(exc, "winerror", None) != 1314:
+        raise
+      symlink_ok = False
+    if symlink_ok:
+      with self.assertRaisesRegex(ValueError, "symlinked Lightflow state path"):
+        lib.PassportManager("cl6_oss_pre_sym")
 
     # H2: Rotated-out secret in operator --comment redacted from payload too.
     m_rot = self._write(
@@ -11031,6 +11039,499 @@ stages:
     self.assertIn("<redacted>", str(ctx.exception))
     self.assertNotIn(secret_val, str(ctx.exception))
     self.assertIsNone(ctx.exception.__cause__)
+
+  def test_repeat_until_dry_run_loop_kwarg_parity(self) -> None:
+    seen_dry: list[dict[str, Any]] = []
+    non_dry_called = {"n": 0}
+
+    def dry_step(payload, dry_run=False, loop=None):
+      self.assertTrue(dry_run)
+      self.assertIsNotNone(loop)
+      seen_dry.append(copy.deepcopy(loop))
+      prev_v = loop["prev"].get("step", {}).get("val", 0)
+      payload["val"] = prev_v + loop["vars"]["inc"]
+      return payload, f"dry-{loop['index']}"
+
+    def sibling_b(payload, dry_run=False, loop=None):
+      self.assertTrue(dry_run)
+      self.assertIsNotNone(loop)
+      seen_dry.append(copy.deepcopy(loop))
+      return {"b_idx": loop["index"]}, "sib-b"
+
+    def no_dry(payload, loop=None):
+      non_dry_called["n"] += 1
+      return {"x": 1}
+
+    def join_dry(payload, dry_run=False, loop=None):
+      self.assertTrue(dry_run)
+      self.assertIsNotNone(loop)
+      seen_dry.append(copy.deepcopy(loop))
+      return {"done": loop["is_last"]}, "join"
+
+    def poll_dry(payload, dry_run=False, loop=None):
+      self.assertTrue(dry_run)
+      self.assertIsNotNone(loop)
+      seen_dry.append(copy.deepcopy(loop))
+      return {"ready": True, "self_seen": "wait" in loop["outputs"]}, "poll"
+
+    mod_name = "oss_dry_loop_kw_mod"
+    mod: Any = types.ModuleType(mod_name)
+    mod.dry_step = dry_step
+    mod.sibling_b = sibling_b
+    mod.no_dry = no_dry
+    mod.join_dry = join_dry
+    mod.poll_dry = poll_dry
+
+    rev_schema = (
+        '{"type":"object","required":["ok"],'
+        '"properties":{"ok":{"type":"boolean"}}}'
+    )
+    manifest = self._write(
+        "dry_loop_kw/lightflow.yaml",
+        f"""
+name: oss_dry_loop_kw
+actions:
+  - id: step
+    python_import: {mod_name}.dry_step
+  - id: sib
+    python_import: {mod_name}.sibling_b
+  - id: nodry
+    python_import: {mod_name}.no_dry
+  - id: jn
+    python_import: {mod_name}.join_dry
+  - id: pt
+    python_import: {mod_name}.poll_dry
+stages:
+  - name: lp
+    repeat_until:
+      max_iterations: 2
+      until: "payload.outputs.join.done == true"
+      iteration_vars:
+        inc: [5, 7]
+      stages:
+        - name: decl
+          python_action:
+            action_id: nodry
+            dry_run_output:
+              k: d
+        - name: rev
+          subagent_action:
+            prompt_template: "Review"
+            json_schema: '{rev_schema}'
+        - name: step
+          run_after: [decl, rev]
+          python_action:
+            action_id: step
+        - name: sib_b
+          python_action:
+            action_id: sib
+        - name: opt
+          run_if: "loop.index != 1"
+          python_action:
+            action_id: sib
+        - name: wait
+          run_after: [step]
+          polling_policy:
+            condition: "payload.outputs.wait.ready == true"
+            poll_tick_action:
+              action_id: pt
+        - name: unsim
+          python_action:
+            action_id: nodry
+        - name: join
+          run_after: [wait, sib_b, opt, unsim]
+          trigger_rule: NONE_FAILED
+          python_action:
+            action_id: jn
+""",
+    )
+
+    cli = lib.LightflowRunnerCLI()
+    dry_buf = io.StringIO()
+    with (
+        mock.patch.dict(sys.modules, {mod_name: mod}),
+        contextlib.redirect_stdout(dry_buf),
+    ):
+      cli.dry_run(lightflow=manifest)
+
+    self.assertEqual(non_dry_called["n"], 0)
+    self.assertIn("[NOT SIMULATED", dry_buf.getvalue())
+    by_key = {(o["index"], o["stage"]): o for o in seen_dry}
+    s1 = by_key[(1, "step")]
+    self.assertEqual(s1["vars"]["inc"], 5)
+    self.assertEqual(s1["outputs"]["decl"], {"k": "d"})
+    self.assertIn("rev", s1["outputs"])
+    self.assertNotIn("sib_b", s1["outputs"])
+    self.assertEqual(s1["prev"], {})
+    self.assertEqual(by_key[(1, "sib_b")]["outputs"], {})
+    j1 = by_key[(1, "join")]
+    self.assertEqual(j1["outputs"]["step"], {"val": 5})
+    self.assertEqual(j1["outputs"]["sib_b"], {"b_idx": 1})
+    self.assertEqual(j1["outputs"]["wait"], {"ready": True, "self_seen": False})
+    self.assertNotIn("opt", j1["outputs"])
+    self.assertNotIn("unsim", j1["outputs"])
+    s2 = by_key[(2, "step")]
+    self.assertTrue(s2["is_last"])
+    self.assertEqual(s2["prev"]["step"], {"val": 5})
+    self.assertNotIn("opt", s2["prev"])
+    self.assertEqual(by_key[(2, "join")]["outputs"]["step"], {"val": 12})
+    self.assertEqual(by_key[(2, "join")]["outputs"]["opt"], {"b_idx": 2})
+
+    seen_dry.clear()
+    with (
+        mock.patch.dict(sys.modules, {mod_name: mod}),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+      cli.dry_run(
+          lightflow=manifest,
+          payload=json.dumps({"outputs": {"lp__1__unsim": {"seeded": 99}}}),
+      )
+    by_seed = {(o["index"], o["stage"]): o for o in seen_dry}
+    self.assertEqual(by_seed[(1, "join")]["outputs"]["unsim"], {"seeded": 99})
+    self.assertEqual(by_seed[(2, "step")]["prev"]["unsim"], {"seeded": 99})
+
+    sec_val = "OSS_DRY_LOOP_SECRET_4412"
+
+    def sec_emit(payload, dry_run=False, loop=None):
+      return {"api_key": sec_val}, "emit"
+
+    def sec_boom(payload, dry_run=False, loop=None):
+      self.assertIsNotNone(loop)
+      if not loop["is_first"]:
+        raise RuntimeError(f"bad {loop['prev']['em']['api_key']}")
+      return {"ok": True}, "ok"
+
+    mod.sec_emit = sec_emit
+    mod.sec_boom = sec_boom
+    sec_manifest = self._write(
+        "dry_loop_sec/lightflow.yaml",
+        f"""
+name: oss_dry_loop_sec
+secret_keys: [api_key]
+actions:
+  - id: em
+    python_import: {mod_name}.sec_emit
+  - id: bm
+    python_import: {mod_name}.sec_boom
+stages:
+  - name: lp
+    repeat_until:
+      max_iterations: 2
+      until: "false"
+      stages:
+        - name: em
+          python_action:
+            action_id: em
+        - name: bm
+          run_after: [em]
+          python_action:
+            action_id: bm
+""",
+    )
+    sec_buf = io.StringIO()
+    with (
+        mock.patch.dict(sys.modules, {mod_name: mod}),
+        contextlib.redirect_stdout(sec_buf),
+    ):
+      cli.dry_run(lightflow=sec_manifest)
+    self.assertNotIn(sec_val, sec_buf.getvalue())
+    self.assertIn("<redacted>", sec_buf.getvalue())
+
+  def test_issue59_dry_run_compact_guards_capped_output_and_effect_counts(
+      self,
+  ) -> None:
+    sec_tok = "OSS_ISSUE59_LOOP_SECRET_9912"
+
+    def big_step(payload, dry_run=False, loop=None):
+      self.assertTrue(dry_run)
+      self.assertIsNotNone(loop)
+      return {
+          "blob": "X" * 300,
+          "api_key": sec_tok,
+          "done": loop["is_last"],
+      }, f"pass-{loop['index']}"
+
+    mod_name = "oss_issue59_dry_mod"
+    mod: Any = types.ModuleType(mod_name)
+    mod.big_step = big_step
+    manifest = self._write(
+        "issue59_dry/lightflow.yaml",
+        f"""
+name: oss_issue59_dry
+secret_keys: [api_key]
+actions:
+  - id: big
+    python_import: {mod_name}.big_step
+stages:
+  - name: craft
+    repeat_until:
+      max_iterations: 3
+      until: "payload.outputs.render.done == true"
+      include_history: true
+      stages:
+        - name: build_initial
+          run_if: "loop.is_first"
+          effects: ["write:init.blend"]
+          python_action:
+            action_id: big
+        - name: init_follow
+          run_after: [build_initial]
+          effects: ["write:init_meta.json"]
+          python_action:
+            action_id: big
+        - name: refine
+          run_if: "!loop.is_first"
+          effects: ["write:refined.blend"]
+          python_action:
+            action_id: big
+        - name: dead_stage
+          run_if: "false"
+          effects: ["write:never.txt"]
+          python_action:
+            action_id: big
+        - name: render
+          run_after: [init_follow, refine]
+          trigger_rule: NONE_FAILED
+          effects: ["write:frame.png"]
+          python_action:
+            action_id: big
+""",
+    )
+    cli = lib.LightflowRunnerCLI()
+    dry_buf = io.StringIO()
+    with (
+        mock.patch.dict(sys.modules, {mod_name: mod}),
+        contextlib.redirect_stdout(dry_buf),
+    ):
+      cli.dry_run(lightflow=manifest)
+    out = dry_buf.getvalue()
+    self.assertIn("Condition '!(payload.outputs.render.done == true)'", out)
+    self.assertNotIn("!failed('craft__1__render')", out)
+    self.assertIn("Condition 'false' -> False", out)
+    self.assertIn(
+        "craft → build_initial (python_action) (×1 max): write:init.blend", out
+    )
+    self.assertIn(
+        "craft → init_follow (python_action) (×1 max): write:init_meta.json",
+        out,
+    )
+    self.assertIn(
+        "craft → refine (python_action) (×2 max): write:refined.blend", out
+    )
+    self.assertIn(
+        "craft → render (python_action) (×3 max): write:frame.png", out
+    )
+    effects_section = out.split("Simulated Execution Trace:")[0]
+    self.assertNotIn("write:never.txt", effects_section)
+    self.assertIn("chars total; use --json for full output)", out)
+    self.assertNotIn(sec_tok, out)
+    self.assertIsNotNone(cli._last_json_result)
+    assert cli._last_json_result is not None
+    loops_j = cli._last_json_result["loops"]
+    self.assertEqual(len(loops_j), 1)
+    self.assertIn("output", loops_j[0])
+    self.assertEqual(len(loops_j[0]["output"]["history"]), 3)
+    self.assertEqual(len(loops_j[0]["output"]["last"]["render"]["blob"]), 300)
+    self.assertNotIn(sec_tok, json.dumps(loops_j[0]["output"]))
+    self.assertEqual(
+        loops_j[0]["output"]["last"]["render"]["api_key"], "<redacted>"
+    )
+
+    viz_html = visualizer.generate_visualizer_html(
+        engine.load_lightflow(manifest)
+    )
+    self.assertIn('"reachable_iterations"', viz_html)
+    self.assertIn('"build_initial": 1', viz_html)
+    self.assertIn('"refine": 2', viz_html)
+    self.assertIn('"dead_stage": 0', viz_html)
+    self.assertIn('"compact_run_if"', viz_html)
+    self.assertIn(
+        '"craft__2__refine": "!(payload.outputs.render.done == true)"', viz_html
+    )
+
+    err_manifest = self._write(
+        "issue59_err/lightflow.yaml",
+        f"""
+name: oss_issue59_err
+strict_expressions: true
+actions:
+  - id: big
+    python_import: {mod_name}.big_step
+stages:
+  - name: lp
+    repeat_until:
+      max_iterations: 2
+      until: "payload.outputs.step.done == true"
+      stages:
+        - name: step
+          run_if: "loop.is_first || loop.prev.step.missing == 1"
+          python_action:
+            action_id: big
+""",
+    )
+    err_buf = io.StringIO()
+    with (
+        mock.patch.dict(sys.modules, {mod_name: mod}),
+        contextlib.redirect_stdout(err_buf),
+        self.assertRaises(lib.LightflowRunFailedError),
+    ):
+      cli.dry_run(lightflow=err_manifest)
+    self.assertIn("Condition evaluation failed:", err_buf.getvalue())
+    self.assertNotIn("!failed('lp__1__step')", err_buf.getvalue())
+    self.assertIn("!(payload.outputs.step.done == true)", err_buf.getvalue())
+
+    closed_schema = (
+        '{"type":"object","required":["ok"],'
+        '"properties":{"ok":{"type":"boolean"}},"additionalProperties":false}'
+    )
+    nf_err_manifest = self._write(
+        "issue59_nf_err/lightflow.yaml",
+        f"""
+name: oss_issue59_nf_err
+strict_expressions: true
+stages:
+  - name: lp
+    repeat_until:
+      max_iterations: 2
+      until: "payload.outputs.check.ok == true"
+      stages:
+        - name: check
+          subagent_action:
+            prompt_template: "Check"
+            json_schema: '{closed_schema}'
+        - name: after
+          run_after: [check]
+          trigger_rule: NONE_FAILED
+          run_if: "!loop.is_first && payload.outputs.check.missing == 1"
+          subagent_action:
+            prompt_template: "After"
+""",
+    )
+    nf_buf = io.StringIO()
+    with (
+        contextlib.redirect_stdout(nf_buf),
+        self.assertRaises(lib.LightflowRunFailedError),
+    ):
+      cli.dry_run(lightflow=nf_err_manifest)
+    self.assertIn("Condition evaluation failed:", nf_buf.getvalue())
+
+  def test_issue58_cli_dispatch_dir_mismatch_end_to_end(self) -> None:
+    manifest = self._write(
+        "i58_cli/lightflow.yaml",
+        """
+name: oss_i58_cli
+stages:
+  - name: sub1
+    subagent_action:
+      prompt_template: "Run step 1"
+  - name: sub2
+    run_after: [sub1]
+    subagent_action:
+      prompt_template: "Run step 2"
+""",
+    )
+    sd_root = os.path.join(self.temp_dir, "i58_state")
+    dir_a = os.path.join(self.temp_dir, "i58_dir_a")
+    dir_b = os.path.join(self.temp_dir, "i58_dir_b")
+    os.makedirs(dir_a, mode=0o700)
+    cli = lib.LightflowRunnerCLI()
+
+    with (
+        mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_a}),
+        contextlib.redirect_stdout(io.StringIO()),
+        self.assertRaises(lib.LightflowSubagentDispatchedError),
+    ):
+      cli.start(lightflow=manifest, log_id="i58_run", state_dir=sd_root)
+    pm = lib.PassportManager("i58_run", state_root=sd_root)
+    self.assertEqual(
+        engine.subagent_dispatch.read_recorded_dispatch_root(pm.resolved_path),
+        dir_a,
+    )
+
+    st_err = io.StringIO()
+    with (
+        mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_b}),
+        contextlib.redirect_stdout(io.StringIO()),
+        contextlib.redirect_stderr(st_err),
+        self.assertRaises(lib.LightflowSubagentDispatchedError),
+    ):
+      cli.status(log_id="i58_run", state_dir=sd_root)
+    self.assertEqual(st_err.getvalue().count("differs from this run's"), 1)
+
+    with (
+        mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_b}),
+        contextlib.redirect_stdout(io.StringIO()),
+        contextlib.redirect_stderr(io.StringIO()),
+        self.assertRaisesRegex(
+            engine.EngineError, r"still DISPATCHED.*Refusing to overwrite"
+        ),
+    ):
+      cli.resume(log_id="i58_run", state_dir=sd_root)
+    self.assertFalse(os.path.exists(dir_b))
+    self.assertEqual(
+        engine.subagent_dispatch.read_recorded_dispatch_root(pm.resolved_path),
+        dir_a,
+    )
+
+    res_err = io.StringIO()
+    with (
+        mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_b}),
+        contextlib.redirect_stdout(io.StringIO()),
+        contextlib.redirect_stderr(res_err),
+        self.assertRaises(lib.LightflowSubagentDispatchedError),
+    ):
+      cli.resume(
+          log_id="i58_run",
+          state_dir=sd_root,
+          stage="sub1",
+          payload='{"ok": true}',
+      )
+    self.assertEqual(
+        engine.subagent_dispatch.read_recorded_dispatch_root(pm.resolved_path),
+        dir_b,
+    )
+    self.assertTrue(os.path.isdir(dir_b))
+    self.assertIn("updated .dispatch_root", res_err.getvalue())
+
+    dir_c = os.path.join(self.temp_dir, "i58_dir_c")
+    with (
+        mock.patch.object(tempfile, "gettempdir", return_value=self.temp_dir),
+        mock.patch.dict(os.environ, {}, clear=False),
+    ):
+      os.environ.pop("LIGHTFLOW_DISPATCH_DIR", None)
+      with (
+          contextlib.redirect_stdout(io.StringIO()),
+          self.assertRaises(lib.LightflowSubagentDispatchedError),
+      ):
+        cli.start(lightflow=manifest, log_id="i58_def", state_dir=sd_root)
+      with (
+          mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_c}),
+          contextlib.redirect_stdout(io.StringIO()),
+          contextlib.redirect_stderr(io.StringIO()),
+          self.assertRaisesRegex(
+              engine.EngineError, r"still DISPATCHED.*Refusing to overwrite"
+          ),
+      ):
+        cli.resume(log_id="i58_def", state_dir=sd_root)
+      self.assertFalse(os.path.exists(dir_c))
+
+      def_pm = lib.PassportManager("i58_def", state_root=sd_root)
+      def_run_dir = engine.subagent_dispatch.dispatch_dir_for_run(
+          def_pm.resolved_path, create_root=False
+      )
+      self.assertTrue(os.path.isdir(def_run_dir))
+      force_err = io.StringIO()
+      with (
+          mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_c}),
+          contextlib.redirect_stdout(io.StringIO()),
+          contextlib.redirect_stderr(force_err),
+          self.assertRaises(lib.LightflowSubagentDispatchedError),
+      ):
+        cli.start(
+            lightflow=manifest, log_id="i58_def", state_dir=sd_root, force=True
+        )
+      self.assertFalse(os.path.exists(def_run_dir))
+      self.assertNotIn("differs from this run's", force_err.getvalue())
 
 
 if __name__ == "__main__":

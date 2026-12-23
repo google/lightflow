@@ -42,6 +42,8 @@ except ImportError:
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 # pylint: disable=protected-access
 
+_DRY_RUN_COLLECTOR_OUTPUT_MAX_CHARS = 600
+
 
 def generate_status_mermaid(
     workflow: schema.Lightflow,
@@ -254,27 +256,16 @@ def generate_status_mermaid(
       rule_label = "ALL_DONE"
     elif stage.trigger_rule == schema.TriggerRule.NONE_FAILED:
       rule_label = "NONE_FAILED"
-    display_cond = stage.run_if
+    display_cond, is_entry_compact, _ = (
+        loop_metadata.compact_run_if(stage.name, stage.run_if)
+        if loop_metadata is not None
+        else (stage.run_if, False, None)
+    )
     compact_loop_info: Optional[tuple[str, int]] = None
-    if stage.run_if and loop_metadata is not None and loop_metadata.has_loops:
-      guard_info = loop_metadata.until_guard_for_stage(stage.name)
-      if guard_info is not None:
-        g_spec = loop_metadata.get_collector(guard_info[0])
-        if g_spec is not None:
-          cont_guard = g_spec.continuation_guard(guard_info[1])
-          inner_cond = _extract_conjoined_inner_run_if(
-              stage.run_if, g_spec, guard_info[1]
-          )
-          if stage.run_if == cont_guard or inner_cond is not None:
-            short_until = f"!({g_spec.raw_until})"
-            display_cond = (
-                f"{short_until} && ({inner_cond})"
-                if inner_cond
-                else short_until
-            )
-            cur_info = loop_metadata.stage_to_loop.get(stage.name)
-            if cur_info is not None:
-              compact_loop_info = (cur_info[0], cur_info[1])
+    if is_entry_compact and loop_metadata is not None:
+      cur_info = loop_metadata.stage_to_loop.get(stage.name)
+      if cur_info is not None:
+        compact_loop_info = (cur_info[0], cur_info[1])
     for parent in stage.run_after:
       parent_id = node_ids.get(parent, re.sub(r"[^a-zA-Z0-9_]", "_", parent))
       edge_rule = rule_label
@@ -409,7 +400,9 @@ def _format_declared_effects_lines(
         continue
       seen_loop_inner.add((loop_name, inner_name))
       spec = loop_meta.get_collector(loop_name)
-      max_iters = spec.max_iterations if spec is not None else 1
+      max_iters = spec.reachable_iterations(inner_name) if spec else 1
+      if max_iters <= 0:
+        continue
       lines.append(
           f"  - {loop_name} → {inner_name}{kind} (×{max_iters} max):"
           f" {', '.join(st.effects)}"
@@ -1361,9 +1354,10 @@ class _DryRunContext:
       iterations_run: int,
       converged: Optional[bool],
       status: str,
+      output: Optional[dict[str, Any]] = None,
   ) -> dict[str, Any]:
     """Builds a structured summary entry for a `repeat_until` loop."""
-    return {
+    summary: dict[str, Any] = {
         "name": spec.loop_name,
         "max_iterations": spec.max_iterations,
         "on_max_iterations": spec.on_max_iterations,
@@ -1374,6 +1368,9 @@ class _DryRunContext:
         "converged": converged,
         "status": status,
     }
+    if output is not None:
+      summary["output"] = output
+    return summary
 
   def _commit_simulated_output(
       self,
@@ -1837,13 +1834,6 @@ class _DryRunContext:
           " (on_max_iterations=FAIL checked at runtime)."
       )
 
-    self.loop_summaries[stage_name] = self.make_loop_summary(
-        spec,
-        iterations_run=iterations_run,
-        converged=None if (until_deferred or until_uses_mock) else converged,
-        status="COMPLETED",
-    )
-
     collector_output: dict[str, Any] = {
         "iterations_run": iterations_run,
         "max_iterations": spec.max_iterations,
@@ -1873,7 +1863,22 @@ class _DryRunContext:
         extra_payloads=(self.current_payload, *self.secret_snapshots),
         extra_secret_values=self.static_secret_values,
     )
-    print(f"    Dry-Run Output: {json.dumps(redacted_out, default=str)}")
+    self.loop_summaries[stage_name] = self.make_loop_summary(
+        spec,
+        iterations_run=iterations_run,
+        converged=None if (until_deferred or until_uses_mock) else converged,
+        status="COMPLETED",
+        output=redacted_out if isinstance(redacted_out, dict) else None,
+    )
+    out_json = json.dumps(redacted_out, default=str)
+    if len(out_json) > _DRY_RUN_COLLECTOR_OUTPUT_MAX_CHARS:
+      out_preview = (
+          out_json[: _DRY_RUN_COLLECTOR_OUTPUT_MAX_CHARS - 3]
+          + f"... ({len(out_json)} chars total; use --json for full output)"
+      )
+    else:
+      out_preview = out_json
+    print(f"    Dry-Run Output: {out_preview}")
     return True, uses_mock
 
   def _trace_subagent_context_files(
@@ -2277,16 +2282,12 @@ class _DryRunContext:
     should_run = True
     would_fail = False
     if stage_proto.run_if:
+      display_run_if, _, inner_run_if = (
+          self.loop_meta.compact_run_if(stage_name, stage_proto.run_if)
+          if self.loop_meta is not None
+          else (stage_proto.run_if, False, None)
+      )
       if until_guard_status == "deferred":
-        inner_run_if: Optional[str] = None
-        if self.loop_meta is not None:
-          g_info = self.loop_meta.until_guard_for_stage(stage_name)
-          if g_info is not None:
-            g_spec = self.loop_meta.get_collector(g_info[0])
-            if g_spec is not None:
-              inner_run_if = _extract_conjoined_inner_run_if(
-                  stage_proto.run_if, g_spec, g_info[1]
-              )
         if inner_run_if:
           inner_status, inner_val, _ = self._eval_mock_aware_expr(
               stage_name,
@@ -2315,7 +2316,7 @@ class _DryRunContext:
               print(f"  Condition '{self.redact(inner_run_if)}' -> False")
         else:
           print(
-              f"  Condition '{self.redact(stage_proto.run_if)}' -> [DEFERRED TO"
+              f"  Condition '{self.redact(display_run_if)}' -> [DEFERRED TO"
               " RUNTIME (loop until deferred)]"
           )
           self.deferred_stages.add(stage_name)
@@ -2323,22 +2324,26 @@ class _DryRunContext:
           should_run = True
       else:
         run_res = self.inspect_expr(stage_name, stage_proto.run_if, stage_input)
+        detail = run_res.detail
+        if detail and display_run_if != stage_proto.run_if:
+          shown_cond = self.redact(display_run_if)
+          detail = detail.replace(stage_proto.run_if, shown_cond).replace(
+              self.redact(stage_proto.run_if), shown_cond
+          )
         if run_res.kind == "failed":
-          print(f"  Condition evaluation failed: {run_res.detail}")
+          print(f"  Condition evaluation failed: {detail}")
           would_fail = True
         elif run_res.kind == "deferred":
           print(
-              f"  Condition '{self.redact(stage_proto.run_if)}' -> [DEFERRED TO"
-              f" RUNTIME ({run_res.detail})]"
+              f"  Condition '{self.redact(display_run_if)}' -> [DEFERRED TO"
+              f" RUNTIME ({detail})]"
           )
           self.deferred_stages.add(stage_name)
           self.deferred_status_stages.add(stage_name)
           should_run = True
         else:
           should_run = bool(run_res.value)
-          print(
-              f"  Condition '{self.redact(stage_proto.run_if)}' -> {should_run}"
-          )
+          print(f"  Condition '{self.redact(display_run_if)}' -> {should_run}")
 
     if would_fail:
       # At runtime this stage is stamped FAILED, not SKIPPED: say so, and
@@ -2536,21 +2541,6 @@ class _DryRunContext:
 def _indent_multiline(text: str, prefix: str) -> str:
   """Indents continuation lines of multi-line text under a printed field."""
   return text.replace("\r\n", "\n").replace("\n", f"\n{prefix}")
-
-
-def _extract_conjoined_inner_run_if(
-    run_if: str,
-    spec: engine.LoopCollectorSpec,
-    prev_iter: int,
-) -> Optional[str]:
-  """Extracts a conjoined inner `run_if` after `C_i` on iteration 2+ stages."""
-  cont_guard = spec.continuation_guard(prev_iter)
-  prefix = f"({cont_guard}) && ("
-  if run_if == cont_guard:
-    return None
-  if run_if.startswith(prefix) and run_if.endswith(")"):
-    return run_if[len(prefix) : -1]
-  return None
 
 
 def _flush_collapsed_loop(
