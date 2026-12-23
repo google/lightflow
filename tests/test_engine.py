@@ -41,6 +41,11 @@ if _OSS_ROOT not in sys.path:
   sys.path.insert(0, _OSS_ROOT)
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
+if __package__:
+  from .symlink_support import symlink_or_skip
+else:
+  from symlink_support import symlink_or_skip
+
 try:
   from ..lightflow import cel_lite
   from ..lightflow import engine
@@ -3368,9 +3373,7 @@ stages:
         ):
           eng_b._import_action_module("colliding_act")
 
-  def test_symlink_escape_rejected_before_import_and_pinned_scope_no_depth(
-      self,
-  ) -> None:
+  def test_symlink_escape_rejected_before_import(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
       wf_dir = os.path.join(tmp, "wf")
       out_dir = os.path.join(tmp, "outside")
@@ -3384,7 +3387,7 @@ stages:
       outside_leaf = os.path.join(out_dir, "evil_leaf.py")
       with open(outside_leaf, "w", encoding="utf-8") as f:
         f.write(f"open({marker_leaf!r}, 'w').write('ran')\n")
-      os.symlink(outside_leaf, os.path.join(wf_dir, "sym_leaf_mod.py"))
+      symlink_or_skip(outside_leaf, os.path.join(wf_dir, "sym_leaf_mod.py"))
 
       marker_init = os.path.join(tmp, "init_ran")
       outside_init = os.path.join(out_dir, "evil_init.py")
@@ -3392,7 +3395,7 @@ stages:
         f.write(f"open({marker_init!r}, 'w').write('ran')\n")
       pkg_dir = os.path.join(wf_dir, "sym_escape_pkg")
       os.makedirs(pkg_dir)
-      os.symlink(outside_init, os.path.join(pkg_dir, "__init__.py"))
+      symlink_or_skip(outside_init, os.path.join(pkg_dir, "__init__.py"))
       with open(os.path.join(pkg_dir, "mod.py"), "w", encoding="utf-8") as f:
         f.write("def fn(p):\n  return {'ok': True}\n")
 
@@ -3423,15 +3426,16 @@ stages:
         eng._import_action_module("sym_escape_pkg.mod")
       self.assertFalse(os.path.exists(marker_init))
 
-      # 3. Pinned engine does not increment _PARALLEL_IMPORT_DEPTH.
-      eng_pinned = engine.LightflowEngine(
-          wf, lightflow_path=mf, allowed_import_prefixes=("trusted_pkg.",)
-      )
-      before_depth = engine.executor_lib._PARALLEL_IMPORT_DEPTH
-      with eng_pinned._parallel_import_scope():
-        self.assertEqual(
-            engine.executor_lib._PARALLEL_IMPORT_DEPTH, before_depth
-        )
+  def test_pinned_scope_does_not_increment_import_depth(self) -> None:
+    wf = schema.Lightflow.from_dict(
+        {"name": "sym_test", "max_concurrency": 2, "strict_expressions": True}
+    )
+    eng_pinned = engine.LightflowEngine(
+        wf, allowed_import_prefixes=("trusted_pkg.",)
+    )
+    before_depth = engine.executor_lib._PARALLEL_IMPORT_DEPTH
+    with eng_pinned._parallel_import_scope():
+      self.assertEqual(engine.executor_lib._PARALLEL_IMPORT_DEPTH, before_depth)
 
   def test_runfiles_symlink_forest_allowed_and_symlink_dir_rejected(
       self,
@@ -3460,14 +3464,14 @@ stages:
 
       # 1. Symlinked manifest + symlinked leaf inside runfiles succeeds.
       rf_mf = os.path.join(rf_wf, "lightflow.yaml")
-      os.symlink(real_mf, rf_mf)
-      os.symlink(real_act, os.path.join(rf_wf, "rf_ok_actions.py"))
-      os.symlink(outside_sub, os.path.join(rf_wf, "rf_sym_dir"))
+      symlink_or_skip(real_mf, rf_mf)
+      symlink_or_skip(real_act, os.path.join(rf_wf, "rf_ok_actions.py"))
+      symlink_or_skip(outside_sub, os.path.join(rf_wf, "rf_sym_dir"))
 
       # 2. Same symlinked layout outside runfiles is still rejected.
       plain_mf = os.path.join(plain_wf, "lightflow.yaml")
-      os.symlink(real_mf, plain_mf)
-      os.symlink(
+      symlink_or_skip(real_mf, plain_mf)
+      symlink_or_skip(
           os.path.join(outside_sub, "evil.py"),
           os.path.join(plain_wf, "plain_evil_act.py"),
       )
@@ -5091,10 +5095,11 @@ stages {
       locked = os.path.join(tmp, "locked.txt")
       with open(locked, "w", encoding="utf-8") as f:
         f.write("v1")
-      root_ln = os.path.join(tmp, "root_ln")
-      os.symlink("/", root_ln)
-      with self.assertRaisesRegex(engine.EngineError, "filesystem root"):
-        engine.integrity.resolve_protected_path("root_ln", base_dir=tmp)
+      with self.subTest("symlink to filesystem root"):
+        root_ln = os.path.join(tmp, "root_ln")
+        symlink_or_skip(os.path.abspath(os.sep), root_ln)
+        with self.assertRaisesRegex(engine.EngineError, "filesystem root"):
+          engine.integrity.resolve_protected_path("root_ln", base_dir=tmp)
 
       # Tamper during in-process subagent skips max_repairs immediately.
       calls = {"n": 0}

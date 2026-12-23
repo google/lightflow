@@ -43,6 +43,11 @@ if _OSS_ROOT not in sys.path:
   sys.path.insert(0, _OSS_ROOT)
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
+if __package__:
+  from .symlink_support import symlink_or_skip
+else:
+  from symlink_support import symlink_or_skip
+
 try:
   from ..examples.hn_digest import actions as hn_actions
   from ..examples.parallel_release_checks import actions as par_actions
@@ -8581,13 +8586,14 @@ stages:
     self.assertNotIn("INJECTED_UNTRUSTED_STAGE", st_out)
 
     # M2: Pre-existing symlink at lightflow_state_<id> rejected at init time.
-    state_root = lib.default_state_root()
-    victim = os.path.join(state_root, "lightflow_state_cl6_oss_victim")
-    os.makedirs(victim, exist_ok=True)
-    sym_state = os.path.join(state_root, "lightflow_state_cl6_oss_pre_sym")
-    os.symlink(victim, sym_state)
-    with self.assertRaisesRegex(ValueError, "symlinked Lightflow state path"):
-      lib.PassportManager("cl6_oss_pre_sym")
+    with self.subTest("pre-existing state symlink"):
+      state_root = lib.default_state_root()
+      victim = os.path.join(state_root, "lightflow_state_cl6_oss_victim")
+      os.makedirs(victim, exist_ok=True)
+      sym_state = os.path.join(state_root, "lightflow_state_cl6_oss_pre_sym")
+      symlink_or_skip(victim, sym_state)
+      with self.assertRaisesRegex(ValueError, "symlinked Lightflow state path"):
+        lib.PassportManager("cl6_oss_pre_sym")
 
     # H2: Rotated-out secret in operator --comment redacted from payload too.
     m_rot = self._write(
