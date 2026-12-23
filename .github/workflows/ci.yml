@@ -158,6 +158,23 @@ jobs:
             tar_path.write_bytes(tar_bytes)
             with tarfile.open(tar_path, "r:") as tf:
               tf.extractall(prev_dir, filter="data")
+            # v0.9.5 hardcoded `"0.9.5"` and unconditional repo-root metadata
+            # reads in `tests/test_lib.py` (made version-agnostic in 12514b9 /
+            # v0.9.6+). Rewrite only that metadata check on the extracted copy.
+            if prev_tag == "v0.9.5" and installed_ver != "0.9.5":
+              tl = prev_dir / "tests" / "test_lib.py"
+              if tl.is_file():
+                src = tl.read_text(encoding="utf-8")
+                src = re.sub(
+                    r"    # 1\. Version consistency across package & plugin metadata \(v0\.9\.5\)\.\n"
+                    r".*?"
+                    r"(?=\n    # 2\. --version --json)",
+                    f'    self.assertEqual(runner_mod._VERSION, "{installed_ver}")\n',
+                    src,
+                    count=1,
+                    flags=re.DOTALL,
+                )
+                tl.write_text(src, encoding="utf-8")
             env = os.environ.copy()
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["PYTHONPATH"] = str(prev_dir)
