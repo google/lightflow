@@ -1,6 +1,6 @@
 {
   "name": "lightflow",
-  "version": "0.9.6",
+  "version": "0.9.7",
   "description": "Deterministic DAG workflow engine for Python and AI agents, with operator_action human gates, parallel execution, and isolated subagent_action stages.",
   "author": {
     "name": "Google LLC"

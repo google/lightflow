@@ -126,11 +126,11 @@ Install the `lightflow` CLI and `lightflow-dag` Python package directly from Git
 
 ```bash
 # Into your current Python environment (pinned to a release tag)
-pip install "git+https://github.com/google/lightflow.git@v0.9.6"
+pip install "git+https://github.com/google/lightflow.git@v0.9.7"
 
 # Or install globally as a standalone CLI tool via uv or pipx
-uv tool install "git+https://github.com/google/lightflow.git@v0.9.6"
-pipx install "git+https://github.com/google/lightflow.git@v0.9.6"
+uv tool install "git+https://github.com/google/lightflow.git@v0.9.7"
+pipx install "git+https://github.com/google/lightflow.git@v0.9.7"
 ```
 
 Or clone the repository to run the bundled `examples/`, `benchmarks/`, and `create_lightflow` scaffolding workflow locally:
@@ -143,7 +143,7 @@ pip install -e .
 
 *(You can also run directly from a checkout without installing dependencies using `PYTHONPATH=. python3 -m lightflow ...`)*
 
-> **Note (Pre-1.0):** Lightflow is pre-1.0 (`0.x`): the CLI, manifest fields, and `passport.json` format (`passport_version: 1`) may still change between minor versions. Pin a release tag (`@v0.9.6`) if you depend on it.
+> **Note (Pre-1.0):** Lightflow is pre-1.0 (`0.x`): the CLI, manifest fields, and `passport.json` format (`passport_version: 1`) may still change between minor versions. Pin a release tag (`@v0.9.7`) if you depend on it.
 
 - **Where state lives & `--json` output:** `~/.lightflow/lightflow_state_<log_id>/passport.json` by default (mode `0700`); pass `--state_dir=/some/dir` on stateful CLI commands (`start`, `resume`, `status`, `list`, `cleanup`, `dry_run`, `visualize`; embedded automatically in printed resume commands) or set `LIGHTFLOW_STATE_DIR=/some/dir` to relocate it. Runs remember their manifest path, so `status`, `resume`, `visualize`, and `cleanup` need only `--log_id`. Append `--json` to any CLI subcommand to route human banners and action output to `stderr` and emit a single secret-redacted, versioned JSON envelope (`schema_version: 1`) on `stdout` while preserving the exact exit code (`0`–`6`).
 - **Security & trust model:** `python_import` executes arbitrary Python by design — **treat manifests as code**. For agent-authored manifests, set `LIGHTFLOW_ALLOWED_IMPORT_PREFIXES=my_pkg.actions,examples` to restrict imports to allowlisted prefixes and disable manifest-local `sys.path` shadowing. Use top-level `secret_keys: [...]` to redact sensitive values as `<redacted>` across console output, `status`, `dry_run`, and `visualizer.html`. For `subagent_action`, "isolated" means a **fresh LLM conversation context rather than an OS sandbox**: `toolset` is a contract enforced by the host agent, and receipts written inside the per-batch dispatch directory are trusted from the same OS user. Lightflow also provides **detection and verification guardrails**: stage `post_condition` checks, bounded subagent auto-repair (`max_repairs`), SHA-256 `protected_paths` tamper detection, declared `effects` summaries (`dry_run`, `start`, and `visualizer.html`), and automatic `program_digests` drift auditing on `resume`. See the **[Technical Reference (`docs/reference.md`)](./docs/reference.md)** for full details.
