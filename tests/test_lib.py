@@ -10680,6 +10680,35 @@ stages:
             {"work_dir": work_dir, "target_module": bad_mod}
         )
 
+  def test_dispatch_root_override_warns_before_replacing_marker(self):
+    sd = engine.subagent_dispatch
+    original = os.path.join(self.temp_dir, "original")
+    override = os.path.join(self.temp_dir, "override")
+    os.makedirs(self.state_dir)
+    with mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": original}):
+      sd.dispatch_dir_for_run(self.state_dir)
+
+    with mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": override}):
+      for create_root in (False, True):
+        with self.subTest(create_root=create_root):
+          with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            run_dir = sd.dispatch_dir_for_run(
+                self.state_dir, create_root=create_root
+            )
+          self.assertEqual(os.path.dirname(run_dir), override)
+          self.assertIn("LIGHTFLOW_DISPATCH_DIR", stderr.getvalue())
+          self.assertIn(repr(original), stderr.getvalue())
+          self.assertIn(repr(override), stderr.getvalue())
+          self.assertEqual(
+              sd.read_recorded_dispatch_root(self.state_dir),
+              override if create_root else original,
+          )
+          self.assertEqual(os.path.exists(override), create_root)
+
+      with contextlib.redirect_stderr(io.StringIO()) as stderr:
+        sd.dispatch_dir_for_run(self.state_dir, create_root=False)
+      self.assertEqual(stderr.getvalue(), "")
+
   def test_pre_v1_polish_oss_parity(self):
     cli_state = os.path.join(self.temp_dir, "oss_polish_state")
     os.makedirs(cli_state, exist_ok=True)

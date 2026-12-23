@@ -455,7 +455,7 @@ def _load_recorded_dispatch_root(state_dir: str) -> str:
 
 
 def read_recorded_dispatch_root(state_dir: str) -> str:
-  """Best-effort read of `.dispatch_root` for cleanup; warns on corrupt markers."""
+  """Best-effort read of `.dispatch_root` that warns on corrupt markers."""
   try:
     return _load_recorded_dispatch_root(state_dir)
   except cel_lite.EngineError as e:
@@ -474,6 +474,16 @@ def _resolve_run_dispatch_root(
   env_dir = os.environ.get("LIGHTFLOW_DISPATCH_DIR", "").strip()
   if env_dir:
     root = dispatch_root_dir(create=create_root)
+    recorded = read_recorded_dispatch_root(state_dir)
+    if recorded and (
+        os.path.normcase(os.path.abspath(recorded)) != os.path.normcase(root)
+    ):
+      notifications.safe_print(
+          f"⚠️ LIGHTFLOW_DISPATCH_DIR {root!r} overrides the recorded dispatch"
+          f" root {recorded!r} for {state_dir!r}. Pending receipts may still"
+          " be in the previous directory.",
+          file=sys.stderr,
+      )
     if not create_root:
       _verify_private_dir_no_create(root, reject_mode_mask=0o002)
     else:
