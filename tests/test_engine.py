@@ -161,6 +161,19 @@ def sample_rollback_marker(
 class SchemaAndManifestParserTest(unittest.TestCase):
   """Tests YAML, JSON, and Textproto manifest parsing in schema.py."""
 
+  def test_load_manifest_with_utf8_bom(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      for ext, text in (
+          ("yaml", "name: workflow\n"),
+          ("json", '{"name": "workflow"}'),
+          ("textproto", 'name: "workflow"'),
+      ):
+        with self.subTest(ext=ext):
+          path = os.path.join(tmp, "lightflow." + ext)
+          with open(path, "w", encoding="utf-8-sig") as f:
+            f.write(text)
+          self.assertEqual(schema.load_lightflow(path).name, "workflow")
+
   def test_parse_yaml_manifest(self) -> None:
     yaml_text = """
 name: revenue_workflow
@@ -4173,6 +4186,28 @@ stages:
     cached_b = engine.parse_expression("payload.score >= 8")
     self.assertIsNotNone(cached_a)
     self.assertIs(cached_a, cached_b)
+
+  def test_completed_receipt_with_utf8_bom(self) -> None:
+    sd = engine.subagent_dispatch
+    with tempfile.TemporaryDirectory() as tmp:
+      output = {"note": "before\ufeffafter"}
+      path = sd.write_stage_receipt(
+          tmp, "d0001", "s1", "COMPLETED", output=output
+      )
+      with open(path, "rb") as f:
+        original = b"\xef\xbb\xbf" + f.read()
+      with open(path, "wb") as f:
+        f.write(original)
+
+      details = sd.inspect_receipt_details(tmp, "d0001", ["s1"])
+      self.assertEqual(details["s1"][0], "COMPLETED")
+      receipt = sd.read_dispatch_receipts(tmp, "d0001", ["s1"])["s1"]
+      self.assertEqual(receipt.output, output)
+      with mock.patch.object(subagent_runner_template, "DISPATCH_ID", "d0001"):
+        self.assertTrue(subagent_runner_template._is_completed(path, "s1"))
+      sd.write_stage_receipt(tmp, "d0001", "s1", "FAILED", error="late")
+      with open(path, "rb") as f:
+        self.assertEqual(f.read(), original)
 
   def test_subagent_runner_log_fallback_and_recursion_guards(self):
     sd = engine.subagent_dispatch
