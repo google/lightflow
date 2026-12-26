@@ -22,7 +22,7 @@ import copy
 import json
 import re
 import shlex
-from typing import Any, Collection, Optional, Sequence, Union
+from typing import Any, Collection, Mapping, Optional, Sequence, Union
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -56,6 +56,9 @@ STAGE_OUTPUTS_KEY = cel_lite.STAGE_OUTPUTS_KEY
 # stage, when an upstream dependency failed. `status` matches it to report the
 # stage as blocked rather than as a failure needing a fix.
 UPSTREAM_FAILED_MESSAGE = "Failed: Upstream dependency failed."
+
+# Message prefix of the FAILED stamp written when an operator rejects a gate.
+REJECTED_STAMP_PREFIX = "Rejected by "
 
 # Substring of the FAILED stamp a polling stage writes when it gives up
 # waiting (timeout or max_attempts). Nothing is broken in that case: the run
@@ -728,6 +731,343 @@ def replace_sequential_stage_outputs(
   payload_dict[STAGE_OUTPUTS_KEY] = outputs
 
 
+def _is_sequential_gate_output(recorded: Any) -> bool:
+  """Returns True when `recorded` has the shape of an operator_action output."""
+  return (
+      isinstance(recorded, dict)
+      and isinstance(recorded.get("approved"), bool)
+      and recorded.get("resolution") in ("APPROVE", "REJECT")
+  )
+
+
+def _sequential_gate_aliases(recorded: dict[str, Any]) -> dict[str, Any]:
+  """Returns top-level comment alias keys a sequential gate writes."""
+  aliases: dict[str, Any] = {}
+  for alias_k in ("approval_note", "rejection_comment"):
+    if alias_k in recorded:
+      aliases[alias_k] = recorded[alias_k]
+  if recorded.get("comment"):
+    comment_alias = (
+        "approval_note" if recorded["approved"] else "rejection_comment"
+    )
+    aliases[comment_alias] = recorded["comment"]
+  return aliases
+
+
+class SecretSnapshotTracker:
+  """Tracks secret-bearing payload snapshots across retries or poll ticks."""
+
+  def __init__(
+      self,
+      secret_keys: Sequence[str],
+      initial_payload: Optional[dict[str, Any]] = None,
+  ) -> None:
+    self._secret_keys = tuple(secret_keys)
+    self._seen: set[str] = set()
+    self._snapshots: list[dict[str, Any]] = []
+    if initial_payload is not None:
+      self.record(initial_payload)
+
+  def record(self, payload_dict: Any) -> None:
+    """Snapshots `payload_dict` if it introduces unseen secret values."""
+    if not self._secret_keys or not isinstance(payload_dict, dict):
+      return
+    vals = set(extract_secret_values(payload_dict, self._secret_keys))
+    if vals - self._seen:
+      self._seen.update(vals)
+      self._snapshots.append(copy.deepcopy(payload_dict))
+
+  @property
+  def snapshots(self) -> tuple[dict[str, Any], ...]:
+    """Immutable tuple of recorded secret-bearing payload snapshots."""
+    return tuple(self._snapshots)
+
+
+def _reconcile_sequential_gate_aliases(
+    payload_dict: dict[str, Any],
+    outputs: dict[str, Any],
+    *,
+    cleared_stages: Sequence[str],
+    clear_set: set[str],
+    provenance_order: Sequence[str],
+    seen_prov: set[str],
+    excluded: set[str],
+    surviving: Sequence[str],
+    pre_outputs_by_stage: Mapping[str, Any],
+    restored_keys: list[str],
+    removed_keys: list[str],
+) -> None:
+  """Reconciles top-level sequential gate aliases after stripping stages."""
+  gate_order = [
+      name
+      for name in cleared_stages
+      if name not in excluded and name not in seen_prov
+  ] + [name for name in provenance_order if name not in excluded]
+  latest_gate = next(
+      (
+          name
+          for name in reversed(gate_order)
+          if _is_sequential_gate_output(pre_outputs_by_stage.get(name))
+      ),
+      None,
+  )
+  latest_surviving_gate_idx: Optional[int] = None
+  for idx in range(len(surviving) - 1, -1, -1):
+    if _is_sequential_gate_output(outputs.get(surviving[idx])):
+      latest_surviving_gate_idx = idx
+      break
+
+  desired_aliases: dict[str, Any] = {}
+  if latest_surviving_gate_idx is not None:
+    gate_rec = outputs.get(surviving[latest_surviving_gate_idx])
+    if isinstance(gate_rec, dict):
+      desired_aliases = _sequential_gate_aliases(gate_rec)
+
+  search_start = (
+      latest_surviving_gate_idx + 1
+      if latest_surviving_gate_idx is not None
+      else 0
+  )
+  later_surviving = surviving[search_start:]
+  expected_aliases = set(desired_aliases)
+  for later_name in later_surviving:
+    later_rec = outputs.get(later_name)
+    if isinstance(later_rec, dict):
+      for alias_k in ("approval_note", "rejection_comment"):
+        if alias_k in later_rec:
+          expected_aliases.add(alias_k)
+
+  stale_alias_cleared = False
+  wiped_alias_cleared = False
+  aliases_absent = (
+      "approval_note" not in payload_dict
+      and "rejection_comment" not in payload_dict
+  )
+  missing_desired_alias = any(ak not in payload_dict for ak in expected_aliases)
+  for name in cleared_stages:
+    if name in excluded or name in seen_prov:
+      continue
+    rec = pre_outputs_by_stage.get(name)
+    if not isinstance(rec, dict) or not _is_sequential_gate_output(rec):
+      continue
+    cleared_aliases = _sequential_gate_aliases(rec)
+    if missing_desired_alias or (not cleared_aliases and aliases_absent):
+      wiped_alias_cleared = True
+    for alias_k, alias_v in cleared_aliases.items():
+      if alias_k in payload_dict and json_values_equal(
+          alias_v, payload_dict[alias_k]
+      ):
+        stale_alias_cleared = True
+        break
+    if stale_alias_cleared:
+      break
+
+  if not (
+      (latest_gate is not None and latest_gate in clear_set)
+      or stale_alias_cleared
+      or wiped_alias_cleared
+  ):
+    return
+
+  for alias_k in ("approval_note", "rejection_comment"):
+    restored_from_later = False
+    for later_name in reversed(later_surviving):
+      later_rec = outputs.get(later_name)
+      if isinstance(later_rec, dict) and alias_k in later_rec:
+        val = later_rec[alias_k]
+        if alias_k not in payload_dict or not json_values_equal(
+            payload_dict[alias_k], val
+        ):
+          payload_dict[alias_k] = copy.deepcopy(val)
+          if alias_k not in restored_keys:
+            restored_keys.append(alias_k)
+          if alias_k in removed_keys:
+            removed_keys.remove(alias_k)
+        restored_from_later = True
+        break
+    if restored_from_later:
+      continue
+    if alias_k in desired_aliases:
+      desired_val = desired_aliases[alias_k]
+      if alias_k not in payload_dict or not json_values_equal(
+          payload_dict[alias_k], desired_val
+      ):
+        payload_dict[alias_k] = copy.deepcopy(desired_val)
+        if alias_k not in restored_keys:
+          restored_keys.append(alias_k)
+        if alias_k in removed_keys:
+          removed_keys.remove(alias_k)
+    elif alias_k in payload_dict:
+      payload_dict.pop(alias_k, None)
+      if alias_k not in removed_keys:
+        removed_keys.append(alias_k)
+
+
+def strip_stages_from_payload(
+    payload_dict: dict[str, Any],
+    stages_to_clear: Collection[str],
+    *,
+    outputs_only_mode: bool = False,
+    stage_order: Optional[Sequence[str]] = None,
+    execution_order: Optional[Sequence[str]] = None,
+    exclude_stages: Collection[str] = (),
+) -> tuple[list[str], list[str], list[str]]:
+  """Clears `stages_to_clear` outputs and restores sequential top-level keys.
+
+  In outputs-only mode (`max_concurrency > 1`), only `payload.outputs.<stage>`
+  entries for `stages_to_clear` are removed. In sequential mode
+  (`max_concurrency == 1`), top-level keys owned by cleared non-isolated stages
+  are restored from the latest surviving non-isolated stage that wrote them, or
+  removed if no surviving stage wrote them.
+
+  Args:
+    payload_dict: Mutable payload dictionary to update in place.
+    stages_to_clear: Stage names whose recorded outputs should be removed.
+    outputs_only_mode: Whether the run stores stage outputs strictly under
+      `payload.outputs.<stage>`.
+    stage_order: Topological stage order used for deterministic `cleared_stages`
+      ordering and default provenance order.
+    execution_order: Chronological execution order (oldest to newest) of live
+      output-writing non-isolated stages (including cleared stages), used for
+      both pre-strip top-level ownership attribution and surviving-stage
+      restoration. Defaults to `stage_order`.
+    exclude_stages: Outputs-only stages that never write top-level keys.
+
+  Returns:
+    `(cleared_stages, restored_top_level_keys, removed_top_level_keys)`.
+  """
+  clear_set = set(stages_to_clear)
+  outputs = payload_dict.get(STAGE_OUTPUTS_KEY)
+  if not clear_set or not isinstance(outputs, dict):
+    return [], [], []
+
+  cleared_stages: list[str] = []
+  seen_cleared: set[str] = set()
+  for name in stage_order or ():
+    if name in clear_set and name in outputs and name not in seen_cleared:
+      cleared_stages.append(name)
+      seen_cleared.add(name)
+  for name in sorted(clear_set):
+    if name in outputs and name not in seen_cleared:
+      cleared_stages.append(name)
+      seen_cleared.add(name)
+
+  if not cleared_stages:
+    return [], [], []
+
+  if outputs_only_mode:
+    for name in cleared_stages:
+      outputs.pop(name, None)
+    return cleared_stages, [], []
+
+  excluded = set(exclude_stages)
+  provenance_order = (
+      list(execution_order)
+      if execution_order is not None
+      else (list(stage_order) if stage_order is not None else list(outputs))
+  )
+  seen_prov = set(provenance_order)
+  prov_rank = {name: idx for idx, name in enumerate(provenance_order)}
+  dead_surviving = {
+      name
+      for name in outputs
+      if name not in seen_prov and name not in clear_set
+  }
+  pre_outputs_by_stage = {
+      name: outputs.get(name)
+      for name in (*provenance_order, *cleared_stages)
+      if name in outputs and name not in excluded
+  }
+  provenance = top_level_key_provenance(
+      payload_dict,
+      stage_order=provenance_order,
+      exclude_stages=excluded | dead_surviving,
+  )
+  affected_keys = sorted(
+      key
+      for key, (owner, _) in provenance.items()
+      if owner in clear_set
+      and key != "operator"
+      and key != STAGE_OUTPUTS_KEY
+      and key in payload_dict
+  )
+  for name in cleared_stages:
+    outputs.pop(name, None)
+
+  surviving = [
+      name
+      for name in provenance_order
+      if name not in clear_set and name not in excluded
+  ]
+
+  restored_keys: list[str] = []
+  removed_keys: list[str] = []
+  for key in affected_keys:
+    owner_rank = prov_rank.get(provenance[key][0], -1)
+    is_gate_alias = key in ("approval_note", "rejection_comment")
+    restored = False
+    for stage_name in reversed(surviving):
+      recorded = outputs.get(stage_name)
+      if not isinstance(recorded, dict):
+        continue
+      if is_gate_alias and _is_sequential_gate_output(recorded):
+        gate_aliases = _sequential_gate_aliases(recorded)
+        if key in gate_aliases:
+          changed = not json_values_equal(payload_dict[key], gate_aliases[key])
+          payload_dict[key] = copy.deepcopy(gate_aliases[key])
+          if changed or not (
+              stage_name in prov_rank
+              and owner_rank >= 0
+              and prov_rank[stage_name] > owner_rank
+          ):
+            restored_keys.append(key)
+          restored = True
+        break
+      if key in recorded:
+        payload_dict[key] = copy.deepcopy(recorded[key])
+        restored_keys.append(key)
+        restored = True
+        break
+    if not restored:
+      payload_dict.pop(key, None)
+      removed_keys.append(key)
+
+  _reconcile_sequential_gate_aliases(
+      payload_dict,
+      outputs,
+      cleared_stages=cleared_stages,
+      clear_set=clear_set,
+      provenance_order=provenance_order,
+      seen_prov=seen_prov,
+      excluded=excluded,
+      surviving=surviving,
+      pre_outputs_by_stage=pre_outputs_by_stage,
+      restored_keys=restored_keys,
+      removed_keys=removed_keys,
+  )
+
+  return cleared_stages, sorted(restored_keys), sorted(removed_keys)
+
+
+ROLLBACK_FAILED_RE = re.compile(r"Rollback action '([^']+)' failed: (.+)")
+ROLLBACK_SKIPPED_RE = re.compile(r"(?:^|\n)Rollback '[^']+' skipped:")
+
+
+def rollback_outcome(message: str) -> str:
+  """Classifies the rollback outcome recorded in a stage stamp message."""
+  if not message:
+    return ""
+  if ROLLBACK_FAILED_RE.search(message):
+    return "failed"
+  if ROLLBACK_SKIPPED_RE.search(message):
+    return "skipped"
+  if "\nRollback executed successfully" in message or message.startswith(
+      "Rollback executed successfully"
+  ):
+    return "rolled_back"
+  return ""
+
+
 def is_poll_yield_stamp(
     stamp: Union[schema.Stamp, dict[str, Any]],
 ) -> bool:
@@ -761,6 +1101,55 @@ def is_poll_yield_stamp(
       and message.startswith(f"Stage '{stage_name}' polling")
       and POLL_YIELD_MARKER in message
   )
+
+
+def is_rejected_stamp(
+    stamp: Union[schema.Stamp, dict[str, Any], None],
+) -> bool:
+  """Returns True when `stamp` is a FAILED stamp from a rejected gate."""
+  if stamp is None:
+    return False
+  if isinstance(stamp, dict):
+    if stamp.get("status") not in (_FAILED, "FAILED"):
+      return False
+    reason = stamp.get("reason")
+    msg = stamp.get("message") or ""
+  else:
+    if getattr(stamp, "status", None) != _FAILED:
+      return False
+    reason = getattr(stamp, "reason", None)
+    msg = getattr(stamp, "message", "") or ""
+  if reason in (schema.Stamp.REJECTED, "REJECTED"):
+    return True
+  return (not reason or reason == "REASON_UNSPECIFIED") and msg.startswith(
+      REJECTED_STAMP_PREFIX
+  )
+
+
+def is_upstream_failed_stamp(
+    stamp: Union[schema.Stamp, dict[str, Any], None],
+) -> bool:
+  """Returns True when `stamp` is a FAILED stamp from an upstream failure."""
+  if stamp is None:
+    return False
+  if isinstance(stamp, dict):
+    if stamp.get("status") not in (_FAILED, "FAILED"):
+      return False
+    reason = stamp.get("reason")
+    msg = stamp.get("message") or ""
+  else:
+    if getattr(stamp, "status", None) != _FAILED:
+      return False
+    reason = getattr(stamp, "reason", None)
+    msg = getattr(stamp, "message", "") or ""
+  if reason in (
+      schema.Stamp.UPSTREAM_FAILED,
+      "UPSTREAM_FAILED",
+  ):
+    return True
+  return (
+      not reason or reason == "REASON_UNSPECIFIED"
+  ) and msg == UPSTREAM_FAILED_MESSAGE
 
 
 def _pending_stamp_has_reason(
@@ -850,6 +1239,43 @@ def cel_stage_status_from_stamp(
   if stamp.status == _FAILED:
     return "PENDING" if is_poll_yield_stamp(stamp) else "FAILED"
   return "PENDING"
+
+
+def effective_status_name(stamp: Any) -> str:
+  """Returns the user-facing status of a stamp.
+
+  The engine stamps three different situations as FAILED; tell them apart so
+  `status`, `list`, the visualizer and the failure footer agree: REJECTED (an
+  operator said no), BLOCKED (never ran because an upstream failed) and
+  WAITING (a polling stage yielded). Everything else is the stamp's own
+  status name. Accepts either a `Stamp` message or a serialized stamp dict.
+
+  Args:
+    stamp: Any Passport stamp (message or dict).
+
+  Returns:
+    One of COMPLETED, SKIPPED, PENDING, DISPATCHED, REPAIR, PAUSED, FAILED,
+    REJECTED, BLOCKED, WAITING, PROGRAM_CHANGED.
+  """
+  if isinstance(stamp, dict):
+    name = str(stamp.get("status") or "STATUS_UNSPECIFIED")
+  else:
+    name = schema.StampStatus.Name(stamp.status)
+  if is_program_changed_stamp(stamp):
+    return "PROGRAM_CHANGED"
+  if name == "PENDING" and is_subagent_dispatch_stamp(stamp):
+    return "DISPATCHED"
+  if name == "PENDING" and is_subagent_repair_stamp(stamp):
+    return "REPAIR"
+  if name != "FAILED":
+    return name
+  if is_rejected_stamp(stamp):
+    return "REJECTED"
+  if is_upstream_failed_stamp(stamp):
+    return "BLOCKED"
+  if is_poll_yield_stamp(stamp):
+    return "WAITING"
+  return "FAILED"
 
 
 def is_protected_path_failure_stamp(

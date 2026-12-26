@@ -53,9 +53,6 @@ except ImportError:
   from lightflow import notifications  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
-VALID_SUBAGENT_WORKSPACES = frozenset({"", "inherit", "branch", "share"})
-VALID_TOOLSETS = frozenset({"READ_WRITE", "READ_ONLY", "NONE"})
-
 
 def default_json_schema() -> dict[str, Any]:
   """Returns a fresh copy of the default subagent JSON object schema."""
@@ -227,35 +224,9 @@ def _ensure_private_dir(
   norm = path.rstrip(os.sep) or path
   if os.path.islink(norm):
     raise cel_lite.EngineError(f"Dispatch path {path!r} must not be a symlink.")
-  if os.path.exists(norm):
-    st = os.lstat(norm)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-      raise cel_lite.EngineError(
-          f"Dispatch path {path!r} must be a regular directory."
-      )
-    if hasattr(os, "getuid") and st.st_uid != os.getuid():
-      raise cel_lite.EngineError(
-          f"Dispatch directory {path!r} is owned by another user (uid"
-          f" {st.st_uid})."
-      )
-    if enforce_private_existing:
-      try:
-        os.chmod(norm, 0o700)
-      except OSError:
-        pass
-      st2 = os.lstat(norm)
-      if os.name == "posix" and (st2.st_mode & 0o022):
-        raise cel_lite.EngineError(
-            f"Dispatch directory {path!r} is group/world-writable"
-            f" (mode {oct(stat.S_IMODE(st2.st_mode))}); refusing to use it."
-        )
-    elif os.name == "posix" and (st.st_mode & 0o002):
-      raise cel_lite.EngineError(
-          f"Dispatch directory {path!r} is world-writable"
-          f" (mode {oct(stat.S_IMODE(st.st_mode))}); refusing to use it."
-      )
-    return
-  os.makedirs(norm, mode=0o700, exist_ok=True)
+  existed = os.path.exists(norm)
+  if not existed:
+    os.makedirs(norm, mode=0o700, exist_ok=True)
   st = os.lstat(norm)
   if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
     raise cel_lite.EngineError(
@@ -266,15 +237,21 @@ def _ensure_private_dir(
         f"Dispatch directory {path!r} is owned by another user (uid"
         f" {st.st_uid})."
     )
-  try:
-    os.chmod(norm, 0o700)
-  except OSError:
-    pass
-  st2 = os.lstat(norm)
-  if os.name == "posix" and (st2.st_mode & 0o022):
+  if enforce_private_existing or not existed:
+    try:
+      os.chmod(norm, 0o700)
+    except OSError:
+      pass
+    st2 = os.lstat(norm)
+    if os.name == "posix" and (st2.st_mode & 0o022):
+      raise cel_lite.EngineError(
+          f"Dispatch directory {path!r} is group/world-writable"
+          f" (mode {oct(stat.S_IMODE(st2.st_mode))}); refusing to use it."
+      )
+  elif os.name == "posix" and (st.st_mode & 0o002):
     raise cel_lite.EngineError(
-        f"Dispatch directory {path!r} is group/world-writable"
-        f" (mode {oct(stat.S_IMODE(st2.st_mode))}); refusing to use it."
+        f"Dispatch directory {path!r} is world-writable"
+        f" (mode {oct(stat.S_IMODE(st.st_mode))}); refusing to use it."
     )
 
 
@@ -945,7 +922,7 @@ def format_toolset_label(toolset: str) -> str:
   return "NONE (prompt-enforced)" if toolset == "NONE" else toolset
 
 
-def _has_state_dir_flag(resume_command: str) -> bool:
+def has_state_dir_flag(resume_command: str) -> bool:
   """Returns True when `resume_command` already carries a `--state_dir=` flag."""
   if not resume_command:
     return False
@@ -972,7 +949,7 @@ def _render_runner_script(
   if env_note is not None:
     resolved_env_note = env_note
   else:
-    uses_state_dir_flag = explicit_state_dir or _has_state_dir_flag(
+    uses_state_dir_flag = explicit_state_dir or has_state_dir_flag(
         resume_command
     )
     resolved_env_note = active_env_note(explicit_state_dir=uses_state_dir_flag)
@@ -1083,6 +1060,46 @@ def _find_uncompleted_extra_stages(
       for extra in extra_stages
       if (rec := extra_receipts.get(extra)) is None or rec.status != "COMPLETED"
   ]
+
+
+def _inspect_verified_bundle(
+    dispatch_dir: str,
+    dispatch_id: str,
+    expected_stage_names: Sequence[str],
+) -> tuple[Optional[dict[str, Any]], list[str], bool]:
+  """Verifies a batch bundle and returns `(manifest, extra_uncompleted, valid)`."""
+  try:
+    verified = _load_verified_bundle_manifest(dispatch_dir, dispatch_id)
+  except cel_lite.EngineError:
+    return None, [], False
+  if verified is None:
+    return None, [], False
+  _, _, _, _, verified_manifest = verified
+  bundle_stages = tuple(
+      s.get("stage_name")
+      for s in verified_manifest["stages"]
+      if isinstance(s, dict) and isinstance(s.get("stage_name"), str)
+  )
+  if not set(expected_stage_names).issubset(set(bundle_stages)):
+    return None, [], False
+  extra_uncompleted = _find_uncompleted_extra_stages(
+      dispatch_dir, dispatch_id, bundle_stages, expected_stage_names
+  )
+  return verified_manifest, extra_uncompleted, not extra_uncompleted
+
+
+def bundle_extra_uncompleted_stages(
+    dispatch_dir: str,
+    dispatch_id: str,
+    expected_stage_names: Sequence[str],
+) -> list[str]:
+  """Returns extra stages in a verified bundle lacking COMPLETED receipts."""
+  if not dispatch_dir or not dispatch_id:
+    return []
+  _, extra_uncompleted, _ = _inspect_verified_bundle(
+      dispatch_dir, dispatch_id, expected_stage_names
+  )
+  return extra_uncompleted
 
 
 def _load_verified_bundle_manifest(
@@ -1224,9 +1241,7 @@ def write_dispatch_bundle(
       ) from exc
   _ensure_private_dir(batch_dir)
 
-  uses_state_dir_flag = explicit_state_dir or _has_state_dir_flag(
-      resume_command
-  )
+  uses_state_dir_flag = explicit_state_dir or has_state_dir_flag(resume_command)
   resolved_env_note = active_env_note(explicit_state_dir=uses_state_dir_flag)
   manifest_data = {
       "schema_version": 1,
@@ -1898,12 +1913,27 @@ def format_dispatch_handoff(
   )
   env_note = active_env_note(
       explicit_state_dir=explicit_state_dir
-      or _has_state_dir_flag(resume_command)
+      or has_state_dir_flag(resume_command)
   )
   if env_note:
     lines.append("")
     lines.append(f"Note: {env_note} when running the resume command above.")
   return "\n".join(lines)
+
+
+def _format_manual_submit_line(
+    resume_command: str,
+    stage_name: str,
+    *,
+    prefix: str = "Or submit manually",
+) -> str:
+  """Formats the single-stage manual submission command line."""
+  stage_arg = shlex.quote(stage_name)
+  return (
+      f"  {prefix} (advances automatically): {resume_command}"
+      f" --stage={stage_arg} --payload=@result.json (or"
+      " --payload='<JSON>', or --status=FAILED --error='<reason>')"
+  )
 
 
 def _format_status_dispatch_body(
@@ -1976,11 +2006,10 @@ def _format_status_dispatch_body(
         f" (run '{resume_command}' to materialize)."
     )
   if len(stage_names) == 1:
-    stage_arg = shlex.quote(stage_names[0])
     lines.append(
-        f"  Submit (advances automatically): {resume_command}"
-        f" --stage={stage_arg} --payload=@result.json (or"
-        " --payload='<JSON>', or --status=FAILED --error='<reason>')"
+        _format_manual_submit_line(
+            resume_command, stage_names[0], prefix="Submit"
+        )
     )
     if ready or (bundle_valid and is_antigravity):
       lines.append(f"  Or ingest receipts and continue with: {resume_command}")
@@ -2041,29 +2070,12 @@ def format_status_dispatch_hint(
       resume_command,
       pending_siblings=pending_siblings,
   )
-  try:
-    verified = _load_verified_bundle_manifest(dispatch_dir, dispatch_id)
-  except cel_lite.EngineError:
-    verified = None
   bundle_files_present = os.path.lexists(manifest_path) or os.path.lexists(
       runner_path
   )
-  manifest: Optional[dict[str, Any]] = None
-  extra_uncompleted: list[str] = []
-  bundle_valid = False
-  if verified is not None:
-    _, _, _, _, verified_manifest = verified
-    bundle_stages = tuple(
-        s.get("stage_name")
-        for s in verified_manifest["stages"]
-        if isinstance(s, dict) and isinstance(s.get("stage_name"), str)
-    )
-    if set(stage_names).issubset(set(bundle_stages)):
-      manifest = verified_manifest
-      extra_uncompleted = _find_uncompleted_extra_stages(
-          dispatch_dir, dispatch_id, bundle_stages, stage_names
-      )
-      bundle_valid = not extra_uncompleted
+  manifest, extra_uncompleted, bundle_valid = _inspect_verified_bundle(
+      dispatch_dir, dispatch_id, stage_names
+  )
   if mismatch_info is not None and not bundle_valid:
     env_root, prev_root, prev_is_default = mismatch_info
     prev_label, restore_hint = format_dispatch_mismatch_labels(
@@ -2079,12 +2091,7 @@ def format_status_dispatch_hint(
         f" {resume_command}"
     )
     if len(stage_names) == 1:
-      stage_arg = shlex.quote(stage_names[0])
-      lines.append(
-          f"  Or submit manually (advances automatically): {resume_command}"
-          f" --stage={stage_arg} --payload=@result.json (or"
-          " --payload='<JSON>', or --status=FAILED --error='<reason>')"
-      )
+      lines.append(_format_manual_submit_line(resume_command, stage_names[0]))
   else:
     lines.extend(
         _format_status_dispatch_body(
@@ -2104,7 +2111,7 @@ def format_status_dispatch_hint(
     )
   env_note = active_env_note(
       explicit_state_dir=explicit_state_dir
-      or _has_state_dir_flag(resume_command),
+      or has_state_dir_flag(resume_command),
       include_dispatch_dir=mismatch_info is None,
   )
   if env_note:

@@ -72,7 +72,6 @@ class SubagentDispatchSuspended(Exception):
   """Raised when the workflow dispatches subagent_action stage(s) (exit 6)."""
 
 
-ManualGateSuspended = OperatorActionSuspended
 # pylint: enable=g-bad-exception-name
 
 
@@ -540,7 +539,7 @@ def _is_payload_node(node: ast.AST) -> bool:
   return isinstance(node, ast.Name) and node.id == "payload"
 
 
-def _is_payload_outputs_node(node: ast.AST) -> bool:
+def is_payload_outputs_node(node: ast.AST) -> bool:
   """Returns True for `payload.outputs`, `payload['outputs']`, or `payload.get('outputs', ...)`."""
   if (
       isinstance(node, ast.Attribute)
@@ -650,7 +649,7 @@ def extract_payload_output_stage_refs(
 ) -> list[str]:
   """Extracts stage names referenced under `payload.outputs.<stage>` in AST."""
   return _extract_dict_key_refs(
-      tree, _is_payload_outputs_node, include_optional=True
+      tree, is_payload_outputs_node, include_optional=True
   )
 
 
@@ -737,15 +736,15 @@ def _is_payload_container_node(node: ast.AST) -> bool:
   # excluded so scalar conversions like `string(payload.outputs.prep.count)`
   # work when `secret_keys` is set; runtime recursive `redact_payload` handles
   # nested dicts inside stage outputs.
-  if _is_payload_node(node) or _is_payload_outputs_node(node):
+  if _is_payload_node(node) or is_payload_outputs_node(node):
     return True
   if isinstance(node, (ast.Attribute, ast.Subscript)):
-    return _is_payload_outputs_node(node.value)
+    return is_payload_outputs_node(node.value)
   if (
       isinstance(node, ast.Call)
       and isinstance(node.func, ast.Attribute)
       and node.func.attr == "get"
-      and _is_payload_outputs_node(node.func.value)
+      and is_payload_outputs_node(node.func.value)
   ):
     return True
   return False
@@ -764,7 +763,7 @@ def extract_payload_key_refs(tree: Optional[ast.Expression]) -> list[str]:
       lambda node: (
           _is_rooted_on_payload(node)
           and not _is_payload_node(node)
-          and not _is_payload_outputs_node(node)
+          and not is_payload_outputs_node(node)
       ),
       include_optional=True,
   )
@@ -1369,6 +1368,10 @@ class SafeCelEvaluator:
           f"Failed to evaluate expression '{display_expr}': {e}"
       ) from e
 
+  def evaluate_node(self, node: ast.AST) -> Any:
+    """Evaluates a pre-parsed AST node against this evaluator's context."""
+    return self._eval(node)
+
   def _eval_has(self, node: ast.AST) -> bool:
     """Evaluates whether a field, attribute, or key exists and is non-null."""
     if isinstance(node, ast.Attribute):
@@ -1710,8 +1713,7 @@ class SafeCelEvaluator:
         key_arg = args[0]
         if isinstance(key_arg, str) and key_arg.startswith("_"):
           raise TypeError(f"Access to private key '{key_arg}' is blocked.")
-        val = obj.get(key_arg, default_val)
-        return default_val if val is None and key_arg not in obj else val
+        return obj.get(key_arg, default_val)
       raise TypeError(
           "Method 'get' call not allowed or not supported on"
           f" {type(obj).__name__}"

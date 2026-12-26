@@ -22,45 +22,31 @@ import os
 import re
 import shlex
 import sys
-from typing import Any, Optional, TYPE_CHECKING
+from typing import Any, Optional
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
-  from . import dry_run as dry_run_lib
   from . import engine
+  from . import mermaid as mermaid_lib
   from . import schema
   from . import state as state_lib
   from . import subagent_dispatch
 except ImportError:
-  from lightflow import dry_run as dry_run_lib  # pyrefly: ignore[missing-import]
   from lightflow import engine  # pyrefly: ignore[missing-import]
+  from lightflow import mermaid as mermaid_lib  # pyrefly: ignore[missing-import]
   from lightflow import schema  # pyrefly: ignore[missing-import]
   from lightflow import state as state_lib  # pyrefly: ignore[missing-import]
   from lightflow import subagent_dispatch  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
-# pylint: disable=protected-access
 LightflowRunningError = state_lib.LightflowRunningError
 PassportManager = state_lib.PassportManager
-_LAST_PROGRESS_RE = state_lib._LAST_PROGRESS_RE
-_STAMP_ICONS = state_lib._STAMP_ICONS
-_STATE_ICONS = state_lib._STATE_ICONS
-_check_same_lightflow = state_lib._check_same_lightflow
-_continue_command = state_lib._continue_command
-_format_age = state_lib._format_age
-_format_duration = state_lib._format_duration
-_is_execution_pending_stamp = state_lib._is_execution_pending_stamp
-_manifest_cell = state_lib._manifest_cell
-_manifest_for_run = state_lib._manifest_for_run
-_raise_for_run_state = state_lib._raise_for_run_state
-_record_manifest_path = state_lib._record_manifest_path
-_stamp_epoch = state_lib._stamp_epoch
 collect_runs = state_lib.collect_runs
-generate_status_mermaid = dry_run_lib.generate_status_mermaid
+generate_status_mermaid = mermaid_lib.generate_status_mermaid
 run_state = state_lib.run_state
 
 
-def _concurrency_note(workflow_proto: Any, override: Optional[int]) -> str:
+def concurrency_note(workflow_proto: Any, override: Optional[int]) -> str:
   """Validates `override` and formats the `(max_concurrency=...)` suffix."""
   manifest_mc = engine.effective_max_concurrency(workflow_proto)
   effective_mc = engine.effective_max_concurrency(workflow_proto, override)
@@ -74,7 +60,7 @@ def _concurrency_note(workflow_proto: Any, override: Optional[int]) -> str:
   return ""
 
 
-def _record_program_digests(
+def record_program_digests(
     runner: engine.LightflowEngine, passport: schema.Passport
 ) -> bool:
   """Records missing manifest/action SHA-256 digests without overwriting."""
@@ -92,7 +78,7 @@ def _record_program_digests(
   return added
 
 
-def _audit_program_drift(
+def audit_program_drift(
     runner: engine.LightflowEngine,
     passport: schema.Passport,
     pm: PassportManager,
@@ -147,14 +133,14 @@ def _audit_program_drift(
   return True
 
 
-def _print_declared_effects_banner(
+def print_declared_effects_banner(
     runner: engine.LightflowEngine,
     ordered_stages: list[str],
     *,
     redact_fn: Optional[Callable[[str], str]] = None,
 ) -> None:
   """Prints a compact upfront summary of stage `effects` on fresh `start`."""
-  lines = dry_run_lib._format_declared_effects_lines(
+  lines = state_lib.format_declared_effects_lines(
       runner, ordered_stages, include_kind=False
   )
   if not lines:
@@ -218,7 +204,7 @@ def _format_stage_status_line(
     )
     if name == "WAITING":
       # Lead with what the operator needs: the last progress seen.
-      m = _LAST_PROGRESS_RE.search(message)
+      m = state_lib.LAST_PROGRESS_RE.search(message)
       progress = m.group(1) if m else ""
       if "max_poll_wait_seconds" in message:
         why = "polling reached wait cap"
@@ -269,12 +255,16 @@ def _format_stage_status_line(
     detail = " (upstream failed or was rejected)"
   # Keep `not detail` so a mid-poll PENDING stamp carrying tick progress
   # surfaces as `pending (<progress>)` rather than hiding its progress text.
-  if not running and not detail and _is_execution_pending_stamp(stage_stamp):
+  if (
+      not running
+      and not detail
+      and state_lib.is_execution_pending_stamp(stage_stamp)
+  ):
     return (
         f"  ⚠️ {stage_name}: interrupted (was in flight when the process"
         " exited; will re-run on resume)"
     )
-  icon = _STAMP_ICONS.get(name, "•")
+  icon = state_lib.STAMP_ICONS.get(name, "•")
   return f"  {icon} {stage_name}: {name.lower()}{detail}"
 
 
@@ -350,7 +340,7 @@ def _print_dispatched_subagents_status(
   mismatch_info = subagent_dispatch.dispatch_root_mismatch(
       pm.resolved_path, warn_corrupt=False
   )
-  resume_cmd = _continue_command(
+  resume_cmd = state_lib.continue_command(
       runner,
       pm.workflow_id,
       include_lightflow=not passport.lightflow_path,
@@ -429,7 +419,7 @@ def _format_indented_instruction(
   )
 
 
-def _env_preservation_note(
+def env_preservation_note(
     *, explicit_state_dir: bool = False, include_dispatch_dir: bool = True
 ) -> str:
   """Returns a one-line reminder to keep custom Lightflow env vars set."""
@@ -442,7 +432,7 @@ def _env_preservation_note(
   return f"Note: {env_note} when running the resume command above."
 
 
-def _print_failed_subagents_status(
+def print_failed_subagents_status(
     runner: engine.LightflowEngine,
     pm: PassportManager,
     passport: schema.Passport,
@@ -453,7 +443,7 @@ def _print_failed_subagents_status(
     latest_stamps: Optional[dict[str, Any]] = None,
 ) -> None:
   """Prints schema and recovery hints for failed `subagent_action` stages."""
-  resume_cmd = _continue_command(
+  resume_cmd = state_lib.continue_command(
       runner,
       pm.workflow_id,
       include_lightflow=not passport.lightflow_path,
@@ -496,7 +486,7 @@ def _print_failed_subagents_status(
     submit_block = ""
   env_line = ""
   if include_env_note:
-    env_line = _env_preservation_note(
+    env_line = env_preservation_note(
         explicit_state_dir=bool(getattr(runner, "cli_state_dir", None))
     )
   env_suffix = f"\n  {env_line}" if env_line else ""
@@ -572,9 +562,9 @@ def _print_verbose_status(
     # Elapsed time from the stage's most recent PENDING stamp to this
     # terminal stamp, so slow stages stand out in the audit log.
     took = ""
-    epoch = _stamp_epoch(stamp)
+    epoch = state_lib.stamp_epoch(stamp)
     if stamp.status == schema.StampStatus.PENDING:
-      if _is_execution_pending_stamp(
+      if state_lib.is_execution_pending_stamp(
           stamp
       ) or engine.is_subagent_dispatch_stamp(stamp):
         pending_since[stamp.stage_name] = epoch
@@ -583,7 +573,7 @@ def _print_verbose_status(
     elif stamp.stage_name in pending_since and epoch:
       started = pending_since.pop(stamp.stage_name)
       if started:
-        took = f" (took {_format_duration(epoch - started)})"
+        took = f" (took {state_lib.format_duration(epoch - started)})"
     print(
         f"  [{time_str}] Stage '{stamp.stage_name}' -> {status_name}{msg}{took}"
     )
@@ -605,19 +595,108 @@ def _print_verbose_status(
   )
 
 
-class StatusViewMixin:
+def _refresh_moved_manifest_path(
+    pm: PassportManager,
+    passport: schema.Passport,
+    lightflow_path: str,
+    lightflow_name: str,
+) -> tuple[schema.Passport, bool]:
+  """Re-records a moved manifest while idle; returns (passport, running)."""
+  try:
+    with pm.lock(exclusive=True, remove_if_uninitialized=True):
+      fresh = pm.load_passport()
+      if fresh is not None:
+        state_lib.record_manifest_path(
+            pm, fresh, lightflow_path, lightflow_name, explicit=True
+        )
+        return fresh, False
+  except LightflowRunningError:
+    return passport, True
+  return passport, False
+
+
+def _print_paused_gates_status(
+    runner: engine.LightflowEngine,
+    stages_by_name: Mapping[str, schema.Stage],
+    latest: Mapping[str, schema.Stamp],
+    paused: Sequence[str],
+    payload_dict: dict[str, Any],
+    *,
+    norm_state_dir: Optional[str],
+    loop_compat_error: Optional[str],
+) -> None:
+  """Prints operator gate instructions, schemas, and resume commands."""
+  for stage_name in paused:
+    stamp = latest[stage_name]
+    paused_stage = stages_by_name.get(stage_name)
+    if paused_stage is not None and paused_stage.HasField("operator_action"):
+      action = paused_stage.operator_action
+    else:
+      action = None
+    json_schema = action.json_schema if action else ""
+    print(f"\nPaused at operator action '{stage_name}':")
+    if stamp.instructions:
+      shown_instr = _format_indented_instruction(
+          runner, stamp.instructions, payload_dict
+      )
+      print(f"  Instructions: {shown_instr}")
+    if json_schema:
+      print(f"  Payload Schema: {json_schema}")
+    if paused_stage is not None and paused_stage.post_condition:
+      shown_pc = runner.redact_text(paused_stage.post_condition, payload_dict)
+      print(f"  Post-condition: {shown_pc}")
+    if stamp.resume_command and not loop_compat_error:
+      shown_resume = state_lib.resume_cmd_with_state_dir(
+          stamp.resume_command, norm_state_dir
+      )
+      print(f"  Resume with: {shown_resume}")
+      print(f"    {engine.resume_note(json_schema)}")
+
+
+def _print_active_stage_instructions(
+    runner: engine.LightflowEngine,
+    ordered_stages: Sequence[str],
+    effective: Mapping[str, str],
+    latest: Mapping[str, schema.Stamp],
+    repairing: Sequence[str],
+    waiting: Sequence[str],
+    payload_dict: dict[str, Any],
+    *,
+    running: bool,
+) -> None:
+  """Prints repair feedback, waiting guidance, and active polling notes."""
+  for stage_name in repairing:
+    stamp = latest[stage_name]
+    print(f"\nQueued for repair at subagent stage '{stage_name}':")
+    if stamp.instructions:
+      shown_instr = _format_indented_instruction(
+          runner, stamp.instructions, payload_dict
+      )
+      print(f"  Repair Feedback: {shown_instr}")
+
+  for stage_name in waiting:
+    stamp = latest[stage_name]
+    if stamp.instructions:
+      shown_instr = _format_indented_instruction(
+          runner, stamp.instructions, payload_dict
+      )
+      print(f"\nWaiting on polling stage '{stage_name}':")
+      print(f"  Instructions: {shown_instr}")
+
+  if running:
+    for stage_name in ordered_stages:
+      if effective[stage_name] == "PENDING":
+        stamp = latest[stage_name]
+        if stamp.instructions:
+          shown_instr = _format_indented_instruction(
+              runner, stamp.instructions, payload_dict
+          )
+          print(f"\nPolling stage '{stage_name}' (in progress):")
+          print(f"  Instructions: {shown_instr}")
+
+
+class StatusViewMixin(state_lib.CLIRunnerHost):
   """Mixin providing `status` and `list` CLI inspection commands."""
-
-  if TYPE_CHECKING:
-    _last_json_result: Optional[dict[str, Any]]
-
-    # pylint: disable=unused-argument,missing-function-docstring
-    def _make_passport_manager(
-        self, log_id: str, state_dir: Optional[str] = None
-    ) -> PassportManager:
-      ...
-
-    # pylint: enable=unused-argument,missing-function-docstring
 
   def status(
       self,
@@ -680,11 +759,13 @@ class StatusViewMixin:
           pm, log_id, norm_state_dir, context="status"
       )
       raise err
-    lightflow_path = _manifest_for_run(
+    lightflow_path = state_lib.manifest_for_run(
         lightflow or workflow, passport, log_id, engine.resolve_lightflow_path
     )
     lightflow_proto = engine.load_lightflow(lightflow_path)
-    _check_same_lightflow(passport, lightflow_proto.name, pm.workflow_id)
+    state_lib.check_same_lightflow(
+        passport, lightflow_proto.name, pm.workflow_id
+    )
     explicit_path = bool(lightflow or workflow)
     recorded_path = passport.lightflow_path or ""
     if (
@@ -696,16 +777,9 @@ class StatusViewMixin:
       # A read verb that writes: re-recording a moved manifest is the one
       # mutation `status` performs, and it does so under the run lock on a
       # fresh copy so a concurrent `resume` cannot be overwritten.
-      try:
-        with pm.lock(exclusive=True, remove_if_uninitialized=True):
-          fresh = pm.load_passport()
-          if fresh is not None:
-            _record_manifest_path(
-                pm, fresh, lightflow_path, lightflow_proto.name, explicit=True
-            )
-            passport = fresh
-      except LightflowRunningError:
-        running = True
+      passport, running = _refresh_moved_manifest_path(
+          pm, passport, lightflow_path, lightflow_proto.name
+      )
 
     runner = engine.LightflowEngine(
         lightflow_proto, lightflow_path=lightflow_path, log_id=pm.workflow_id
@@ -738,8 +812,8 @@ class StatusViewMixin:
     # every stage the engine never ran because an upstream stage failed; tell
     # those apart from stages whose own work failed (even ones that ran after a
     # failure, like ALL_DONE cleanups), which are the only ones needing a fix.
-    if compiled_ok and isinstance(runner.workflow, schema.Lightflow):
-      active_workflow = runner.workflow
+    if compiled_ok and isinstance(runner.lightflow, schema.Lightflow):
+      active_workflow = runner.lightflow
     else:
       active_workflow = lightflow_proto
     stages_by_name = {s.name: s for s in active_workflow.stages}
@@ -847,7 +921,7 @@ class StatusViewMixin:
         and stages_by_name[s_name].subagent_action
     ]
     if failed_subagents:
-      _print_failed_subagents_status(
+      print_failed_subagents_status(
           runner,
           pm,
           passport,
@@ -857,60 +931,25 @@ class StatusViewMixin:
           latest_stamps=latest,
       )
 
-    for stage_name in paused:
-      stamp = latest[stage_name]
-      paused_stage = stages_by_name.get(stage_name)
-      if paused_stage is not None and paused_stage.HasField("operator_action"):
-        action = paused_stage.operator_action
-      else:
-        action = None
-      json_schema = action.json_schema if action else ""
-      print(f"\nPaused at operator action '{stage_name}':")
-      if stamp.instructions:
-        shown_instr = _format_indented_instruction(
-            runner, stamp.instructions, payload_dict
-        )
-        print(f"  Instructions: {shown_instr}")
-      if json_schema:
-        print(f"  Payload Schema: {json_schema}")
-      if paused_stage is not None and paused_stage.post_condition:
-        shown_pc = runner.redact_text(paused_stage.post_condition, payload_dict)
-        print(f"  Post-condition: {shown_pc}")
-      if stamp.resume_command and not loop_compat_error:
-        shown_resume = state_lib._resume_cmd_with_state_dir(
-            stamp.resume_command, norm_state_dir
-        )
-        print(f"  Resume with: {shown_resume}")
-        print(f"    {engine.resume_note(json_schema)}")
-
-    for stage_name in repairing:
-      stamp = latest[stage_name]
-      print(f"\nQueued for repair at subagent stage '{stage_name}':")
-      if stamp.instructions:
-        shown_instr = _format_indented_instruction(
-            runner, stamp.instructions, payload_dict
-        )
-        print(f"  Repair Feedback: {shown_instr}")
-
-    for stage_name in waiting:
-      stamp = latest[stage_name]
-      if stamp.instructions:
-        shown_instr = _format_indented_instruction(
-            runner, stamp.instructions, payload_dict
-        )
-        print(f"\nWaiting on polling stage '{stage_name}':")
-        print(f"  Instructions: {shown_instr}")
-
-    if running:
-      for stage_name in ordered_stages:
-        if effective[stage_name] == "PENDING":
-          stamp = latest[stage_name]
-          if stamp.instructions:
-            shown_instr = _format_indented_instruction(
-                runner, stamp.instructions, payload_dict
-            )
-            print(f"\nPolling stage '{stage_name}' (in progress):")
-            print(f"  Instructions: {shown_instr}")
+    _print_paused_gates_status(
+        runner,
+        stages_by_name,
+        latest,
+        paused,
+        payload_dict,
+        norm_state_dir=norm_state_dir,
+        loop_compat_error=loop_compat_error,
+    )
+    _print_active_stage_instructions(
+        runner,
+        ordered_stages,
+        effective,
+        latest,
+        repairing,
+        waiting,
+        payload_dict,
+        running=running,
+    )
 
     if (
         not running
@@ -919,7 +958,7 @@ class StatusViewMixin:
         and not failed_subagents
         and not loop_compat_error
     ):
-      env_line = _env_preservation_note(explicit_state_dir=bool(norm_state_dir))
+      env_line = env_preservation_note(explicit_state_dir=bool(norm_state_dir))
       if env_line:
         print(f"\n{env_line}")
 
@@ -948,17 +987,17 @@ class StatusViewMixin:
         and not dispatched
         and not failed_subagents
     ):
-      footer_env_note = _env_preservation_note(
+      footer_env_note = env_preservation_note(
           explicit_state_dir=bool(norm_state_dir)
       )
-    resume_hint = _continue_command(
+    resume_hint = state_lib.continue_command(
         runner,
         pm.workflow_id,
         include_lightflow=not passport.lightflow_path,
     )
     json_env_note = ""
     if not running and state != "COMPLETED" and not loop_compat_error:
-      json_env_note = _env_preservation_note(
+      json_env_note = env_preservation_note(
           explicit_state_dir=bool(norm_state_dir),
           include_dispatch_dir=dispatch_mismatch_info is None,
       )
@@ -1001,7 +1040,7 @@ class StatusViewMixin:
       raise state_lib.LightflowRunFailedError(
           loop_compat_error, already_reported=True
       )
-    _raise_for_run_state(
+    state_lib.raise_for_run_state(
         state,
         paused,
         failed,
@@ -1061,8 +1100,8 @@ class StatusViewMixin:
             r.log_id,
             r.lightflow_name or "?",
             r.state,
-            _format_age(r.last_activity),
-            r.error or _manifest_cell(r.lightflow_path),
+            state_lib.format_age(r.last_activity),
+            r.error or state_lib.manifest_cell(r.lightflow_path),
         )
         for r in runs
     ]
@@ -1079,7 +1118,7 @@ class StatusViewMixin:
         f" {'LAST ACTIVITY':<14}  MANIFEST"
     )
     for _, log_id, name, state, age, manifest in rows:
-      icon = _STATE_ICONS.get(state, "•")
+      icon = state_lib.STATE_ICONS.get(state, "•")
       print(
           f"  {log_id:<{id_w}}  {name:<{name_w}}  {icon} {state:<10}  {age:<14}"
           f"  {manifest}"

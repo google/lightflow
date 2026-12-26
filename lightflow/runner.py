@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Sequence
-import contextlib
 import dataclasses
 import difflib
 import functools
@@ -33,7 +32,6 @@ from typing import Any, Optional, Union, get_args, get_origin
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
   from . import __version__ as _VERSION
-  from . import engine
   from . import lib
 except ImportError:
   # Fallback for running this file directly from a source checkout (e.g.
@@ -45,9 +43,11 @@ except ImportError:
     sys.path.insert(0, _OSS_ROOT)
   # Standalone fallback imports when running directly from a source checkout.
   from lightflow import __version__ as _VERSION  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
-  from lightflow import engine  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
   from lightflow import lib  # pyrefly: ignore[missing-import]  # OSS standalone checkout import
 # pylint: enable=g-import-not-at-top,g-bad-import-order
+
+# Backwards-compat re-export for callers accessing `runner.engine`.
+engine = lib.engine
 
 
 def _parse_arg(val: Any) -> Any:
@@ -259,20 +259,6 @@ def _render_command_help(cmd_name: str, target: Any) -> str:
   return f"{usage}\n\n{doc}".strip()
 
 
-def _is_bool_param(param: Optional[inspect.Parameter]) -> bool:
-  """Returns True when `param` is a boolean flag parameter."""
-  if param is None:
-    return False
-  if isinstance(param.default, bool):
-    return True
-  ann = getattr(param, "annotation", inspect.Parameter.empty)
-  if ann is bool:
-    return True
-  if isinstance(ann, str):
-    return ann.strip() == "bool"
-  return False
-
-
 def _is_known_flag_token(
     tok: str, param_map: dict[str, inspect.Parameter]
 ) -> bool:
@@ -359,7 +345,7 @@ def _dispatch_argv(wrapper: CliWrapper, argv: list[str]) -> None:
         param = param_map.get(norm_k)
         has_next = i + 1 < len(argv)
         next_tok = argv[i + 1] if has_next else ""
-        if _is_bool_param(param):
+        if lib.state_lib.is_bool_param(param):
           if has_next and next_tok.lower() in ("true", "false"):
             kw_args[norm_k] = next_tok
             i += 1
@@ -392,17 +378,6 @@ def _dispatch_argv(wrapper: CliWrapper, argv: list[str]) -> None:
     else:
       pos_args.append(tok)
     i += 1
-
-  if "payload_file" in kw_args:
-    pf = kw_args.pop("payload_file")
-    if not isinstance(pf, str) or not pf.strip():
-      raise ValueError("--payload_file requires a file path.")
-    if "payload" in kw_args:
-      raise ValueError("Cannot specify both --payload and --payload_file.")
-    cleaned_pf = pf.strip()
-    kw_args["payload"] = (
-        cleaned_pf if cleaned_pf.startswith("@") else f"@{cleaned_pf}"
-    )
 
   if pos_args and ("lightflow" in kw_args or "workflow" in kw_args):
     raise ValueError(
@@ -441,8 +416,7 @@ def _dispatch_argv(wrapper: CliWrapper, argv: list[str]) -> None:
 
 def run_cli(argv: Optional[Sequence[str]] = None) -> None:
   """Runs the Lightflow CLI."""
-  lib.state_lib._ensure_utf8_stdio(include_strict_utf8=True)  # pylint: disable=protected-access
-  interrupted = False
+  lib.state_lib.ensure_utf8_stdio(include_strict_utf8=True)
   cli_argv = list(sys.argv[1:] if argv is None else argv)
   try:
     no_json_argv, json_mode = lib.state_lib.extract_json_flag(cli_argv)
@@ -453,148 +427,23 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> None:
   command = lib.state_lib.extract_cli_command(no_json_argv)
   cli = lib.LightflowRunnerCLI()
 
-  exit_code = 0
-  should_exit = False
-  default_state = "OK"
-  err_text: Optional[str] = None
-  default_env_note = ""
-  sigint_msg = (
-      "Lightflow interrupted (SIGINT). Saved state is preserved; run 'status'"
-      " or 'resume' to continue."
-  )
-  stdout_ctx = (
-      lib.state_lib.redirect_stdout_to_stderr()
-      if json_mode
-      else contextlib.nullcontext()
-  )
-  with stdout_ctx:
-    try:
-      if json_mode:
-        if no_json_argv and no_json_argv[0] in ("-V", "--version", "version"):
-          cli._last_json_result = {"state": "OK", "version": _VERSION}  # pylint: disable=protected-access
-        elif not command:
-          raise ValueError("Missing subcommand.")
-        else:
-          _dispatch_argv(
-              CliWrapper(cli, suppress_return_print=True), no_json_argv
-          )
-      else:
-        _dispatch_argv(CliWrapper(cli), no_json_argv)
-    except SystemExit as e:
-      if not json_mode:
-        raise
-      raw_code = e.code
-      if raw_code in (None, 0):
-        exit_code = 0
-        should_exit = True
-        default_state = "OK"
-      else:
-        exit_code = raw_code if isinstance(raw_code, int) else lib.EXIT_FAILED
-        should_exit = True
-        default_state = "ERROR"
-        if isinstance(raw_code, str) and raw_code.strip():
-          err_text = str(raw_code)
-        else:
-          err_text = f"CLI exited with code {exit_code}."
-    except (
-        engine.OperatorActionSuspended,
-        lib.LightflowAlreadyPausedError,
-    ) as e:
-      if not json_mode or str(e).strip():
-        print(f"\n{e}")
-      exit_code = lib.EXIT_SUSPENDED
-      should_exit = True
-      default_state = "PAUSED"
-    except (
-        engine.SubagentDispatchSuspended,
-        lib.LightflowSubagentDispatchedError,
-    ) as e:
-      if not json_mode and not getattr(e, "already_reported", False):
-        print(f"\n{e}")
-      exit_code = lib.EXIT_DISPATCHED
-      should_exit = True
-      default_state = "DISPATCHED"
-    except lib.LightflowAlreadyCompletedError as e:
-      if not json_mode:
-        print(f"\n{e}")
-      exit_code = 0
-      should_exit = True
-      default_state = "COMPLETED"
-    except lib.LightflowWaitingError as e:
-      if not json_mode and not e.already_reported:
-        print(f"\n{e}")
-        if getattr(e, "env_note", ""):
-          print(e.env_note)
-      exit_code = lib.EXIT_WAITING
-      should_exit = True
-      default_state = "WAITING"
-      default_env_note = getattr(e, "env_note", "") or ""
-    except lib.LightflowRunFailedError as e:
-      if not json_mode and not e.already_reported:
-        print(f"\n{e}")
-        if getattr(e, "env_note", ""):
-          print(e.env_note)
-      exit_code = lib.EXIT_FAILED
-      should_exit = True
-      default_state = "FAILED"
-      err_text = str(e)
-      default_env_note = getattr(e, "env_note", "") or ""
-    except lib.LightflowStateNotFoundError as e:
-      if not json_mode:
-        print(f"\n{e}")
-      exit_code = lib.EXIT_NO_STATE
-      should_exit = True
-      default_state = "NOT_FOUND"
-      err_text = str(e)
-    except lib.LightflowRunningError as e:
-      if not json_mode:
-        print(f"\n{e}")
-      exit_code = lib.EXIT_RUNNING
-      should_exit = True
-      default_state = "RUNNING"
-      if not cli._last_json_result:  # pylint: disable=protected-access
-        err_text = str(e)
-    except KeyboardInterrupt:
-      interrupted = True
-      exit_code = 130
-      should_exit = True
-      default_state = "INTERRUPTED"
-      err_text = sigint_msg
-      if not json_mode:
-        print(f"\n⚠️ {sigint_msg}", file=sys.stderr)
-    except Exception as e:  # pylint: disable=broad-except
-      if not json_mode:
-        print(f"Error: {e}", file=sys.stderr)
-      exit_code = lib.EXIT_FAILED
-      should_exit = True
-      default_state = "ERROR"
-      err_text = str(e)
-    finally:
-      if not interrupted:
-        try:
-          engine.wait_for_notifications(timeout=3.0)
-        except KeyboardInterrupt:
-          if not json_mode:
-            raise
-          interrupted = True
-          exit_code = 130
-          should_exit = True
-          default_state = "INTERRUPTED"
-          err_text = sigint_msg
-
-  if json_mode:
-    envelope = lib.state_lib.finalize_json_envelope(
-        cli._last_json_result,  # pylint: disable=protected-access
-        command=command,
-        exit_code=exit_code,
-        default_state=default_state,
-        error=err_text,
-        default_env_note=default_env_note,
+  def _invoke() -> None:
+    if (
+        json_mode
+        and no_json_argv
+        and no_json_argv[0] in ("-V", "--version", "version")
+    ):
+      cli.last_json_result = {"state": "OK", "version": _VERSION}
+      return
+    if json_mode and not command:
+      raise ValueError("Missing subcommand.")
+    _dispatch_argv(
+        CliWrapper(cli, suppress_return_print=json_mode), no_json_argv
     )
-    sys.stdout.write(lib.state_lib.dumps_json_envelope(envelope) + "\n")
-    sys.stdout.flush()
-  if should_exit:
-    sys.exit(exit_code)
+
+  lib.state_lib.run_cli_harness(
+      cli, _invoke, command=command, json_mode=json_mode
+  )
 
 
 if __name__ == "__main__":

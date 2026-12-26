@@ -20,14 +20,16 @@ from collections.abc import Callable
 import json
 import os
 import sys
-from typing import Any, Optional
+from typing import Any, NoReturn, Optional
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
   from . import dispatch_handoff as dispatch_handoff_lib
   from . import dry_run as dry_run_lib
   from . import engine
+  from . import replay as replay_lib
   from . import resume_handlers as resume_handlers_lib
+  from . import rewind as rewind_lib
   from . import schema
   from . import state as state_lib
   from . import status_view as status_view_lib
@@ -37,15 +39,15 @@ except ImportError:
   from lightflow import dispatch_handoff as dispatch_handoff_lib  # pyrefly: ignore[missing-import]
   from lightflow import dry_run as dry_run_lib  # pyrefly: ignore[missing-import]
   from lightflow import engine  # pyrefly: ignore[missing-import]
+  from lightflow import replay as replay_lib  # pyrefly: ignore[missing-import]
   from lightflow import resume_handlers as resume_handlers_lib  # pyrefly: ignore[missing-import]
+  from lightflow import rewind as rewind_lib  # pyrefly: ignore[missing-import]
   from lightflow import schema  # pyrefly: ignore[missing-import]
   from lightflow import state as state_lib  # pyrefly: ignore[missing-import]
   from lightflow import status_view as status_view_lib  # pyrefly: ignore[missing-import]
   from lightflow import subagent_dispatch  # pyrefly: ignore[missing-import]
   from lightflow import visualizer  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
-
-# pylint: disable=protected-access
 
 # Re-export state and dry-run symbols for backwards compatibility.
 StateCorruptedError = state_lib.StateCorruptedError
@@ -62,49 +64,34 @@ EXIT_NO_STATE = state_lib.EXIT_NO_STATE
 EXIT_RUNNING = state_lib.EXIT_RUNNING
 EXIT_WAITING = state_lib.EXIT_WAITING
 EXIT_DISPATCHED = state_lib.EXIT_DISPATCHED
-_current_operator = state_lib._current_operator
 PassportManager = state_lib.PassportManager
 resolve_lightflow_path = state_lib.resolve_lightflow_path
-_parse_bounded_int_flag = state_lib._parse_bounded_int_flag
-_ROLLBACK_FAILED_RE = state_lib._ROLLBACK_FAILED_RE
-_LAST_PROGRESS_RE = state_lib._LAST_PROGRESS_RE
 effective_status_name = state_lib.effective_status_name
 run_state = state_lib.run_state
-_is_execution_pending_stamp = state_lib._is_execution_pending_stamp
-_interrupted_stages = state_lib._interrupted_stages
-_runnable_pending_stages = state_lib._runnable_pending_stages
-_missing_top_level_keys_from_failures = (
-    state_lib._missing_top_level_keys_from_failures
-)
-_continue_command = state_lib._continue_command
-_parse_payload_arg = state_lib._parse_payload_arg
-_resolve_payload_input = state_lib._resolve_payload_input
 RunSummary = state_lib.RunSummary
 default_state_root = state_lib.default_state_root
 normalize_state_dir = state_lib.normalize_state_dir
 validate_log_id_with_state_dir = state_lib.validate_log_id_with_state_dir
 collect_runs = state_lib.collect_runs
-_require_manifest = state_lib._require_manifest
-_manifest_for_run = state_lib._manifest_for_run
-_check_same_lightflow = state_lib._check_same_lightflow
-_describe_discarded_state = state_lib._describe_discarded_state
-_collect_cascaded_dependents = state_lib._collect_cascaded_dependents
 generate_status_mermaid = dry_run_lib.generate_status_mermaid
-_concurrency_note = status_view_lib._concurrency_note
-_record_program_digests = status_view_lib._record_program_digests
-_audit_program_drift = status_view_lib._audit_program_drift
-_print_declared_effects_banner = status_view_lib._print_declared_effects_banner
-_env_preservation_note = status_view_lib._env_preservation_note
-_print_failed_subagents_status = status_view_lib._print_failed_subagents_status
 StatusViewMixin = status_view_lib.StatusViewMixin
 DispatchHandoffMixin = dispatch_handoff_lib.DispatchHandoffMixin
 ResumeHandlersMixin = resume_handlers_lib.ResumeHandlersMixin
+ReplayMixin = replay_lib.ReplayMixin
+RewindMixin = rewind_lib.RewindMixin
+
+# Backwards-compatibility aliases for external callers and tests.
+_collect_cascaded_dependents = state_lib.collect_cascaded_dependents
+_interrupted_stages = state_lib.interrupted_stages
+_is_execution_pending_stamp = state_lib.is_execution_pending_stamp
 
 
 class LightflowRunnerCLI(
     status_view_lib.StatusViewMixin,
     resume_handlers_lib.ResumeHandlersMixin,
     dispatch_handoff_lib.DispatchHandoffMixin,
+    rewind_lib.RewindMixin,
+    replay_lib.ReplayMixin,
 ):
   """CLI interface for executing, inspecting, and resuming Lightflow DAGs.
 
@@ -143,6 +130,19 @@ class LightflowRunnerCLI(
       exhausted repairs). On a rejected gate, an explicit --resolution re-opens
       it and applies the decision in one call. --lightflow is only needed if
       the manifest moved (the new path is then recorded for later commands).
+    - rewind --log_id=<id> --from_stage=<stage> [--lightflow=<path>]
+      [--comment=<msg>] [--operator=<user>] [--state_dir=<dir>]:
+      Rewinds `--from_stage` (or an entire `repeat_until` loop) and all
+      downstream dependents to `PENDING` (`REARMED`), clearing their outputs
+      and stale `protected_path_snapshots` while preserving completed upstream
+      stages. Follow with `resume --log_id=<id>`. Exit 0.
+    - replay --log_id=<id> --stage=<stage> [--lightflow=<path>]
+      [--payload='{...}' | --payload=@file.json | --payload_file=<file.json>]
+      [--state_dir=<dir>]:
+      Read-only single-stage sandbox against cached upstream Passport outputs
+      without mutating `passport.json` or dispatch files. Runs a `python_action`
+      or single `polling_policy` probe tick, or renders a `subagent_action` or
+      `operator_action` preview (refuses `repeat_until` collectors). Exit 0.
     - dry_run --lightflow=<path> [--payload='{...}'] [--state_dir=<dir>]
       [--max_concurrency=<1..64>]:
       Validates the DAG, expressions, schemas, and output-isolation rules
@@ -184,6 +184,15 @@ class LightflowRunnerCLI(
     self._subagent_executor = subagent_executor
     self._last_json_result: Optional[dict[str, Any]] = None
 
+  @property
+  def last_json_result(self) -> Optional[dict[str, Any]]:
+    """Last structured `--json` payload captured by this CLI runner."""
+    return self._last_json_result
+
+  @last_json_result.setter
+  def last_json_result(self, value: Optional[dict[str, Any]]) -> None:
+    self._last_json_result = value
+
   def _record_passport_json_result(
       self,
       runner: engine.LightflowEngine,
@@ -201,7 +210,7 @@ class LightflowRunnerCLI(
     latest = engine.latest_stamps_by_stage(passport.stamps)
     part = state_lib.partition_stages_by_status(ordered_stages, latest)
     effective = part.effective
-    stages_by_name = {s.name: s for s in runner.workflow.stages}
+    stages_by_name = {s.name: s for s in runner.lightflow.stages}
     payload_dict = engine.payload_to_dict(passport.payload)
     cli_sd = getattr(runner, "cli_state_dir", None)
     dispatched = part.dispatched
@@ -223,7 +232,7 @@ class LightflowRunnerCLI(
     if resume_command is not None:
       rcmd = resume_command
     elif state != "COMPLETED":
-      rcmd = _continue_command(
+      rcmd = state_lib.continue_command(
           runner,
           pm.workflow_id,
           include_lightflow=not passport.lightflow_path,
@@ -233,11 +242,13 @@ class LightflowRunnerCLI(
     if env_note:
       eff_env_note = env_note
     elif state != "COMPLETED":
-      eff_env_note = _env_preservation_note(explicit_state_dir=bool(cli_sd))
+      eff_env_note = status_view_lib.env_preservation_note(
+          explicit_state_dir=bool(cli_sd)
+      )
     else:
       eff_env_note = ""
     self._last_json_result = state_lib.build_run_json_result(
-        lightflow_name=runner.workflow.name,
+        lightflow_name=runner.lightflow.name,
         log_id=pm.workflow_id,
         passport_path=pm.passport_file,
         state=state,
@@ -246,8 +257,8 @@ class LightflowRunnerCLI(
         latest=latest,
         stages_by_name=stages_by_name,
         payload_dict=payload_dict,
-        secret_keys=runner.workflow.secret_keys,
-        static_secret_values=runner._static_secret_values,
+        secret_keys=runner.lightflow.secret_keys,
+        static_secret_values=runner.static_secret_values,
         resume_command=rcmd,
         env_note=eff_env_note,
         cli_state_dir=cli_sd,
@@ -291,6 +302,195 @@ class LightflowRunnerCLI(
     if norm_state_dir is not None:
       return PassportManager(log_id, state_root=norm_state_dir)
     return PassportManager(log_id)
+
+  def _prepare_existing_passport_for_start(
+      self,
+      runner: engine.LightflowEngine,
+      ordered_stages: list[str],
+      workflow_proto: schema.Lightflow,
+      workflow_path: str,
+      passport: schema.Passport,
+      pm: PassportManager,
+      initial_payload: dict[str, Any],
+      mc_note: str,
+  ) -> bool:
+    """Validates, ingests receipts, re-arms failures, and merges payload."""
+    state_lib.check_same_lightflow(
+        passport, workflow_proto.name, pm.workflow_id
+    )
+    engine.check_loop_manifest_compatibility(runner.loop_metadata, passport)
+    if not passport.lightflow_name or not passport.lightflow_path:
+      # Backfill for runs started before the manifest was recorded.
+      passport.lightflow_name = workflow_proto.name
+      passport.lightflow_path = os.path.abspath(workflow_path)
+      pm.save_passport(passport)
+
+    announced_start = False
+
+    def _announce_start() -> None:
+      nonlocal announced_start
+      if not announced_start:
+        print(
+            f"Resuming execution of lightflow '{workflow_proto.name}'"
+            f"{mc_note}..."
+        )
+        print(f"Passport: {pm.passport_file}")
+        announced_start = True
+
+    program_audited = False
+
+    def _on_before_start_ingest() -> None:
+      nonlocal program_audited
+      if not program_audited:
+        status_view_lib.audit_program_drift(runner, passport, pm, save=False)
+        program_audited = True
+      _announce_start()
+
+    ingested = self._ingest_subagent_dispatches(
+        runner,
+        ordered_stages,
+        passport,
+        pm,
+        on_before_ingest=_on_before_start_ingest,
+    )
+    latest_stamp_by_stage = engine.latest_stamps_by_stage(passport.stamps)
+    latest_status = {
+        name: stamp.status for name, stamp in latest_stamp_by_stage.items()
+    }
+
+    has_dispatched = any(
+        engine.is_subagent_dispatch_stamp(st)
+        or engine.is_subagent_repair_stamp(st)
+        for st in latest_stamp_by_stage.values()
+    )
+    blocked_by_waiters = state_lib.compute_blocked_by_waiters(
+        runner, latest_stamp_by_stage
+    )
+    # 4a. Check if currently paused at operator action (unless a subagent
+    # dispatch outranks it or subagent receipts were just ingested and may
+    # unblock downstream stages on another branch).
+    if (
+        not has_dispatched
+        and not ingested
+        and not state_lib.runnable_pending_stages(
+            ordered_stages,
+            passport.stamps,
+            blocked_stages=blocked_by_waiters,
+        )
+    ):
+      ordered_set = set(ordered_stages)
+      paused_stages = [
+          stage_name
+          for stage_name in ordered_stages
+          if latest_status.get(stage_name) == schema.StampStatus.PAUSED
+      ] + sorted(
+          stage_name
+          for stage_name, status in latest_status.items()
+          if status == schema.StampStatus.PAUSED
+          and stage_name not in ordered_set
+      )
+      if paused_stages:
+        self._record_passport_json_result(
+            runner, ordered_stages, passport, pm, state="PAUSED"
+        )
+        if len(paused_stages) == 1:
+          raise LightflowAlreadyPausedError(
+              "Lightflow is paused at operator action"
+              f" '{paused_stages[0]}'. Please run 'resume'."
+          )
+        raise LightflowAlreadyPausedError(
+            "Lightflow is paused at operator actions"
+            f" {', '.join(paused_stages)}. Please run 'resume'."
+        )
+
+    # 4b. Check if fully completed (skip if this call just ingested final
+    # agent results so the normal completion banner & notification fire).
+    if (
+        not ingested
+        and ordered_stages
+        and all(
+            latest_status.get(stage)
+            in (
+                schema.StampStatus.COMPLETED,
+                schema.StampStatus.SKIPPED,
+            )
+            for stage in ordered_stages
+        )
+    ):
+      self._record_passport_json_result(
+          runner,
+          ordered_stages,
+          passport,
+          pm,
+          state="COMPLETED",
+          resume_command="",
+      )
+      raise LightflowAlreadyCompletedError(
+          "Lightflow has already completed successfully. Use --force to"
+          " restart."
+      )
+
+    audit_dirty = False
+    if not program_audited:
+      audit_dirty = status_view_lib.audit_program_drift(
+          runner, passport, pm, save=False
+      )
+
+    # 4c. Re-arm anything that failed (clearing stale outputs before
+    # merging caller `--payload` overrides), but never immediately re-arm
+    # an agent stage whose FAILED receipt was just ingested in this call.
+    rearmed = self._rearm_failed_stages(
+        runner,
+        ordered_stages,
+        passport,
+        operator=state_lib.current_operator(),
+        skip_stages=set(ingested),
+    )
+    payload_updated = False
+    if initial_payload:
+      state_lib.merge_payload_with_secret_scrub(
+          runner, passport, initial_payload
+      )
+      payload_updated = True
+    if audit_dirty or rearmed or payload_updated:
+      pm.save_passport(passport)
+    return announced_start
+
+  def _initialize_fresh_passport(
+      self,
+      runner: engine.LightflowEngine,
+      ordered_stages: list[str],
+      workflow_proto: schema.Lightflow,
+      workflow_path: str,
+      pm: PassportManager,
+      initial_payload: dict[str, Any],
+      mc_note: str,
+  ) -> schema.Passport:
+    """Creates, persists, and announces a brand-new run Passport."""
+    passport = schema.Passport()
+    passport.lightflow_name = workflow_proto.name
+    passport.lightflow_path = os.path.abspath(workflow_path)
+    if "operator" not in initial_payload:
+      initial_payload["operator"] = state_lib.current_operator()
+
+    engine.set_payload(passport.payload, initial_payload)
+    status_view_lib.record_program_digests(runner, passport)
+    pm.save_passport(passport)
+    print(
+        f"Starting execution of lightflow '{workflow_proto.name}'{mc_note}..."
+    )
+    print(f"Passport: {pm.passport_file}")
+    status_view_lib.print_declared_effects_banner(
+        runner,
+        ordered_stages,
+        redact_fn=lambda text: engine.redact_text_multi(
+            text,
+            (initial_payload,),
+            workflow_proto.secret_keys,
+            extra_secret_values=runner.static_secret_values,
+        ),
+    )
+    return passport
 
   def start(
       self,
@@ -349,11 +549,11 @@ class LightflowRunnerCLI(
       ValueError: Bad arguments, a payload that uses a reserved key, or a
         manifest whose name differs from the run's recorded lightflow.
     """
-    effective_payload = _resolve_payload_input(payload, payload_file)
-    poll_wait_cap = _parse_bounded_int_flag(
+    effective_payload = state_lib.resolve_payload_input(payload, payload_file)
+    poll_wait_cap = state_lib.parse_bounded_int_flag(
         "--max_poll_wait_seconds", max_poll_wait_seconds, min_value=0
     )
-    concurrency_override = _parse_bounded_int_flag(
+    concurrency_override = state_lib.parse_bounded_int_flag(
         "--max_concurrency",
         max_concurrency,
         min_value=1,
@@ -372,7 +572,7 @@ class LightflowRunnerCLI(
     resolved_lightflow = lightflow or workflow
     if not resolved_lightflow:
       raise ValueError("Missing required '--lightflow' manifest path.")
-    workflow_path = _require_manifest(
+    workflow_path = state_lib.require_manifest(
         resolved_lightflow, engine.resolve_lightflow_path
     )
     # Parse and compile the manifest before taking the lock so a bad path or
@@ -391,11 +591,13 @@ class LightflowRunnerCLI(
       ordered_stages = runner.compile()
     except Exception as e:
       raise engine.EngineError(f"Compilation Error: {e}") from e
-    mc_note = _concurrency_note(workflow_proto, concurrency_override)
+    mc_note = status_view_lib.concurrency_note(
+        workflow_proto, concurrency_override
+    )
 
     # Validate the payload before taking the lock, so a rejected payload
     # cannot leave an orphan lock file either.
-    initial_payload = _parse_payload_arg(
+    initial_payload = state_lib.parse_payload_arg(
         effective_payload, context_label="--payload", allow_outputs=False
     )
 
@@ -404,7 +606,7 @@ class LightflowRunnerCLI(
       if force:
         previous = pm.load_passport()
         if previous is not None:
-          print(_describe_discarded_state(pm.workflow_id, previous))
+          print(state_lib.describe_discarded_state(pm.workflow_id, previous))
         recorded_dispatch_root = subagent_dispatch.read_recorded_dispatch_root(
             pm.resolved_path
         )
@@ -415,171 +617,18 @@ class LightflowRunnerCLI(
 
       # 4. Check for existing runs
       passport = pm.load_passport()
-      announced_start = False
       if passport:
-        _check_same_lightflow(passport, workflow_proto.name, pm.workflow_id)
-        engine.check_loop_manifest_compatibility(runner.loop_metadata, passport)
-        if not passport.lightflow_name or not passport.lightflow_path:
-          # Backfill for runs started before the manifest was recorded.
-          passport.lightflow_name = workflow_proto.name
-          passport.lightflow_path = os.path.abspath(workflow_path)
-          pm.save_passport(passport)
-
-        def _announce_start() -> None:
-          nonlocal announced_start
-          if not announced_start:
-            print(
-                f"Resuming execution of lightflow '{workflow_proto.name}'"
-                f"{mc_note}..."
-            )
-            print(f"Passport: {pm.passport_file}")
-            announced_start = True
-
-        existing_passport = passport
-        program_audited = False
-
-        def _on_before_start_ingest() -> None:
-          nonlocal program_audited
-          if not program_audited:
-            _audit_program_drift(runner, existing_passport, pm, save=False)
-            program_audited = True
-          _announce_start()
-
-        ingested = self._ingest_subagent_dispatches(
+        announced_start = self._prepare_existing_passport_for_start(
             runner,
             ordered_stages,
+            workflow_proto,
+            workflow_path,
             passport,
             pm,
-            on_before_ingest=_on_before_start_ingest,
+            initial_payload,
+            mc_note,
         )
-        latest_stamp_by_stage = engine.latest_stamps_by_stage(passport.stamps)
-        latest_status = {
-            name: stamp.status for name, stamp in latest_stamp_by_stage.items()
-        }
-
-        has_dispatched = any(
-            engine.is_subagent_dispatch_stamp(st)
-            or engine.is_subagent_repair_stamp(st)
-            for st in latest_stamp_by_stage.values()
-        )
-        blocked_by_waiters = state_lib.compute_blocked_by_waiters(
-            runner, latest_stamp_by_stage
-        )
-        # 4a. Check if currently paused at operator action (unless a subagent
-        # dispatch outranks it or subagent receipts were just ingested and may
-        # unblock downstream stages on another branch).
-        if (
-            not has_dispatched
-            and not ingested
-            and not _runnable_pending_stages(
-                ordered_stages,
-                passport.stamps,
-                blocked_stages=blocked_by_waiters,
-            )
-        ):
-          ordered_set = set(ordered_stages)
-          paused_stages = [
-              stage_name
-              for stage_name in ordered_stages
-              if latest_status.get(stage_name) == schema.StampStatus.PAUSED
-          ] + sorted(
-              stage_name
-              for stage_name, status in latest_status.items()
-              if status == schema.StampStatus.PAUSED
-              and stage_name not in ordered_set
-          )
-          if paused_stages:
-            self._record_passport_json_result(
-                runner, ordered_stages, passport, pm, state="PAUSED"
-            )
-            if len(paused_stages) == 1:
-              raise LightflowAlreadyPausedError(
-                  "Lightflow is paused at operator action"
-                  f" '{paused_stages[0]}'. Please run 'resume'."
-              )
-            raise LightflowAlreadyPausedError(
-                "Lightflow is paused at operator actions"
-                f" {', '.join(paused_stages)}. Please run 'resume'."
-            )
-
-        # 4b. Check if fully completed (skip if this call just ingested final
-        # agent results so the normal completion banner & notification fire).
-        if (
-            not ingested
-            and ordered_stages
-            and all(
-                latest_status.get(stage)
-                in (
-                    schema.StampStatus.COMPLETED,
-                    schema.StampStatus.SKIPPED,
-                )
-                for stage in ordered_stages
-            )
-        ):
-          self._record_passport_json_result(
-              runner,
-              ordered_stages,
-              passport,
-              pm,
-              state="COMPLETED",
-              resume_command="",
-          )
-          raise LightflowAlreadyCompletedError(
-              "Lightflow has already completed successfully. Use --force to"
-              " restart."
-          )
-
-        audit_dirty = False
-        if not program_audited:
-          audit_dirty = _audit_program_drift(runner, passport, pm, save=False)
-
-        # 4c. Re-arm anything that failed (clearing stale outputs before
-        # merging caller `--payload` overrides), but never immediately re-arm
-        # an agent stage whose FAILED receipt was just ingested in this call.
-        rearmed = self._rearm_failed_stages(
-            runner,
-            ordered_stages,
-            passport,
-            operator=_current_operator(),
-            skip_stages=set(ingested),
-        )
-        payload_updated = False
-        if initial_payload:
-          state_lib.merge_payload_with_secret_scrub(
-              runner, passport, initial_payload
-          )
-          payload_updated = True
-        if audit_dirty or rearmed or payload_updated:
-          pm.save_passport(passport)
-
-      # 5. Initialize the passport state with start payload if not resuming
-      if not passport:
-        passport = schema.Passport()
-        passport.lightflow_name = workflow_proto.name
-        passport.lightflow_path = os.path.abspath(workflow_path)
-        if "operator" not in initial_payload:
-          initial_payload["operator"] = _current_operator()
-
-        engine.set_payload(passport.payload, initial_payload)
-        _record_program_digests(runner, passport)
-        pm.save_passport(passport)
-        print(
-            f"Starting execution of lightflow '{workflow_proto.name}'"
-            f"{mc_note}..."
-        )
-        print(f"Passport: {pm.passport_file}")
-        _print_declared_effects_banner(
-            runner,
-            ordered_stages,
-            redact_fn=lambda text: engine.redact_text_multi(
-                text,
-                (initial_payload,),
-                workflow_proto.secret_keys,
-                extra_secret_values=runner._static_secret_values,
-            ),
-        )
-      else:
-        for interrupted_name in _interrupted_stages(
+        for interrupted_name in state_lib.interrupted_stages(
             ordered_stages, passport.stamps
         ):
           print(
@@ -592,6 +641,17 @@ class LightflowRunnerCLI(
               f"{mc_note}..."
           )
           print(f"Passport: {pm.passport_file}")
+      else:
+        # 5. Initialize the passport state with start payload if not resuming
+        passport = self._initialize_fresh_passport(
+            runner,
+            ordered_stages,
+            workflow_proto,
+            workflow_path,
+            pm,
+            initial_payload,
+            mc_note,
+        )
       self._execute_engine_loop(
           runner,
           ordered_stages,
@@ -724,7 +784,7 @@ class LightflowRunnerCLI(
       pm = self._make_passport_manager(log_id, state_dir=norm_state_dir)
       passport_proto, _ = pm.read_snapshot()
       if passport_proto is not None:
-        workflow_path = _manifest_for_run(
+        workflow_path = state_lib.manifest_for_run(
             resolved_lightflow,
             passport_proto,
             log_id,
@@ -736,7 +796,7 @@ class LightflowRunnerCLI(
         )
         raise err
       else:
-        workflow_path = _require_manifest(
+        workflow_path = state_lib.require_manifest(
             resolved_lightflow, engine.resolve_lightflow_path
         )
     else:
@@ -744,13 +804,17 @@ class LightflowRunnerCLI(
         PassportManager("state_dir_probe", state_root=norm_state_dir)
       if not resolved_lightflow:
         raise ValueError("Missing required '--lightflow' manifest path.")
-      workflow_path = _require_manifest(
+      workflow_path = state_lib.require_manifest(
           resolved_lightflow, engine.resolve_lightflow_path
       )
     workflow_proto = engine.load_lightflow(workflow_path)
+    viz_lightflow = workflow_proto
+    viz_loop_metadata: Optional[engine.LoopMetadata] = None
     loop_compat_warning: Optional[str] = None
     if passport_proto is not None:
-      _check_same_lightflow(passport_proto, workflow_proto.name, log_id or "")
+      state_lib.check_same_lightflow(
+          passport_proto, workflow_proto.name, log_id or ""
+      )
       viz_runner = engine.LightflowEngine(
           workflow_proto,
           lightflow_path=workflow_path,
@@ -761,6 +825,8 @@ class LightflowRunnerCLI(
       except Exception:  # pylint: disable=broad-exception-caught
         pass
       else:
+        viz_lightflow = viz_runner.lightflow
+        viz_loop_metadata = viz_runner.loop_metadata
         try:
           engine.check_loop_manifest_compatibility(
               viz_runner.loop_metadata, passport_proto
@@ -770,10 +836,11 @@ class LightflowRunnerCLI(
           engine.safe_print(f"⚠️ {loop_compat_warning}", file=sys.stderr)
 
     html_content = visualizer.generate_visualizer_html(
-        lightflow=workflow_proto,
+        lightflow=viz_lightflow,
         passport=passport_proto,
         title=title,
         standalone=True,
+        loop_metadata=viz_loop_metadata,
     )
 
     resolved_output = output or out
@@ -806,6 +873,381 @@ class LightflowRunnerCLI(
       result_doc["warning"] = loop_compat_warning
     self._last_json_result = result_doc
     return html_content
+
+  def _handle_paused_outcome(
+      self,
+      runner: engine.LightflowEngine,
+      ordered_stages: list[str],
+      passport: schema.Passport,
+      pm: PassportManager,
+      latest_stamp_by_stage: dict[str, schema.Stamp],
+      payload_dict: dict[str, Any],
+      *,
+      paused: list[str],
+      yielded: list[str],
+  ) -> NoReturn:
+    """Formats paused gate briefings, records JSON, and raises exit 2."""
+    if status_view_lib.record_program_digests(runner, passport):
+      pm.save_passport(passport)
+    cli_sd = getattr(runner, "cli_state_dir", None)
+    briefing = "\n\n".join(
+        runner.gate_briefing(
+            n,
+            runner.redact_text(
+                latest_stamp_by_stage[n].instructions, payload_dict
+            ),
+            state_lib.resume_cmd_with_state_dir(
+                latest_stamp_by_stage[n].resume_command, cli_sd
+            ),
+            payload_dict=payload_dict,
+        )
+        for n in paused
+    )
+    if yielded:
+      briefing += (
+          "\n\n⏳ Also waiting on external condition(s):"
+          f" {', '.join(yielded)} (re-polled on resume)."
+      )
+    env_line = status_view_lib.env_preservation_note(
+        explicit_state_dir=bool(getattr(runner, "cli_state_dir", None))
+    )
+    env_suffix = f"\n\n{env_line}" if env_line else ""
+    self._record_passport_json_result(
+        runner,
+        ordered_stages,
+        passport,
+        pm,
+        state="PAUSED",
+        env_note=env_line,
+    )
+    raise engine.OperatorActionSuspended(
+        briefing + engine.GATE_FOOTER + env_suffix
+    )
+
+  def _handle_waiting_outcome(
+      self,
+      runner: engine.LightflowEngine,
+      ordered_stages: list[str],
+      passport: schema.Passport,
+      pm: PassportManager,
+      latest_stamp_by_stage: dict[str, schema.Stamp],
+      payload_dict: dict[str, Any],
+      *,
+      yielded: list[str],
+      resume_cmd: str,
+      env_line: str,
+  ) -> NoReturn:
+    """Reports polling yields, records JSON, and raises exit 5."""
+    if status_view_lib.record_program_digests(runner, passport):
+      pm.save_passport(passport)
+    name = yielded[0]
+    if len(yielded) > 1:
+      names_str = ", ".join(f"'{n}'" for n in yielded)
+      headline = (
+          f"⏳ Lightflow is waiting: polling stages {names_str} yielded"
+          " before their conditions were met."
+      )
+    else:
+      first_stamp = latest_stamp_by_stage.get(name)
+      first_msg = (first_stamp.message or "") if first_stamp else ""
+      m = state_lib.LAST_PROGRESS_RE.search(first_msg)
+      progress = (
+          f" Last progress: {runner.redact_text(m.group(1), payload_dict)}."
+          if m
+          else ""
+      )
+      headline = (
+          f"⏳ Lightflow is waiting: polling stage '{name}' yielded before"
+          f" its condition was met.{progress}"
+      )
+    self._send_status_notification(runner, passport, headline)
+    print(f"\n{headline}")
+    for y_name in yielded:
+      y_stamp = latest_stamp_by_stage.get(y_name)
+      if len(yielded) > 1:
+        y_msg = (y_stamp.message or "") if y_stamp else ""
+        ym = state_lib.LAST_PROGRESS_RE.search(y_msg)
+        if ym:
+          print(
+              f"Last progress ({y_name}):"
+              f" {runner.redact_text(ym.group(1), payload_dict)}"
+          )
+      if y_stamp and y_stamp.instructions:
+        label = (
+            f"Instructions ({y_name}): "
+            if len(yielded) > 1
+            else "Instructions: "
+        )
+        print(
+            f"{label}{runner.redact_text(y_stamp.instructions, payload_dict)}"
+        )
+    print(
+        "State is preserved. Once the external condition is satisfied,"
+        f" continue with:\n  {resume_cmd}"
+    )
+    if env_line:
+      print(env_line)
+    self._record_passport_json_result(
+        runner,
+        ordered_stages,
+        passport,
+        pm,
+        state="WAITING",
+        resume_command=resume_cmd,
+        env_note=env_line,
+    )
+    raise LightflowWaitingError(headline, already_reported=True)
+
+  def _handle_rejected_outcome(
+      self,
+      runner: engine.LightflowEngine,
+      ordered_stages: list[str],
+      passport: schema.Passport,
+      pm: PassportManager,
+      latest_stamp_by_stage: dict[str, schema.Stamp],
+      payload_dict: dict[str, Any],
+      *,
+      rejected: list[str],
+      yielded: list[str],
+      dispatched: list[str],
+      paused: list[str],
+      bundle: Optional[subagent_dispatch.SubagentDispatchBundle],
+      resume_cmd: str,
+      env_line: str,
+  ) -> NoReturn:
+    """Reports rejected operator gates, records JSON, and raises exit 1."""
+    gate = rejected[0]
+    if len(rejected) > 1:
+      headline = (
+          "🛑 Lightflow stopped: operator gate(s)"
+          f" {', '.join(rejected)} were rejected."
+      )
+    else:
+      gate_stamp = latest_stamp_by_stage.get(gate)
+      gate_msg = (gate_stamp.message or "") if gate_stamp else ""
+      headline = (
+          f"🛑 Lightflow stopped: operator gate '{gate}' was rejected"
+          f" ({engine.summarise(runner.redact_text(gate_msg, payload_dict))})."
+      )
+    self._send_status_notification(runner, passport, headline, is_failed=True)
+    print(f"\n{headline}")
+    if yielded:
+      print(f"⏳ Waiting on external condition: {', '.join(yielded)}")
+    if dispatched and bundle is not None:
+      print(
+          "🤖 Dispatched subagent stage(s) still pending"
+          f" [{bundle.dispatch_id}]: {', '.join(dispatched)}"
+      )
+      print(f"  Dispatch manifest: {bundle.manifest_path}")
+      print(
+          "  (Run 'status' for full handoff, write atomic"
+          " result_<stage>.json, or submit via --stage=<stage>"
+          " --payload=@result.json.)"
+      )
+    if paused:
+      print(f"⏸️ Open gate(s), still awaiting a decision: {', '.join(paused)}")
+    gate_stage = runner.get_stage(gate)
+    placeholder = ""
+    if (
+        gate_stage
+        and gate_stage.HasField("operator_action")
+        and gate_stage.operator_action
+    ):
+      placeholder = engine.payload_placeholder(
+          gate_stage.operator_action.json_schema
+      )
+    payload_suffix = f" {placeholder}" if placeholder else ""
+    print(
+        "Nothing to fix. To re-open the gate and decide again in one"
+        f" call:\n  {resume_cmd} --stage={gate} --resolution=APPROVE"
+        f"{payload_suffix}\n(or just"
+        f" {resume_cmd} --stage={gate} to re-open it and pause there)."
+    )
+    if env_line:
+      print(env_line)
+    self._record_passport_json_result(
+        runner,
+        ordered_stages,
+        passport,
+        pm,
+        state="REJECTED",
+        error=headline,
+        resume_command=resume_cmd,
+        env_note=env_line,
+        bundle=bundle,
+    )
+    raise LightflowRunFailedError(headline, already_reported=True)
+
+  def _handle_incomplete_outcome(
+      self,
+      runner: engine.LightflowEngine,
+      ordered_stages: list[str],
+      passport: schema.Passport,
+      pm: PassportManager,
+      *,
+      blocked: list[str],
+      resume_cmd: str,
+      env_line: str,
+  ) -> NoReturn:
+    """Reports remaining blocked downstream stages and raises exit 1."""
+    headline = (
+        "Lightflow incomplete. Blocked downstream stage(s) (not re-armed):"
+        f" {', '.join(blocked)}"
+    )
+    self._send_status_notification(runner, passport, headline, is_failed=True)
+    print(f"\n{headline}")
+    print(f"⛔ Blocked downstream (not run): {', '.join(blocked)}")
+    print(
+        "\nContinue with the remaining stage(s) (preserves completed"
+        f" stages):\n  {resume_cmd}"
+    )
+    if env_line:
+      print(env_line)
+    self._record_passport_json_result(
+        runner,
+        ordered_stages,
+        passport,
+        pm,
+        state="INCOMPLETE",
+        error=headline,
+        resume_command=resume_cmd,
+        env_note=env_line,
+    )
+    raise LightflowRunFailedError(headline, already_reported=True)
+
+  def _handle_failed_outcome(
+      self,
+      runner: engine.LightflowEngine,
+      ordered_stages: list[str],
+      passport: schema.Passport,
+      pm: PassportManager,
+      latest_stamp_by_stage: dict[str, schema.Stamp],
+      payload_dict: dict[str, Any],
+      *,
+      roots: list[str],
+      rejected: list[str],
+      yielded: list[str],
+      blocked: list[str],
+      dispatched: list[str],
+      paused: list[str],
+      bundle: Optional[subagent_dispatch.SubagentDispatchBundle],
+      resume_cmd: str,
+      env_line: str,
+  ) -> NoReturn:
+    """Reports root failures, collateral, recovery hints, and raises exit 1."""
+    err_msg = (
+        f"Lightflow failed. Root failure(s): {', '.join(roots or rejected)}"
+    )
+    self._send_status_notification(runner, passport, err_msg, is_failed=True)
+    print(f"\n{err_msg}")
+    print("❌ Root failure(s):")
+    for s_name in roots:
+      stamp = latest_stamp_by_stage.get(s_name)
+      raw_msg = (stamp.message or "") if stamp else ""
+      lines = runner.redact_text(raw_msg, payload_dict).splitlines()
+      first = lines[0] if lines else ""
+      rb_outcome = state_lib.rollback_outcome(raw_msg)
+      if rb_outcome == "rolled_back":
+        rolled = " · rolled back"
+      elif rb_outcome == "skipped":
+        rolled = " · rollback SKIPPED"
+      else:
+        rolled = ""
+      print(f"  - {s_name}: {first}{rolled}")
+      rb_fail = state_lib.ROLLBACK_FAILED_RE.search(raw_msg)
+      if rb_fail:
+        rb_summary = engine.summarise(
+            runner.redact_text(rb_fail.group(2), payload_dict)
+        )
+        print(
+            f"    ⚠️ rollback '{rb_fail.group(1)}' ALSO FAILED:"
+            f" {rb_summary} — side effects"
+            " may be partially applied; verify by hand before resuming."
+        )
+    if rejected:
+      print(f"🛑 Rejected gate(s): {', '.join(rejected)}")
+    if yielded:
+      print(f"⏳ Waiting on external condition: {', '.join(yielded)}")
+    if blocked:
+      print(f"⛔ Blocked downstream (not run): {', '.join(blocked)}")
+    if dispatched and bundle is not None:
+      ingest_cmds = ", ".join(f"{resume_cmd} --stage={s}" for s in dispatched)
+      print(
+          "🤖 Dispatched subagent stage(s) still pending"
+          f" [{bundle.dispatch_id}]: {', '.join(dispatched)}"
+      )
+      print(f"  Dispatch manifest: {bundle.manifest_path}")
+      print(
+          "  Ingest receipt(s) without re-running failed stage(s):"
+          f" {ingest_cmds}"
+      )
+      print(
+          "  (Run 'status' for full handoff, write atomic"
+          " result_<stage>.json, or submit via --stage=<stage>"
+          " --payload=@result.json. Bare 'resume' also re-arms failed"
+          " stage(s).)"
+      )
+    if paused:
+      print(f"⏸️ Open gate(s), still awaiting a decision: {', '.join(paused)}")
+    # A failure on an absent *top-level* key is usually a missing --payload
+    # value rather than a code bug: say so, and put the key on the command.
+    missing_seed_keys = state_lib.missing_top_level_keys_from_failures(
+        {k: v.message for k, v in latest_stamp_by_stage.items()},
+        roots,
+    )
+    if missing_seed_keys:
+      seed = json.dumps({k: "<value>" for k in missing_seed_keys})
+      resume_cmd += f" --payload='{seed}'"
+      print(
+          "\n💡 Stage(s) failed on top-level payload key(s)"
+          f" {', '.join(missing_seed_keys)} that were never provided."
+          " Supply them with --payload on resume (or fix the expression)."
+      )
+    failed_subagents = [
+        s_name
+        for s_name in roots
+        if (st_proto := runner.get_stage(s_name)) is not None
+        and st_proto.HasField("subagent_action")
+        and st_proto.subagent_action
+    ]
+    if failed_subagents and not missing_seed_keys:
+      stages_by_name = {s.name: s for s in runner.lightflow.stages}
+      mixed_roots = len(failed_subagents) < len(roots)
+      status_view_lib.print_failed_subagents_status(
+          runner,
+          pm,
+          passport,
+          stages_by_name,
+          failed_subagents,
+          include_env_note=not mixed_roots,
+          latest_stamps=latest_stamp_by_stage,
+      )
+      if mixed_roots:
+        print(
+            "\nResume after fixing the root cause (preserves completed"
+            f" stages):\n  {resume_cmd}"
+        )
+        if env_line:
+          print(env_line)
+    else:
+      print(
+          "\nResume after fixing the root cause (preserves completed"
+          f" stages):\n  {resume_cmd}"
+      )
+      if env_line:
+        print(env_line)
+    self._record_passport_json_result(
+        runner,
+        ordered_stages,
+        passport,
+        pm,
+        state="FAILED",
+        error=err_msg,
+        resume_command=resume_cmd,
+        env_note=env_line,
+        bundle=bundle,
+    )
+    raise LightflowRunFailedError(err_msg, already_reported=True)
 
   def _execute_engine_loop(
       self,
@@ -849,45 +1291,23 @@ class LightflowRunnerCLI(
       self._handle_unexpected_failure(runner, passport, e)
       raise
 
-    # After iterating through all stages, check if there are any failures.
-    latest_stamp_by_stage = engine.latest_stamps_by_stage(passport.stamps)
-    latest_status = {
-        name: stamp.status for name, stamp in latest_stamp_by_stage.items()
-    }
-    failed_stages = [
-        s_name
-        for s_name in ordered_stages
-        if latest_status.get(s_name) == schema.StampStatus.FAILED
-    ]
-
     # Precedence: FAILED/REJECTED (1) > DISPATCHED (6) > PAUSED (2) > WAITING.
-    dispatched = [
-        s
-        for s in ordered_stages
-        if s in latest_stamp_by_stage
-        and engine.is_subagent_dispatch_stamp(latest_stamp_by_stage[s])
-    ]
-    paused = [
-        s
-        for s in ordered_stages
-        if latest_status.get(s) == schema.StampStatus.PAUSED
-    ]
-    kinds = {
-        n: effective_status_name(latest_stamp_by_stage[n])
-        for n in failed_stages
-    }
-    yielded = [n for n in failed_stages if kinds[n] == "WAITING"]
-    rejected = [n for n in failed_stages if kinds[n] == "REJECTED"]
-    blocked = [n for n in failed_stages if kinds[n] == "BLOCKED"]
-    roots = [n for n in failed_stages if kinds[n] == "FAILED"]
+    latest_stamp_by_stage = engine.latest_stamps_by_stage(passport.stamps)
+    part = state_lib.partition_stages_by_status(
+        ordered_stages, latest_stamp_by_stage
+    )
+    dispatched = part.dispatched
+    paused = part.paused
+    yielded = part.waiting
+    rejected = part.rejected
+    roots = part.failed
+    blocked = [s for s in ordered_stages if part.effective[s] == "BLOCKED"]
+    has_failed_stages = bool(yielded or rejected or blocked or roots)
     payload_dict = (
         engine.payload_to_dict(passport.payload)
-        if paused or failed_stages or dispatched
+        if paused or has_failed_stages or dispatched
         else {}
     )
-
-    def _redact(text: str) -> str:
-      return runner.redact_text(text, payload_dict)
 
     materialized: Optional[
         tuple[
@@ -907,28 +1327,18 @@ class LightflowRunnerCLI(
           fail_immediately=not (roots or rejected),
       )
       latest_stamp_by_stage = engine.latest_stamps_by_stage(passport.stamps)
-      latest_status = {
-          name: stamp.status for name, stamp in latest_stamp_by_stage.items()
-      }
-      dispatched = [
-          s
-          for s in ordered_stages
-          if (st := latest_stamp_by_stage.get(s)) is not None
-          and engine.is_subagent_dispatch_stamp(st)
-      ]
-      failed_stages = [
-          s
-          for s in ordered_stages
-          if latest_status.get(s) == schema.StampStatus.FAILED
-      ]
-      kinds = {
-          n: effective_status_name(latest_stamp_by_stage[n])
-          for n in failed_stages
-      }
-      roots = [n for n in failed_stages if kinds[n] == "FAILED"]
+      part = state_lib.partition_stages_by_status(
+          ordered_stages, latest_stamp_by_stage
+      )
+      dispatched = part.dispatched
+      roots = part.failed
+      yielded = part.waiting
+      rejected = part.rejected
+      blocked = [s for s in ordered_stages if part.effective[s] == "BLOCKED"]
+      has_failed_stages = bool(yielded or rejected or blocked or roots)
 
     if materialized is not None and not (roots or rejected):
-      if _record_program_digests(runner, passport):
+      if status_view_lib.record_program_digests(runner, passport):
         pm.save_passport(passport)
       bundle, requests, resume_cmd_disp, eff_mc = materialized
       self._record_passport_json_result(
@@ -953,315 +1363,82 @@ class LightflowRunnerCLI(
       )
 
     if paused and not (roots or rejected):
-      if _record_program_digests(runner, passport):
-        pm.save_passport(passport)
-      cli_sd = getattr(runner, "cli_state_dir", None)
-      briefing = "\n\n".join(
-          runner.gate_briefing(
-              n,
-              _redact(latest_stamp_by_stage[n].instructions),
-              state_lib._resume_cmd_with_state_dir(
-                  latest_stamp_by_stage[n].resume_command, cli_sd
-              ),
-              payload_dict=payload_dict,
-          )
-          for n in paused
-      )
-      if yielded:
-        briefing += (
-            "\n\n⏳ Also waiting on external condition(s):"
-            f" {', '.join(yielded)} (re-polled on resume)."
-        )
-      env_line = _env_preservation_note(
-          explicit_state_dir=bool(getattr(runner, "cli_state_dir", None))
-      )
-      env_suffix = f"\n\n{env_line}" if env_line else ""
-      self._record_passport_json_result(
+      self._handle_paused_outcome(
           runner,
           ordered_stages,
           passport,
           pm,
-          state="PAUSED",
-          env_note=env_line,
-      )
-      raise engine.OperatorActionSuspended(
-          briefing + engine.GATE_FOOTER + env_suffix
+          latest_stamp_by_stage,
+          payload_dict,
+          paused=paused,
+          yielded=yielded,
       )
 
-    if failed_stages:
-      env_line = _env_preservation_note(
+    if has_failed_stages:
+      env_line = status_view_lib.env_preservation_note(
           explicit_state_dir=bool(getattr(runner, "cli_state_dir", None))
       )
-
-      def _msg(name: str) -> str:
-        stamp = latest_stamp_by_stage.get(name)
-        return (stamp.message or "") if stamp else ""
-
-      resume_cmd = _continue_command(
+      resume_cmd = state_lib.continue_command(
           runner,
           pm.workflow_id,
           include_lightflow=not passport.lightflow_path,
       )
-
-      # --- Parked on an external condition: not a failure.
       if yielded and not roots and not rejected:
-        if _record_program_digests(runner, passport):
-          pm.save_passport(passport)
-        name = yielded[0]
-        if len(yielded) > 1:
-          names_str = ", ".join(f"'{n}'" for n in yielded)
-          headline = (
-              f"⏳ Lightflow is waiting: polling stages {names_str} yielded"
-              " before their conditions were met."
-          )
-        else:
-          m = _LAST_PROGRESS_RE.search(_msg(name))
-          progress = f" Last progress: {_redact(m.group(1))}." if m else ""
-          headline = (
-              f"⏳ Lightflow is waiting: polling stage '{name}' yielded before"
-              f" its condition was met.{progress}"
-          )
-        self._send_status_notification(runner, passport, headline)
-        print(f"\n{headline}")
-        for y_name in yielded:
-          if len(yielded) > 1:
-            ym = _LAST_PROGRESS_RE.search(_msg(y_name))
-            if ym:
-              print(f"Last progress ({y_name}): {_redact(ym.group(1))}")
-          y_stamp = latest_stamp_by_stage.get(y_name)
-          if y_stamp and y_stamp.instructions:
-            label = (
-                f"Instructions ({y_name}): "
-                if len(yielded) > 1
-                else "Instructions: "
-            )
-            print(f"{label}{_redact(y_stamp.instructions)}")
-        print(
-            "State is preserved. Once the external condition is satisfied,"
-            f" continue with:\n  {resume_cmd}"
-        )
-        if env_line:
-          print(env_line)
-        self._record_passport_json_result(
+        self._handle_waiting_outcome(
             runner,
             ordered_stages,
             passport,
             pm,
-            state="WAITING",
-            resume_command=resume_cmd,
-            env_note=env_line,
+            latest_stamp_by_stage,
+            payload_dict,
+            yielded=yielded,
+            resume_cmd=resume_cmd,
+            env_line=env_line,
         )
-        raise LightflowWaitingError(headline, already_reported=True)
-
-      # --- Operator said no: terminal unless deliberately re-opened.
+      disp_bundle = materialized[0] if materialized is not None else None
       if rejected and not roots:
-        gate = rejected[0]
-        if len(rejected) > 1:
-          headline = (
-              "🛑 Lightflow stopped: operator gate(s)"
-              f" {', '.join(rejected)} were rejected."
-          )
-        else:
-          headline = (
-              f"🛑 Lightflow stopped: operator gate '{gate}' was rejected"
-              f" ({engine.summarise(_redact(_msg(gate)))})."
-          )
-        self._send_status_notification(
-            runner, passport, headline, is_failed=True
-        )
-        print(f"\n{headline}")
-        if yielded:
-          print(f"⏳ Waiting on external condition: {', '.join(yielded)}")
-        if dispatched and materialized is not None:
-          disp_bundle = materialized[0]
-          print(
-              "🤖 Dispatched subagent stage(s) still pending"
-              f" [{disp_bundle.dispatch_id}]: {', '.join(dispatched)}"
-          )
-          print(f"  Dispatch manifest: {disp_bundle.manifest_path}")
-          print(
-              "  (Run 'status' for full handoff, write atomic"
-              " result_<stage>.json, or submit via --stage=<stage>"
-              " --payload=@result.json.)"
-          )
-        if paused:
-          print(
-              f"⏸️ Open gate(s), still awaiting a decision: {', '.join(paused)}"
-          )
-        gate_stage = runner.get_stage(gate)
-        placeholder = ""
-        if (
-            gate_stage
-            and gate_stage.HasField("operator_action")
-            and gate_stage.operator_action
-        ):
-          placeholder = engine.payload_placeholder(
-              gate_stage.operator_action.json_schema
-          )
-        payload_suffix = f" {placeholder}" if placeholder else ""
-        print(
-            "Nothing to fix. To re-open the gate and decide again in one"
-            f" call:\n  {resume_cmd} --stage={gate} --resolution=APPROVE"
-            f"{payload_suffix}\n(or just"
-            f" {resume_cmd} --stage={gate} to re-open it and pause there)."
-        )
-        if env_line:
-          print(env_line)
-        self._record_passport_json_result(
+        self._handle_rejected_outcome(
             runner,
             ordered_stages,
             passport,
             pm,
-            state="REJECTED",
-            error=headline,
-            resume_command=resume_cmd,
-            env_note=env_line,
-            bundle=materialized[0] if materialized is not None else None,
+            latest_stamp_by_stage,
+            payload_dict,
+            rejected=rejected,
+            yielded=yielded,
+            dispatched=dispatched,
+            paused=paused,
+            bundle=disp_bundle,
+            resume_cmd=resume_cmd,
+            env_line=env_line,
         )
-        raise LightflowRunFailedError(headline, already_reported=True)
-
-      # --- Root failure cleared with --cascade=false; downstream still blocked.
       if not roots:
-        headline = (
-            "Lightflow incomplete. Blocked downstream stage(s) (not re-armed):"
-            f" {', '.join(blocked)}"
-        )
-        self._send_status_notification(
-            runner, passport, headline, is_failed=True
-        )
-        print(f"\n{headline}")
-        print(f"⛔ Blocked downstream (not run): {', '.join(blocked)}")
-        print(
-            "\nContinue with the remaining stage(s) (preserves completed"
-            f" stages):\n  {resume_cmd}"
-        )
-        if env_line:
-          print(env_line)
-        self._record_passport_json_result(
+        self._handle_incomplete_outcome(
             runner,
             ordered_stages,
             passport,
             pm,
-            state="INCOMPLETE",
-            error=headline,
-            resume_command=resume_cmd,
-            env_note=env_line,
+            blocked=blocked,
+            resume_cmd=resume_cmd,
+            env_line=env_line,
         )
-        raise LightflowRunFailedError(headline, already_reported=True)
-
-      # --- Genuine failures: root causes first, collateral summarised.
-      err_msg = (
-          f"Lightflow failed. Root failure(s): {', '.join(roots or rejected)}"
-      )
-      self._send_status_notification(runner, passport, err_msg, is_failed=True)
-      print(f"\n{err_msg}")
-      print("❌ Root failure(s):")
-      for s_name in roots:
-        raw_msg = _msg(s_name)
-        lines = _redact(raw_msg).splitlines()
-        first = lines[0] if lines else ""
-        rb_outcome = state_lib.rollback_outcome(raw_msg)
-        if rb_outcome == "rolled_back":
-          rolled = " · rolled back"
-        elif rb_outcome == "skipped":
-          rolled = " · rollback SKIPPED"
-        else:
-          rolled = ""
-        print(f"  - {s_name}: {first}{rolled}")
-        rb_fail = _ROLLBACK_FAILED_RE.search(raw_msg)
-        if rb_fail:
-          print(
-              f"    ⚠️ rollback '{rb_fail.group(1)}' ALSO FAILED:"
-              f" {engine.summarise(_redact(rb_fail.group(2)))} — side effects"
-              " may be partially applied; verify by hand before resuming."
-          )
-      if rejected:
-        print(f"🛑 Rejected gate(s): {', '.join(rejected)}")
-      if yielded:
-        print(f"⏳ Waiting on external condition: {', '.join(yielded)}")
-      if blocked:
-        print(f"⛔ Blocked downstream (not run): {', '.join(blocked)}")
-      if dispatched and materialized is not None:
-        disp_bundle = materialized[0]
-        ingest_cmds = ", ".join(f"{resume_cmd} --stage={s}" for s in dispatched)
-        print(
-            "🤖 Dispatched subagent stage(s) still pending"
-            f" [{disp_bundle.dispatch_id}]: {', '.join(dispatched)}"
-        )
-        print(f"  Dispatch manifest: {disp_bundle.manifest_path}")
-        print(
-            "  Ingest receipt(s) without re-running failed stage(s):"
-            f" {ingest_cmds}"
-        )
-        print(
-            "  (Run 'status' for full handoff, write atomic"
-            " result_<stage>.json, or submit via --stage=<stage>"
-            " --payload=@result.json. Bare 'resume' also re-arms failed"
-            " stage(s).)"
-        )
-      if paused:
-        print(
-            f"⏸️ Open gate(s), still awaiting a decision: {', '.join(paused)}"
-        )
-      # A failure on an absent *top-level* key is usually a missing --payload
-      # value rather than a code bug: say so, and put the key on the command.
-      missing_seed_keys = _missing_top_level_keys_from_failures(
-          {k: v.message for k, v in latest_stamp_by_stage.items()},
-          roots,
-      )
-      if missing_seed_keys:
-        seed = json.dumps({k: "<value>" for k in missing_seed_keys})
-        resume_cmd += f" --payload='{seed}'"
-        print(
-            "\n💡 Stage(s) failed on top-level payload key(s)"
-            f" {', '.join(missing_seed_keys)} that were never provided."
-            " Supply them with --payload on resume (or fix the expression)."
-        )
-      failed_subagents = [
-          s_name
-          for s_name in roots
-          if (st_proto := runner.get_stage(s_name)) is not None
-          and st_proto.HasField("subagent_action")
-          and st_proto.subagent_action
-      ]
-      if failed_subagents and not missing_seed_keys:
-        stages_by_name = {s.name: s for s in runner.workflow.stages}
-        mixed_roots = len(failed_subagents) < len(roots)
-        _print_failed_subagents_status(
-            runner,
-            pm,
-            passport,
-            stages_by_name,
-            failed_subagents,
-            include_env_note=not mixed_roots,
-            latest_stamps=latest_stamp_by_stage,
-        )
-        if mixed_roots:
-          print(
-              "\nResume after fixing the root cause (preserves completed"
-              f" stages):\n  {resume_cmd}"
-          )
-          if env_line:
-            print(env_line)
-      else:
-        print(
-            "\nResume after fixing the root cause (preserves completed"
-            f" stages):\n  {resume_cmd}"
-        )
-        if env_line:
-          print(env_line)
-      self._record_passport_json_result(
+      self._handle_failed_outcome(
           runner,
           ordered_stages,
           passport,
           pm,
-          state="FAILED",
-          error=err_msg,
-          resume_command=resume_cmd,
-          env_note=env_line,
-          bundle=materialized[0] if materialized is not None else None,
+          latest_stamp_by_stage,
+          payload_dict,
+          roots=roots,
+          rejected=rejected,
+          yielded=yielded,
+          blocked=blocked,
+          dispatched=dispatched,
+          paused=paused,
+          bundle=disp_bundle,
+          resume_cmd=resume_cmd,
+          env_line=env_line,
       )
-      raise LightflowRunFailedError(err_msg, already_reported=True)
 
     self._send_status_notification(
         runner, passport, "Lightflow completed successfully!"

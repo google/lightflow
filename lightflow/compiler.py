@@ -42,7 +42,6 @@ except ImportError:
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
 EngineError = cel_lite.EngineError
-_STAGE_OUTPUTS_KEY = "outputs"
 parse_expression = cel_lite.parse_expression
 scan_template = cel_lite.scan_template
 template_to_cel = cel_lite.template_to_cel
@@ -323,17 +322,113 @@ def resolve_lightflow_path(lightflow_path: str) -> str:
   return resolved
 
 
+def _iter_json_schema_errors(
+    instance: Any, schema_dict: dict[str, Any], max_errors: int
+) -> Optional[list[Any]]:
+  """Collects Draft7 errors or runs stdlib fallback when jsonschema is absent."""
+  return schema.iter_json_schema_errors(instance, schema_dict, max_errors)
+
+
 def validate_json_schema(instance: Any, schema_dict: dict[str, Any]) -> None:
   """Validates `instance` against a JSON schema; raises ValueError if not."""
-  try:
-    schema.validate_json_schema(instance=instance, schema_dict=schema_dict)
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    raise ValueError(str(e)) from e
+  max_collected = 50
+  max_displayed = 10
+
+  def _sort_key(err: Any) -> tuple[Any, str]:
+    path_key = tuple(
+        (0, p) if isinstance(p, int) else (1, str(p)) for p in err.absolute_path
+    )
+    return (path_key, err.message)
+
+  raw_errors = _iter_json_schema_errors(
+      instance, schema_dict, max_collected + 1
+  )
+  if not raw_errors:
+    return
+  truncated = len(raw_errors) > max_collected
+  errors = sorted(raw_errors[:max_collected], key=_sort_key)
+  if len(errors) == 1 and not truncated:
+    raise ValueError(str(errors[0])) from errors[0]
+  formatted: list[str] = []
+  for err in errors[:max_displayed]:
+    path = ".".join(str(p) for p in err.absolute_path)
+    loc = f" at '{path}'" if path else ""
+    formatted.append(f"- {err.message}{loc}")
+  if len(errors) > max_displayed or truncated:
+    extra = len(errors) - max_displayed
+    suffix = "+" if truncated else ""
+    formatted.append(f"- ... ({extra}{suffix} more error(s))")
+  count_label = f"{len(errors)}+" if truncated else str(len(errors))
+  raise ValueError(
+      f"{count_label} JSON schema validation errors:\n" + "\n".join(formatted)
+  ) from errors[0]
 
 
 def check_json_schema(schema_dict: dict[str, Any]) -> None:
   """Raises if `schema_dict` is not itself a valid JSON schema."""
   schema.check_json_schema(schema_dict)
+
+
+def _parse_and_validate_stage_schema(
+    stage_name: str,
+    owner_label: str,
+    raw_schema: str,
+    *,
+    require_object_type: bool = False,
+) -> None:
+  """Parses and validates a stage's JSON Schema, rejecting reserved keys."""
+  try:
+    schema_dict = json.loads(raw_schema)
+    if require_object_type and not isinstance(schema_dict, dict):
+      raise ValueError("json_schema must be a JSON object.")
+    check_json_schema(schema_dict)
+  except Exception as e:
+    raise EngineError(
+        f"Stage '{stage_name}': {owner_label} has an invalid json_schema: {e}"
+    ) from e
+  if require_object_type:
+    schema_type = schema_dict.get("type")
+    if schema_type != "object":
+      raise EngineError(
+          f"Stage '{stage_name}': {owner_label}.json_schema must describe a"
+          f" JSON object (type: 'object'), got type={schema_type!r}."
+      )
+  required_keys = (
+      schema_dict.get("required") if isinstance(schema_dict, dict) else None
+  )
+  if (
+      isinstance(required_keys, list)
+      and payload_lib.STAGE_OUTPUTS_KEY in required_keys
+  ):
+    raise EngineError(
+        f"Stage '{stage_name}': {owner_label}.json_schema cannot require"
+        f" reserved key '{payload_lib.STAGE_OUTPUTS_KEY}'."
+    )
+
+
+def _validate_retry_policy(stage: schema.Stage) -> None:
+  """Validates numeric bounds on a stage's `retry_policy`."""
+  policy = stage.retry_policy
+  assert policy is not None
+  _check_range(
+      stage.name, policy, "max_attempts", "retry_policy.max_attempts", 1, 20
+  )
+  _check_range(
+      stage.name,
+      policy,
+      "initial_backoff_seconds",
+      "retry_policy.initial_backoff_seconds",
+      1,
+      3600,
+  )
+  _check_range(
+      stage.name,
+      policy,
+      "backoff_multiplier",
+      "retry_policy.backoff_multiplier",
+      1.0,
+      10.0,
+  )
 
 
 def _did_you_mean(name: str, candidates: Any) -> str:
@@ -612,14 +707,19 @@ class CompilerMixin:
     """True when `stage_name` is a synthetic `repeat_until` collector stage."""
     return self._loop_metadata.is_collector(stage_name)
 
-  def outputs_only_stage_names(self) -> frozenset[str]:
-    """Returns stages always isolated under `payload.outputs.<stage>`."""
-    subagents = frozenset(
+  def subagent_stage_names(self) -> frozenset[str]:
+    """Returns names of all `subagent_action` stages (always outputs-only)."""
+    return frozenset(
         name
         for name, stage in self._stages_by_name.items()
         if stage.HasField("subagent_action") and bool(stage.subagent_action)
     )
-    return subagents | self._loop_metadata.all_loop_stage_names()
+
+  def outputs_only_stage_names(self) -> frozenset[str]:
+    """Returns stages always isolated under `payload.outputs.<stage>`."""
+    return (
+        self.subagent_stage_names() | self._loop_metadata.all_loop_stage_names()
+    )
 
   def is_stage_outputs_only(self, stage_name: str) -> bool:
     """True when `stage_name` writes only to `payload.outputs.<stage>`."""
@@ -636,11 +736,8 @@ class CompilerMixin:
         and stage.subagent_action
     )
 
-  def _expand_raw_lightflow(self) -> None:
-    """Expands `repeat_until` blocks from `_raw_lightflow` into active indexes."""
-    expanded_wf, loop_meta = expander.expand_loops(self._raw_lightflow)
-    self.lightflow = expanded_wf
-    self._loop_metadata = loop_meta
+  def _rebuild_indexes(self) -> None:
+    """Rebuilds per-manifest lookup tables and static secret cache."""
     self._action_imports = {
         action.id: action.python_import for action in self.lightflow.actions
     }
@@ -653,6 +750,13 @@ class CompilerMixin:
             self.lightflow.stages, self.lightflow.secret_keys
         )
     )
+
+  def _expand_raw_lightflow(self) -> None:
+    """Expands `repeat_until` blocks from `_raw_lightflow` into active indexes."""
+    expanded_wf, loop_meta = expander.expand_loops(self._raw_lightflow)
+    self.lightflow = expanded_wf
+    self._loop_metadata = loop_meta
+    self._rebuild_indexes()
 
   @property
   def top_level_keys_read(self) -> frozenset[str]:
@@ -669,15 +773,8 @@ class CompilerMixin:
     self.lightflow = value
     self._loop_metadata = expander.LoopMetadata()
     self._compiled_order = None
-    self._ancestors_by_stage = None
     self._top_level_keys_read = set()
-    self._action_imports = {
-        action.id: action.python_import for action in value.actions
-    }
-    self._stages_by_name = {stage.name: stage for stage in value.stages}
-    self._static_secret_values = tuple(
-        collect_static_secret_values(value.stages, value.secret_keys)
-    )
+    self._rebuild_indexes()
 
   @property
   def workflow_path(self) -> Optional[str]:
@@ -688,9 +785,14 @@ class CompilerMixin:
     self.lightflow_path = value
 
   @property
-  def _strict_expressions(self) -> bool:
+  def strict_expressions(self) -> bool:
     """Whether the manifest opted into strict expression field access."""
     return bool(self.lightflow.strict_expressions)
+
+  @property
+  def static_secret_values(self) -> tuple[str, ...]:
+    """Static secret values declared in manifest kwargs/dry_run outputs."""
+    return self._static_secret_values
 
   def get_stage(self, stage_name: str) -> Optional[schema.Stage]:
     """Returns the stage object by name, or None if not found."""
@@ -718,7 +820,7 @@ class CompilerMixin:
   def _validate_actions_and_stage_names(self) -> None:
     """Validates action ID uniqueness and stage name identifier rules."""
     action_ids: set[str] = set()
-    for action in self.workflow.actions:
+    for action in self.lightflow.actions:
       if not action.id or not action.id.strip():
         raise EngineError("Action definition is missing a non-empty 'id'.")
       if action.id in action_ids:
@@ -729,8 +831,8 @@ class CompilerMixin:
       action_ids.add(action.id)
 
     stage_names: set[str] = set()
-    secret_key_set = set(self.workflow.secret_keys)
-    for stage in self.workflow.stages:
+    secret_key_set = set(self.lightflow.secret_keys)
+    for stage in self.lightflow.stages:
       if not stage.name or not stage.name.strip():
         raise EngineError("Stage definition is missing a non-empty 'name'.")
       if stage.name in stage_names:
@@ -762,7 +864,7 @@ class CompilerMixin:
         )
       stage_names.add(stage.name)
 
-    for idx, p_path in enumerate(self.workflow.protected_paths):
+    for idx, p_path in enumerate(self.lightflow.protected_paths):
       if not isinstance(p_path, str) or not p_path.strip() or "\x00" in p_path:
         raise EngineError(
             f"Workflow protected_paths[{idx}] must be a valid non-empty path"
@@ -779,11 +881,11 @@ class CompilerMixin:
     decl_out = payload_lib.dry_run_output_dict(action)
     if decl_out is None:
       return
-    if _STAGE_OUTPUTS_KEY in decl_out:
+    if payload_lib.STAGE_OUTPUTS_KEY in decl_out:
       raise EngineError(
           f"Stage '{stage_name}': {field_label}.dry_run_output cannot contain"
-          f" reserved key '{_STAGE_OUTPUTS_KEY}' (provide the stage's own"
-          " return dict directly)."
+          f" reserved key '{payload_lib.STAGE_OUTPUTS_KEY}' (provide the"
+          " stage's own return dict directly)."
       )
     try:
       payload_lib.validate_payload_serializable(decl_out)
@@ -806,18 +908,12 @@ class CompilerMixin:
           + f" Defined actions: {list(self._action_imports.keys())}"
       )
 
-  def _validate_stage(
+  def _validate_stage_actions(
       self,
       stage: schema.Stage,
       parsed_expressions: dict[str, list[tuple[str, Optional[ast.Expression]]]],
   ) -> None:
-    """Validates a single stage's dependencies, actions, policies, and expressions."""
-    for dep in stage.run_after:
-      if dep not in self._stages_by_name:
-        raise EngineError(
-            f"Stage '{stage.name}' depends on non-existent stage '{dep}'."
-            + _did_you_mean(dep, self._stages_by_name)
-        )
+    """Validates action bindings, rollback rules, and loop collector `until`."""
     if stage.HasField("python_action") and stage.python_action:
       self._check_registered_action(stage.name, stage.python_action.action_id)
       self._validate_dry_run_output(
@@ -876,115 +972,155 @@ class CompilerMixin:
         parsed_expressions.setdefault(stage.name, []).append(
             (f"repeat_until.until[iter={iter_idx}]", until_tree)
         )
-    if stage.HasField("polling_policy") and stage.polling_policy:
-      if stage.HasField("subagent_action") and stage.subagent_action:
-        raise EngineError(
-            f"Stage '{stage.name}': subagent_action cannot be combined with"
-            " polling_policy."
-        )
-      if stage.HasField("retry_policy") and stage.retry_policy:
-        raise EngineError(
-            f"Stage '{stage.name}' combines polling_policy with"
-            " retry_policy. Configure polling_policy.max_attempts instead."
-        )
-      if not stage.polling_policy.HasField(
-          "poll_tick_action"
-      ) and not stage.HasField("python_action"):
-        raise EngineError(
-            f"Stage '{stage.name}' defines a polling policy but has no"
-            " execution actions (specify poll_tick_action or python_action)."
-        )
-      if stage.polling_policy.HasField("poll_tick_action") and stage.HasField(
-          "python_action"
-      ):
-        raise EngineError(
-            f"Stage '{stage.name}' defines both python_action and"
-            " polling_policy.poll_tick_action. Specify only one."
-        )
+
+  def _validate_polling_policy(
+      self,
+      stage: schema.Stage,
+      parsed_expressions: dict[str, list[tuple[str, Optional[ast.Expression]]]],
+  ) -> None:
+    """Validates a stage's `polling_policy` bounds, actions, and expressions."""
+    policy = stage.polling_policy
+    assert policy is not None
+    if stage.HasField("subagent_action") and stage.subagent_action:
+      raise EngineError(
+          f"Stage '{stage.name}': subagent_action cannot be combined with"
+          " polling_policy."
+      )
     if stage.HasField("retry_policy") and stage.retry_policy:
-      policy = stage.retry_policy
-      _check_range(
-          stage.name, policy, "max_attempts", "retry_policy.max_attempts", 1, 20
+      raise EngineError(
+          f"Stage '{stage.name}' combines polling_policy with"
+          " retry_policy. Configure polling_policy.max_attempts instead."
       )
-      _check_range(
-          stage.name,
-          policy,
-          "initial_backoff_seconds",
-          "retry_policy.initial_backoff_seconds",
-          1,
-          3600,
+    if not policy.HasField("poll_tick_action") and not stage.HasField(
+        "python_action"
+    ):
+      raise EngineError(
+          f"Stage '{stage.name}' defines a polling policy but has no"
+          " execution actions (specify poll_tick_action or python_action)."
       )
-      _check_range(
-          stage.name,
-          policy,
-          "backoff_multiplier",
-          "retry_policy.backoff_multiplier",
-          1.0,
-          10.0,
+    if policy.HasField("poll_tick_action") and stage.HasField("python_action"):
+      raise EngineError(
+          f"Stage '{stage.name}' defines both python_action and"
+          " polling_policy.poll_tick_action. Specify only one."
+      )
+    _check_range(
+        stage.name,
+        policy,
+        "interval_seconds",
+        "polling_policy.interval_seconds",
+        1,
+        3600,
+    )
+    _check_range(
+        stage.name,
+        policy,
+        "timeout_seconds",
+        "polling_policy.timeout_seconds",
+        0,
+        86400,
+    )
+    _check_range(
+        stage.name,
+        policy,
+        "max_attempts",
+        "polling_policy.max_attempts",
+        0,
+        1000,
+    )
+    if (
+        policy.HasField("timeout_seconds")
+        and policy.timeout_seconds == 0
+        and not (policy.HasField("max_attempts") and policy.max_attempts)
+    ):
+      raise EngineError(
+          f"Stage '{stage.name}': polling_policy.timeout_seconds is 0"
+          " (unbounded), which requires a positive"
+          " polling_policy.max_attempts (1-1000) so polling can still yield."
+      )
+    if not policy.condition or not policy.condition.strip():
+      raise EngineError(
+          f"Stage '{stage.name}': polling_policy.condition must be a"
+          " non-empty expression."
+      )
+    try:
+      cond_tree = parse_expression(policy.condition)
+    except (SyntaxError, ValueError) as e:
+      raise EngineError(
+          f"Stage '{stage.name}': polling_policy.condition is not a"
+          f" parseable expression: {e}"
+      ) from e
+    parsed_expressions.setdefault(stage.name, []).append(
+        ("polling_policy.condition", cond_tree)
+    )
+    wait_parsed = _parse_expr_or_template(
+        stage.name,
+        "polling_policy",
+        "waiting_instructions",
+        policy.waiting_instructions,
+        "waiting_instructions_template",
+        policy.waiting_instructions_template,
+        required=False,
+    )
+    if wait_parsed is not None:
+      parsed_expressions.setdefault(stage.name, []).append(wait_parsed)
+
+  def _validate_operator_action(
+      self,
+      stage: schema.Stage,
+      parsed_expressions: dict[str, list[tuple[str, Optional[ast.Expression]]]],
+  ) -> None:
+    """Validates an `operator_action` stage's conflicts, instructions & schema."""
+    if stage.HasField("python_action") and stage.python_action:
+      raise EngineError(
+          f"Stage '{stage.name}': cannot set both python_action and"
+          " operator_action."
+      )
+    if stage.HasField("polling_policy") and stage.polling_policy:
+      raise EngineError(
+          f"Stage '{stage.name}': operator_action cannot be combined"
+          " with polling_policy."
+      )
+    if stage.HasField("retry_policy") and stage.retry_policy:
+      raise EngineError(
+          f"Stage '{stage.name}' combines operator_action with"
+          " retry_policy. Retry policies apply only to python_action"
+          " stages."
+      )
+    op_action = stage.operator_action
+    assert op_action is not None
+    instr_parsed = _parse_expr_or_template(
+        stage.name,
+        "operator_action",
+        "instructions",
+        op_action.instructions,
+        "instructions_template",
+        op_action.instructions_template,
+        required=True,
+    )
+    assert instr_parsed is not None
+    parsed_expressions.setdefault(stage.name, []).append(instr_parsed)
+    if op_action.json_schema:
+      _parse_and_validate_stage_schema(
+          stage.name, "operator_action", op_action.json_schema
       )
 
+  def _validate_stage(
+      self,
+      stage: schema.Stage,
+      parsed_expressions: dict[str, list[tuple[str, Optional[ast.Expression]]]],
+  ) -> None:
+    """Validates a single stage's dependencies, actions, policies, and expressions."""
+    for dep in stage.run_after:
+      if dep not in self._stages_by_name:
+        raise EngineError(
+            f"Stage '{stage.name}' depends on non-existent stage '{dep}'."
+            + _did_you_mean(dep, self._stages_by_name)
+        )
+    self._validate_stage_actions(stage, parsed_expressions)
     if stage.HasField("polling_policy") and stage.polling_policy:
-      policy = stage.polling_policy
-      _check_range(
-          stage.name,
-          policy,
-          "interval_seconds",
-          "polling_policy.interval_seconds",
-          1,
-          3600,
-      )
-      _check_range(
-          stage.name,
-          policy,
-          "timeout_seconds",
-          "polling_policy.timeout_seconds",
-          0,
-          86400,
-      )
-      _check_range(
-          stage.name,
-          policy,
-          "max_attempts",
-          "polling_policy.max_attempts",
-          0,
-          1000,
-      )
-      if (
-          policy.HasField("timeout_seconds")
-          and policy.timeout_seconds == 0
-          and not (policy.HasField("max_attempts") and policy.max_attempts)
-      ):
-        raise EngineError(
-            f"Stage '{stage.name}': polling_policy.timeout_seconds is 0"
-            " (unbounded), which requires a positive"
-            " polling_policy.max_attempts (1-1000) so polling can still yield."
-        )
-      if not policy.condition or not policy.condition.strip():
-        raise EngineError(
-            f"Stage '{stage.name}': polling_policy.condition must be a"
-            " non-empty expression."
-        )
-      try:
-        cond_tree = parse_expression(policy.condition)
-      except (SyntaxError, ValueError) as e:
-        raise EngineError(
-            f"Stage '{stage.name}': polling_policy.condition is not a"
-            f" parseable expression: {e}"
-        ) from e
-      parsed_expressions.setdefault(stage.name, []).append(
-          ("polling_policy.condition", cond_tree)
-      )
-      wait_parsed = _parse_expr_or_template(
-          stage.name,
-          "polling_policy",
-          "waiting_instructions",
-          policy.waiting_instructions,
-          "waiting_instructions_template",
-          policy.waiting_instructions_template,
-          required=False,
-      )
-      if wait_parsed is not None:
-        parsed_expressions.setdefault(stage.name, []).append(wait_parsed)
+      self._validate_polling_policy(stage, parsed_expressions)
+    if stage.HasField("retry_policy") and stage.retry_policy:
+      _validate_retry_policy(stage)
     if stage.run_if:
       if not stage.run_if.strip():
         raise EngineError(
@@ -1001,59 +1137,7 @@ class CompilerMixin:
           ("run_if", run_if_tree)
       )
     if stage.HasField("operator_action") and stage.operator_action:
-      if stage.HasField("python_action") and stage.python_action:
-        raise EngineError(
-            f"Stage '{stage.name}': cannot set both python_action and"
-            " operator_action."
-        )
-      if stage.HasField("polling_policy") and stage.polling_policy:
-        raise EngineError(
-            f"Stage '{stage.name}': operator_action cannot be combined"
-            " with polling_policy."
-        )
-      if stage.HasField("retry_policy") and stage.retry_policy:
-        raise EngineError(
-            f"Stage '{stage.name}' combines operator_action with"
-            " retry_policy. Retry policies apply only to python_action"
-            " stages."
-        )
-      op_action = stage.operator_action
-      instr_parsed = _parse_expr_or_template(
-          stage.name,
-          "operator_action",
-          "instructions",
-          op_action.instructions,
-          "instructions_template",
-          op_action.instructions_template,
-          required=True,
-      )
-      assert instr_parsed is not None
-      parsed_expressions.setdefault(stage.name, []).append(instr_parsed)
-
-    if (
-        stage.HasField("operator_action")
-        and stage.operator_action
-        and stage.operator_action.json_schema
-    ):
-      try:
-        schema_dict = json.loads(stage.operator_action.json_schema)
-        check_json_schema(schema_dict)
-      except Exception as e:
-        raise EngineError(
-            f"Stage '{stage.name}': operator_action has an invalid"
-            f" json_schema: {e}"
-        ) from e
-      required_keys = (
-          schema_dict.get("required") if isinstance(schema_dict, dict) else None
-      )
-      if (
-          isinstance(required_keys, list)
-          and _STAGE_OUTPUTS_KEY in required_keys
-      ):
-        raise EngineError(
-            f"Stage '{stage.name}': operator_action.json_schema cannot require"
-            f" reserved key '{_STAGE_OUTPUTS_KEY}'."
-        )
+      self._validate_operator_action(stage, parsed_expressions)
     if stage.HasField("subagent_action") and stage.subagent_action:
       self._validate_subagent_action(stage, parsed_expressions)
     _check_range(
@@ -1107,9 +1191,9 @@ class CompilerMixin:
       tree: Optional[ast.Expression],
   ) -> None:
     """Rejects direct or opaque `secret_keys` access in subagent expressions."""
-    if not self.workflow.secret_keys:
+    if not self.lightflow.secret_keys:
       return
-    secret_set = set(self.workflow.secret_keys)
+    secret_set = set(self.lightflow.secret_keys)
     leaked = [
         key for key in extract_payload_key_refs(tree) if key in secret_set
     ]
@@ -1143,11 +1227,6 @@ class CompilerMixin:
       raise EngineError(
           f"Stage '{stage.name}': cannot set both operator_action and"
           " subagent_action."
-      )
-    if stage.HasField("polling_policy") and stage.polling_policy:
-      raise EngineError(
-          f"Stage '{stage.name}': subagent_action cannot be combined with"
-          " polling_policy."
       )
     if stage.HasField("retry_policy") and stage.retry_policy:
       raise EngineError(
@@ -1191,31 +1270,12 @@ class CompilerMixin:
     assert prompt_parsed is not None
     prompt_label, prompt_tree = prompt_parsed
     if action.json_schema and action.json_schema.strip():
-      try:
-        schema_dict = json.loads(action.json_schema)
-        if not isinstance(schema_dict, dict):
-          raise ValueError("json_schema must be a JSON object.")
-        check_json_schema(schema_dict)
-      except Exception as e:
-        raise EngineError(
-            f"Stage '{stage.name}': subagent_action has an invalid"
-            f" json_schema: {e}"
-        ) from e
-      schema_type = schema_dict.get("type")
-      if schema_type != "object":
-        raise EngineError(
-            f"Stage '{stage.name}': subagent_action.json_schema must describe"
-            f" a JSON object (type: 'object'), got type={schema_type!r}."
-        )
-      required_keys = schema_dict.get("required")
-      if (
-          isinstance(required_keys, list)
-          and _STAGE_OUTPUTS_KEY in required_keys
-      ):
-        raise EngineError(
-            f"Stage '{stage.name}': subagent_action.json_schema cannot require"
-            f" reserved key '{_STAGE_OUTPUTS_KEY}'."
-        )
+      _parse_and_validate_stage_schema(
+          stage.name,
+          "subagent_action",
+          action.json_schema,
+          require_object_type=True,
+      )
     effective_subagent_toolset(action)
     effective_subagent_workspace(action)
     effective_subagent_max_repairs(action)
@@ -1278,17 +1338,17 @@ class CompilerMixin:
   def _build_topological_sorter(self) -> graphlib.TopologicalSorter[str]:
     """Builds a fresh `TopologicalSorter` over the workflow DAG."""
     ts: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
-    for stage in self.workflow.stages:
+    for stage in self.lightflow.stages:
       ts.add(stage.name, *stage.run_after)
     return ts
 
   def _compute_ancestors_by_stage(self) -> dict[str, set[str]]:
     """Computes transitive `run_after` ancestors for every stage."""
     direct_parents = {
-        stage.name: set(stage.run_after) for stage in self.workflow.stages
+        stage.name: set(stage.run_after) for stage in self.lightflow.stages
     }
     ancestors_by_stage: dict[str, set[str]] = {}
-    for stage in self.workflow.stages:
+    for stage in self.lightflow.stages:
       visited: set[str] = set()
       stack = list(direct_parents.get(stage.name, ()))
       while stack:
@@ -1327,7 +1387,7 @@ class CompilerMixin:
       self._expand_raw_lightflow()
       self._validate_actions_and_stage_names()
       manifest_mc = effective_max_concurrency(self.lightflow)
-      if manifest_mc > 1 and not self._strict_expressions:
+      if manifest_mc > 1 and not self.strict_expressions:
         raise EngineError(
             f"Workflow '{self.lightflow.name}' sets"
             f" max_concurrency={manifest_mc} without `strict_expressions:"
@@ -1341,7 +1401,7 @@ class CompilerMixin:
       parsed_expressions: dict[
           str, list[tuple[str, Optional[ast.Expression]]]
       ] = {}
-      for stage in self.workflow.stages:
+      for stage in self.lightflow.stages:
         self._validate_stage(stage, parsed_expressions)
         ts.add(stage.name, *stage.run_after)
 
@@ -1380,7 +1440,7 @@ class CompilerMixin:
       parsed_expressions: dict[str, list[tuple[str, Optional[ast.Expression]]]],
   ) -> None:
     """Rejects undefined bare identifiers in compiled CEL expressions."""
-    for stage in self.workflow.stages:
+    for stage in self.lightflow.stages:
       for field_label, tree in parsed_expressions.get(stage.name, ()):
         undefined = extract_undefined_identifiers(tree)
         if not undefined:
@@ -1418,7 +1478,7 @@ class CompilerMixin:
     self._ancestors_by_stage = ancestors_by_stage
     outputs_only = self.is_outputs_only_mode()
 
-    for stage in self.workflow.stages:
+    for stage in self.lightflow.stages:
       ancestors = ancestors_by_stage.get(stage.name, set())
       stage_loop_info = self._loop_metadata.stage_to_loop.get(stage.name)
       if stage_loop_info is not None:

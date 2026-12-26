@@ -21,9 +21,6 @@ import copy
 import dataclasses
 import enum
 import functools
-import hashlib
-import importlib
-import importlib.util
 import inspect
 import os
 import queue
@@ -44,12 +41,14 @@ from typing import (
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
   from . import cel_lite
+  from . import local_imports
   from . import notifications
   from . import payload as payload_lib
   from . import schema
   from . import subagent_dispatch
 except ImportError:
   from lightflow import cel_lite  # pyrefly: ignore[missing-import]
+  from lightflow import local_imports  # pyrefly: ignore[missing-import]
   from lightflow import notifications  # pyrefly: ignore[missing-import]
   from lightflow import payload as payload_lib  # pyrefly: ignore[missing-import]
   from lightflow import schema  # pyrefly: ignore[missing-import]
@@ -62,177 +61,16 @@ redact_text = payload_lib.redact_text
 redact_text_multi = payload_lib.redact_text_multi
 static_kwargs_dict = payload_lib.static_kwargs_dict
 
-_LOADED_MODULE_HASHES: dict[str, bytes] = {}
-_IMPORT_LOCK = threading.RLock()
-_PARALLEL_IMPORT_DEPTH = 0
+# Backwards-compat references to OSS local-import state (used by tests).
+_LOADED_MODULE_HASHES = local_imports.LOADED_MODULE_HASHES
+_IMPORT_LOCK = local_imports.IMPORT_LOCK
 
+if not TYPE_CHECKING:
 
-def _file_fingerprint(path: str) -> Optional[bytes]:
-  """Returns the SHA-256 digest of a source file, or None if unreadable."""
-  try:
-    with open(path, "rb") as f:
-      return hashlib.sha256(f.read()).digest()
-  except OSError:
-    return None
-
-
-def _path_is_within_root(root: str, path: str) -> bool:
-  """Returns True when `path` lies inside `root` (after symlink resolution)."""
-  try:
-    real_root = os.path.normcase(os.path.realpath(root))
-    real_path = os.path.normcase(os.path.realpath(path))
-    return os.path.commonpath([real_root, real_path]) == real_root
-  except ValueError:
-    return False
-
-
-def _is_lexically_within(base_dir: str, target_path: str) -> bool:
-  """Returns True when normalized `target_path` lies inside `base_dir`."""
-  try:
-    base = os.path.normcase(os.path.abspath(base_dir))
-    target = os.path.normcase(os.path.abspath(target_path))
-    return os.path.commonpath([base, target]) == base
-  except ValueError:
-    return False
-
-
-def _has_symlink_parent(base_dir: str, logical_path: str) -> bool:
-  """Returns True if a directory between `base_dir` and `logical_path` is a symlink."""
-  base = os.path.normcase(os.path.abspath(base_dir))
-  cur = os.path.normcase(os.path.dirname(os.path.abspath(logical_path)))
-  while cur and cur != base:
-    if os.path.islink(cur):
-      return True
-    nxt = os.path.dirname(cur)
-    if nxt == cur:
-      break
-    cur = nxt
-  return False
-
-
-def _is_inside_runfiles(path: str) -> bool:
-  """Returns True when `path` sits inside a build runfiles tree."""
-  abs_path = os.path.abspath(path)
-  for env_var in ("RUNFILES_DIR", "TEST_SRCDIR", "PYTHON_RUNFILES"):
-    root = os.environ.get(env_var, "").strip()
-    if root and _is_lexically_within(root, abs_path):
-      return True
-  return any(p.endswith(".runfiles") for p in abs_path.split(os.sep))
-
-
-def _is_within_any_root(
-    path: str,
-    local_roots: list[str],
-    manifest_abs: Optional[str] = None,
-) -> bool:
-  """Returns True when `path` lies inside at least one root in `local_roots`."""
-  if any(_path_is_within_root(r, path) for r in local_roots):
-    return True
-  if not manifest_abs or not os.path.islink(manifest_abs):
-    return False
-  real_manifest_dir = os.path.dirname(os.path.realpath(manifest_abs))
-  if _path_is_within_root(real_manifest_dir, path):
-    return True
-  if not os.path.islink(path):
-    return False
-  # Build runfiles symlink each file independently into a content-addressed
-  # store; lexical containment with no symlinked intermediate directory keeps
-  # resolution pinned to this workflow's runfiles tree.
-  return any(
-      _is_inside_runfiles(r)
-      and _is_lexically_within(r, path)
-      and not _has_symlink_parent(r, path)
-      for r in local_roots
-  )
-
-
-def _has_local_module_file(parts: list[str], local_roots: list[str]) -> bool:
-  """Returns True when `parts` resolves to a `.py` or package file in roots."""
-  return any(
-      os.path.isfile(os.path.join(r, *parts) + ".py")
-      or os.path.isfile(os.path.join(r, *parts, "__init__.py"))
-      for r in local_roots
-  )
-
-
-def _verify_local_module_candidates(
-    module_path: str,
-    parts: list[str],
-    local_roots: list[str],
-    manifest_abs: Optional[str] = None,
-) -> None:
-  """Rejects local leaf or parent `__init__.py` symlinks escaping roots."""
-  for i in range(1, len(parts)):
-    pkg_name = ".".join(parts[:i])
-    for root in local_roots:
-      pkg_init = os.path.join(root, *parts[:i], "__init__.py")
-      if os.path.isfile(pkg_init) and not _is_within_any_root(
-          pkg_init, local_roots, manifest_abs
-      ):
-        raise EngineError(
-            f"Action package '{pkg_name}' for '{module_path}' resolves to"
-            f" {os.path.realpath(pkg_init)!r} outside manifest-local root(s)"
-            f" {local_roots}; symlinks pointing outside the manifest root are"
-            " not allowed (or set LIGHTFLOW_ALLOWED_IMPORT_PREFIXES)."
-        )
-  for root in local_roots:
-    for candidate in (
-        os.path.join(root, *parts) + ".py",
-        os.path.join(root, *parts, "__init__.py"),
-    ):
-      if os.path.isfile(candidate) and not _is_within_any_root(
-          candidate, local_roots, manifest_abs
-      ):
-        raise EngineError(
-            f"Action module '{module_path}' resolves to"
-            f" {os.path.realpath(candidate)!r} outside manifest-local root(s)"
-            f" {local_roots}; symlinks pointing outside the manifest root are"
-            " not allowed (or set LIGHTFLOW_ALLOWED_IMPORT_PREFIXES)."
-        )
-
-
-def _verify_loaded_local_modules(
-    module_path: str,
-    parts: list[str],
-    module: Any,
-    local_roots: list[str],
-    manifest_abs: Optional[str] = None,
-) -> None:
-  """Verifies loaded leaf and parent packages stay within `local_roots`."""
-  has_local_leaf = _has_local_module_file(parts, local_roots)
-  for i in range(1, len(parts)):
-    pkg_parts = parts[:i]
-    pkg_name = ".".join(pkg_parts)
-    parent = sys.modules.get(pkg_name)
-    parent_file = (
-        getattr(parent, "__file__", None) if parent is not None else None
-    )
-    has_local_pkg = any(
-        os.path.isfile(os.path.join(r, *pkg_parts, "__init__.py"))
-        for r in local_roots
-    )
-    if (has_local_pkg and not parent_file) or (
-        (has_local_pkg or has_local_leaf)
-        and parent_file
-        and not _is_within_any_root(parent_file, local_roots, manifest_abs)
-    ):
-      raise EngineError(
-          f"Action package '{pkg_name}' for '{module_path}' resolved to"
-          f" {parent_file!r} outside manifest-local root(s) {local_roots};"
-          " avoid concurrent unpinned local workflows with colliding module"
-          " names in one process or set LIGHTFLOW_ALLOWED_IMPORT_PREFIXES."
-      )
-  mod_file = getattr(module, "__file__", None)
-  if has_local_leaf and (
-      not mod_file
-      or not _is_within_any_root(mod_file, local_roots, manifest_abs)
-  ):
-    raise EngineError(
-        f"Action module '{module_path}' resolved to {mod_file!r} outside"
-        f" manifest-local root(s) {local_roots}; avoid concurrent unpinned"
-        " local workflows with colliding module names in one process or set"
-        " LIGHTFLOW_ALLOWED_IMPORT_PREFIXES."
-    )
+  def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name
+    if name == "_PARALLEL_IMPORT_DEPTH":
+      return local_imports.parallel_import_depth()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class _RunCancelledError(BaseException):
@@ -274,28 +112,95 @@ def _sleep_or_cancel(
     time.sleep(seconds)
 
 
-def _is_polling_stage(stage: Optional[schema.Stage]) -> bool:
+def _run_callable_with_timeout(
+    fn: Callable[..., Any],
+    *,
+    args: tuple[Any, ...] = (),
+    kwargs: Optional[dict[str, Any]] = None,
+    timeout: Optional[int],
+    cancel_event: Optional[threading.Event],
+    thread_name: str,
+    timeout_message: str,
+    empty_message: str,
+    convert_system_exit: bool = False,
+) -> Any:
+  """Runs `fn(*args, **kwargs)` optionally bounded by `timeout`/`cancel_event`."""
+  _raise_if_cancelled(cancel_event)
+  call_kwargs = kwargs or {}
+  if not (timeout and timeout > 0):
+    try:
+      res = fn(*args, **call_kwargs)
+    except SystemExit as exc:
+      if convert_system_exit:
+        raise EngineError(
+            f"Subagent executor called sys.exit({exc.code!r})."
+        ) from exc
+      raise
+    except Exception:
+      if cancel_event is not None and cancel_event.is_set():
+        raise _RunCancelledError() from None
+      raise
+    _raise_if_cancelled(cancel_event)
+    return res
+
+  result_queue: queue.Queue[tuple[bool, Any]] = queue.Queue()
+
+  def _run_worker() -> None:
+    try:
+      result_queue.put((True, fn(*args, **call_kwargs)))
+    except SystemExit as exc:
+      if convert_system_exit:
+        result_queue.put((
+            False,
+            EngineError(f"Subagent executor called sys.exit({exc.code!r})."),
+        ))
+      else:
+        result_queue.put((False, exc))
+    except BaseException as exc:  # pylint: disable=broad-exception-caught
+      result_queue.put((False, exc))
+
+  # Note: Python daemon threads cannot be forcibly terminated. Running on a
+  # daemon thread lets timeouts unwind promptly without blocking exit.
+  worker = threading.Thread(target=_run_worker, daemon=True, name=thread_name)
+  worker.start()
+  deadline = time.monotonic() + timeout
+  _join_or_cancel(worker, deadline, cancel_event)
+  if worker.is_alive():
+    err = StageTimeoutError(timeout_message)
+    err.worker = worker
+    raise err
+  try:
+    success, res = result_queue.get_nowait()
+  except queue.Empty as e:
+    raise EngineError(empty_message) from e
+  if not success:
+    raise res
+  _raise_if_cancelled(cancel_event)
+  return res
+
+
+def is_polling_stage(stage: Optional[schema.Stage]) -> bool:
   """True when `stage` defines a polling policy."""
   return bool(
       stage and stage.HasField("polling_policy") and stage.polling_policy
   )
 
 
-def _is_gate_stage(stage: Optional[schema.Stage]) -> bool:
+def is_gate_stage(stage: Optional[schema.Stage]) -> bool:
   """True when `stage` defines an operator-action gate."""
   return bool(
       stage and stage.HasField("operator_action") and stage.operator_action
   )
 
 
-def _is_subagent_stage(stage: Optional[schema.Stage]) -> bool:
+def is_subagent_stage(stage: Optional[schema.Stage]) -> bool:
   """True when `stage` defines a subagent action."""
   return bool(
       stage and stage.HasField("subagent_action") and stage.subagent_action
   )
 
 
-def _is_python_stage(stage: Optional[schema.Stage]) -> bool:
+def is_python_stage(stage: Optional[schema.Stage]) -> bool:
   """True when `stage` defines a Python action."""
   return bool(stage and stage.HasField("python_action") and stage.python_action)
 
@@ -505,212 +410,40 @@ class ActionExecutorMixin:
     return self.allowed_import_prefixes is None
 
   def _import_action_module(self, module_path: str) -> Any:
-    """Imports `module_path`, preferring a sibling of the manifest when unpinned.
-
-    Without `allowed_import_prefixes`, the manifest's directory (and the
-    package root enclosing it) are put on `sys.path`, and a module already
-    loaded from elsewhere -- or whose source changed on disk since it was
-    loaded -- is evicted so the manifest-local edition wins. The loaded
-    file's fingerprint is recorded for that staleness check.
-
-    Args:
-      module_path: Dotted module path already vetted by `validate_import_path`.
-
-    Returns:
-      The imported module.
-    """
-    parts = module_path.split(".")
-    local_roots: list[str] = []
-    with _IMPORT_LOCK:
-      if self.allowed_import_prefixes is None:
-        local_roots = self._ensure_local_sys_path_locked(
-            prepend=(_PARALLEL_IMPORT_DEPTH <= 0)
-        )
-        if _PARALLEL_IMPORT_DEPTH <= 0:
-          self._evict_stale_local_module_locked(module_path, parts, local_roots)
-    manifest_abs = (
-        os.path.abspath(schema.resolve_lightflow_path(self.lightflow_path))
-        if self.lightflow_path
-        else None
+    """Imports `module_path`, preferring a sibling of the manifest when unpinned."""
+    return local_imports.import_action_module(
+        module_path,
+        lightflow_path=self.lightflow_path,
+        allowed_import_prefixes=self.allowed_import_prefixes,
     )
-    if self.allowed_import_prefixes is None and local_roots:
-      _verify_local_module_candidates(
-          module_path, parts, local_roots, manifest_abs
-      )
-    # Run `importlib.import_module` outside `_IMPORT_LOCK` (Python has its own
-    # per-module import lock) so a hung timed-out import cannot deadlock
-    # independent parallel branches.
-    module = importlib.import_module(module_path)
-    if self.allowed_import_prefixes is None and local_roots:
-      _verify_loaded_local_modules(
-          module_path, parts, module, local_roots, manifest_abs
-      )
-    mod_file = getattr(module, "__file__", None)
-    if mod_file and os.path.isfile(mod_file):
-      real_mod_file = os.path.realpath(mod_file)
-      fp = _file_fingerprint(real_mod_file)
-      if fp is not None:
-        with _IMPORT_LOCK:
-          # Only record the hash on first load (or after eviction clears the
-          # prior entry); never overwrite a loaded module's fingerprint with a
-          # mid-run disk edit that was not actually reloaded.
-          _LOADED_MODULE_HASHES.setdefault(real_mod_file, fp)
-    return module
-
-  def _ensure_local_sys_path_locked(self, *, prepend: bool = True) -> list[str]:
-    """Ensures manifest-local import roots are on `sys.path` under `_IMPORT_LOCK`."""
-    candidate_dirs = [os.getcwd()]
-    local_roots: list[str] = []
-    if self.lightflow_path:
-      resolved_wf = schema.resolve_lightflow_path(self.lightflow_path)
-      wf_dir = os.path.dirname(os.path.abspath(resolved_wf))
-      pkg_root = wf_dir
-      while os.path.isfile(os.path.join(pkg_root, "__init__.py")):
-        parent = os.path.dirname(pkg_root)
-        if parent == pkg_root:
-          break
-        pkg_root = parent
-      if pkg_root != wf_dir:
-        candidate_dirs.insert(0, pkg_root)
-        local_roots.append(pkg_root)
-      candidate_dirs.insert(0, wf_dir)
-      local_roots.insert(0, wf_dir)
-    desired: list[str] = []
-    for candidate_dir in candidate_dirs:
-      if (
-          candidate_dir
-          and os.path.isdir(candidate_dir)
-          and candidate_dir not in desired
-      ):
-        desired.append(candidate_dir)
-    if desired:
-      if prepend:
-        if sys.path[: len(desired)] != desired:
-          desired_set = set(desired)
-          sys.path[:] = desired + [p for p in sys.path if p not in desired_set]
-      else:
-        existing = set(sys.path)
-        for candidate_dir in desired:
-          if candidate_dir not in existing:
-            sys.path.append(candidate_dir)
-            existing.add(candidate_dir)
-    return local_roots
 
   def _evict_stale_local_module_locked(
       self, module_path: str, parts: list[str], local_roots: list[str]
   ) -> None:
     """Evicts shadowed or modified manifest-local modules under `_IMPORT_LOCK`."""
-    for root in local_roots:
-      local_py = os.path.join(root, *parts) + ".py"
-      local_pkg = os.path.join(root, *parts, "__init__.py")
-      top_pkg = parts[0]
-      top_pkg_init = os.path.join(root, top_pkg, "__init__.py")
-      if (
-          os.path.isfile(local_py)
-          or os.path.isfile(local_pkg)
-          or os.path.isfile(top_pkg_init)
-      ):
-        target_mod = sys.modules.get(module_path)
-        existing = target_mod or sys.modules.get(top_pkg)
-        existing_file = (
-            getattr(existing, "__file__", None) if existing else None
-        )
-        target_file = (
-            getattr(target_mod, "__file__", None)
-            if target_mod is not None
-            else existing_file
-        )
-        if existing is not None:
-          if existing_file:
-            in_same_root = _path_is_within_root(root, existing_file)
-          else:
-            # PEP 420 namespace packages have `__file__ = None`; check their
-            # search locations so concurrent sibling imports never evict an
-            # active local namespace package.
-            raw_paths = getattr(existing, "__path__", None)
-            if not raw_paths:
-              spec = getattr(existing, "__spec__", None)
-              raw_paths = getattr(spec, "submodule_search_locations", None)
-            search_paths = [p for p in raw_paths or () if isinstance(p, str)]
-            in_same_root = bool(search_paths) and _path_is_within_root(
-                root, search_paths[0]
-            )
-          stale_on_disk = False
-          if in_same_root and target_file and os.path.isfile(target_file):
-            real_target = os.path.realpath(target_file)
-            current_fp = _file_fingerprint(real_target)
-            prev_fp = _LOADED_MODULE_HASHES.get(real_target)
-            if (
-                prev_fp is not None
-                and current_fp is not None
-                and current_fp != prev_fp
-            ):
-              stale_on_disk = True
-          if not in_same_root or stale_on_disk:
-            for mod_name in list(sys.modules):
-              if mod_name == top_pkg or mod_name.startswith(top_pkg + "."):
-                evicted = sys.modules.pop(mod_name, None)
-                evicted_file = getattr(evicted, "__file__", None)
-                if evicted_file:
-                  _LOADED_MODULE_HASHES.pop(
-                      os.path.realpath(evicted_file), None
-                  )
-                  if stale_on_disk and _path_is_within_root(root, evicted_file):
-                    try:
-                      pyc_path = importlib.util.cache_from_source(evicted_file)
-                      if os.path.isfile(pyc_path):
-                        os.remove(pyc_path)
-                    except (OSError, ValueError, NotImplementedError):
-                      # Best-effort bytecode cache invalidation on read-only FS.
-                      pass
-            if stale_on_disk and target_file:
-              _LOADED_MODULE_HASHES.pop(os.path.realpath(target_file), None)
-            importlib.invalidate_caches()
-        break
+    local_imports.evict_stale_local_module_locked(
+        module_path, parts, local_roots
+    )
 
   def _prepare_parallel_imports(self) -> None:
-    """Prepares `sys.path` and evicts stale local packages before parallel runs.
-
-    Running this once on the coordinator before spawning the worker pool
-    ensures `sys.path` is ready on cold starts and no worker evicts a shared
-    top-level package while a sibling worker is mid-`importlib.import_module`.
-    """
-    if self.allowed_import_prefixes is not None:
-      return
-    seen: set[str] = set()
-    with _IMPORT_LOCK:
-      local_roots = self._ensure_local_sys_path_locked(
-          prepend=(_PARALLEL_IMPORT_DEPTH <= 0)
-      )
-      if _PARALLEL_IMPORT_DEPTH > 0:
-        return
-      for action_id, python_import in self._action_imports.items():
-        try:
-          module_path, _ = self.validate_import_path(action_id, python_import)
-        except EngineError:
-          continue
-        if module_path in seen:
-          continue
-        seen.add(module_path)
-        parts = module_path.split(".")
-        if module_path in sys.modules or parts[0] in sys.modules:
-          self._evict_stale_local_module_locked(module_path, parts, local_roots)
+    """Prepares `sys.path` and evicts stale local packages before parallel runs."""
+    local_imports.prepare_parallel_imports(
+        lightflow_path=self.lightflow_path,
+        allowed_import_prefixes=self.allowed_import_prefixes,
+        action_imports=self._action_imports,
+        validate_import_path=self.validate_import_path,
+    )
 
   @contextlib.contextmanager
   def _parallel_import_scope(self):
     """Prepares local imports and freezes eviction for a parallel run."""
-    if self.allowed_import_prefixes is not None:
+    with local_imports.parallel_import_scope(
+        lightflow_path=self.lightflow_path,
+        allowed_import_prefixes=self.allowed_import_prefixes,
+        action_imports=self._action_imports,
+        validate_import_path=self.validate_import_path,
+    ):
       yield
-      return
-    global _PARALLEL_IMPORT_DEPTH
-    with _IMPORT_LOCK:
-      self._prepare_parallel_imports()
-      _PARALLEL_IMPORT_DEPTH += 1
-    try:
-      yield
-    finally:
-      with _IMPORT_LOCK:
-        _PARALLEL_IMPORT_DEPTH = max(0, _PARALLEL_IMPORT_DEPTH - 1)
 
   def _missing_dependency_hint(self) -> str:
     """Completes "imports 'x', which ..." when an action's import is missing."""
@@ -872,8 +605,8 @@ class ActionExecutorMixin:
     except Exception as e:  # pylint: disable=broad-exception-caught
       # Non-serializable return values are deterministic contract bugs; raise
       # EngineError so retry_policy fails fast without repeating side effects.
-      shown_err = self._redact(
-          str(e), {"_in": payload_dict, "_out": payload_res}
+      shown_err = self.redact_text(
+          str(e), payload_dict, stage_outputs=(effective_output,)
       )
       raise EngineError(
           f"Action '{action_id}' returned a non-serializable payload:"
@@ -959,8 +692,8 @@ class ActionExecutorMixin:
       try:
         payload_lib.validate_payload_serializable(effective_output)
       except Exception as e:  # pylint: disable=broad-exception-caught
-        shown_err = self._redact(
-            str(e), {"_in": payload_dict, "_out": payload_res}
+        shown_err = self.redact_text(
+            str(e), payload_dict, stage_outputs=(effective_output,)
         )
         self.last_dry_run_error = (
             f"Action '{action.action_id}' returned a non-serializable payload:"
@@ -975,6 +708,24 @@ class ActionExecutorMixin:
       )
       return None
 
+  def execute_action_once(
+      self,
+      stage_name: str,
+      action: schema.PythonAction,
+      payload_dict: dict[str, Any],
+      *,
+      timeout: Optional[int] = None,
+      include_self_output: bool = False,
+  ) -> tuple[dict[str, Any], str]:
+    """Public single-attempt action runner (used by read-only `replay`)."""
+    return self._execute_action_with_timeout(
+        stage_name,
+        action,
+        payload_dict,
+        timeout=timeout,
+        include_self_output=include_self_output,
+    )
+
   def _execute_action_with_timeout(
       self,
       stage_name: str,
@@ -986,63 +737,22 @@ class ActionExecutorMixin:
       include_self_output: bool = False,
   ) -> tuple[dict[str, Any], str]:
     """Runs `_execute_action` optionally bounded by timeout / `cancel_event`."""
-    _raise_if_cancelled(cancel_event)
-    has_timeout = bool(timeout and timeout > 0)
-    if not has_timeout:
-      try:
-        res = self._execute_action(
-            stage_name,
-            action,
-            payload_dict,
-            include_self_output=include_self_output,
-        )
-      except Exception:
-        if cancel_event is not None and cancel_event.is_set():
-          raise _RunCancelledError() from None
-        raise
-      _raise_if_cancelled(cancel_event)
-      return res
-
-    result_queue: queue.Queue[tuple[bool, Any]] = queue.Queue()
-
-    def run_worker():
-      try:
-        res = self._execute_action(
-            stage_name,
-            action,
-            payload_dict,
-            include_self_output=include_self_output,
-        )
-        result_queue.put((True, res))
-      except BaseException as exc:  # pylint: disable=broad-exception-caught
-        result_queue.put((False, exc))
-
-    # Note: Python daemon threads cannot be forcibly terminated. Running on a
-    # daemon thread lets timeouts unwind promptly without blocking exit.
-    worker = threading.Thread(
-        target=run_worker, daemon=True, name=f"lightflow-stage-{stage_name}"
+    return _run_callable_with_timeout(
+        self._execute_action,
+        args=(stage_name, action, payload_dict),
+        kwargs={"include_self_output": include_self_output},
+        timeout=timeout,
+        cancel_event=cancel_event,
+        thread_name=f"lightflow-stage-{stage_name}",
+        timeout_message=(
+            f"Stage '{stage_name}' exceeded timeout_seconds={timeout}. ⚠️ Its"
+            " worker thread keeps running until the process exits; a retry or"
+            " rollback is only attempted once it has finished."
+        ),
+        empty_message=(
+            f"Stage '{stage_name}' worker finished without returning a result."
+        ),
     )
-    worker.start()
-    assert timeout is not None
-    deadline = time.monotonic() + timeout
-    _join_or_cancel(worker, deadline, cancel_event)
-    if worker.is_alive():
-      err = StageTimeoutError(
-          f"Stage '{stage_name}' exceeded timeout_seconds={timeout}. ⚠️ Its"
-          " worker thread keeps running until the process exits; a retry or"
-          " rollback is only attempted once it has finished."
-      )
-      err.worker = worker
-      raise err
-    try:
-      success, res = result_queue.get_nowait()
-    except queue.Empty as e:
-      raise EngineError(
-          f"Stage '{stage_name}' worker finished without returning a result."
-      ) from e
-    if not success:
-      raise res
-    return res
 
   def _run_rollback(
       self,

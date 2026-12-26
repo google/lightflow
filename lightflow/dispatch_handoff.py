@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import os
-from typing import Any, Optional, TYPE_CHECKING
+from typing import Any, NoReturn, Optional
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -33,11 +33,9 @@ except ImportError:
   from lightflow import subagent_dispatch  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
-# pylint: disable=protected-access
 LightflowRunFailedError = state_lib.LightflowRunFailedError
 LightflowSubagentDispatchedError = state_lib.LightflowSubagentDispatchedError
 PassportManager = state_lib.PassportManager
-_continue_command = state_lib._continue_command
 
 
 def _bundle_exists_on_disk(dispatch_dir: str, dispatch_id: str) -> bool:
@@ -58,38 +56,139 @@ def _bundle_exists_on_disk(dispatch_dir: str, dispatch_id: str) -> bool:
   )
 
 
-def _requests_from_manifest(
-    manifest_path: str, stage_names: list[str]
-) -> Optional[list[subagent_dispatch.SubagentDispatchRequest]]:
-  """Rebuilds `SubagentDispatchRequest` objects from a verified manifest."""
-  return subagent_dispatch.load_requests_from_manifest(
-      manifest_path, stage_names
+def _verify_dispatched_protected_baselines(
+    runner: engine.LightflowEngine,
+    passport: schema.Passport,
+    dispatched: list[str],
+) -> tuple[
+    list[str],
+    list[str],
+    Optional[dict[str, Any]],
+    list[tuple[str, str]],
+]:
+  """Fail-closed check that dispatched stages have persisted baselines."""
+  baseline_failures: list[str] = []
+  failed_stages: set[str] = set()
+  baseline_payload: Optional[dict[str, Any]] = None
+  prep_rb_notifs: list[tuple[str, str]] = []
+  for s_name in dispatched:
+    st_proto = runner.get_stage(s_name)
+    expected_prot = (
+        engine.effective_stage_protected_paths(runner.lightflow, st_proto)
+        if st_proto is not None
+        else ()
+    )
+    if not expected_prot:
+      continue
+    try:
+      runner.validate_persisted_protected_baseline(
+          s_name, passport, expected_prot
+      )
+    except engine.EngineError as be:
+      if baseline_payload is None:
+        baseline_payload = engine.payload_to_dict(passport.payload)
+      err_text = runner.record_subagent_failure(
+          s_name,
+          st_proto,
+          passport,
+          baseline_payload,
+          f"Protected path verification failed: {be}",
+          pending_notifications=prep_rb_notifs,
+          announce=False,
+          clear_pending=True,
+      )
+      baseline_failures.append(f"{s_name}: {err_text}")
+      failed_stages.add(s_name)
+  remaining = (
+      [s for s in dispatched if s not in failed_stages]
+      if failed_stages
+      else dispatched
   )
+  return remaining, baseline_failures, baseline_payload, prep_rb_notifs
 
 
-class DispatchHandoffMixin:
+def _try_reuse_existing_bundle(
+    runner: engine.LightflowEngine,
+    dispatch_dir: str,
+    dids: list[str],
+    dispatched: list[str],
+    *,
+    eff_mc: int,
+    resume_cmd: str,
+) -> Optional[
+    tuple[
+        subagent_dispatch.SubagentDispatchBundle,
+        list[subagent_dispatch.SubagentDispatchRequest],
+    ]
+]:
+  """Reuses an existing on-disk bundle when all stages share one batch."""
+  has_fresh_pending = any(
+      runner.has_pending_subagent_request(s_name) for s_name in dispatched
+  )
+  if len(dids) != 1 or has_fresh_pending:
+    return None
+  existing = subagent_dispatch.load_existing_bundle(
+      dispatch_dir,
+      dids[0],
+      dispatched,
+      max_concurrency=eff_mc,
+      resume_command=resume_cmd,
+  )
+  if existing is None:
+    return None
+  loaded_reqs = subagent_dispatch.load_requests_from_manifest(
+      existing.manifest_path, dispatched
+  )
+  if loaded_reqs is None:
+    return None
+  for s_name in dispatched:
+    runner.consume_pending_subagent_request(s_name)
+  return existing, loaded_reqs
+
+
+def _stamp_coalesced_dispatches(
+    runner: engine.LightflowEngine,
+    passport: schema.Passport,
+    latest_stamp: dict[str, schema.Stamp],
+    target_stages: list[str],
+    dispatch_id: str,
+) -> bool:
+  """Stamps stages newly coalesced into `dispatch_id`."""
+  updated = False
+  for s_name in target_stages:
+    st = latest_stamp.get(s_name)
+    if st is not None and getattr(st, "dispatch_id", "") == dispatch_id:
+      continue
+    rep_attempt, _ = engine.latest_subagent_repair_feedback(
+        passport, s_name, across_dispatches=True
+    )
+    st_proto = runner.get_stage(s_name)
+    if st_proto is not None and st_proto.subagent_action:
+      rep_max = engine.effective_subagent_max_repairs(st_proto.subagent_action)
+    else:
+      rep_max = 0
+    if rep_attempt > 0 and rep_max >= rep_attempt:
+      rep_label = (
+          f" (repair {rep_attempt}/{rep_max}, dispatch_id={dispatch_id})"
+      )
+    elif rep_attempt > 0:
+      rep_label = f" (repair {rep_attempt}, dispatch_id={dispatch_id})"
+    else:
+      rep_label = f" (dispatch_id={dispatch_id})"
+    new_st = engine.add_stamp(
+        passport,
+        s_name,
+        schema.StampStatus.PENDING,
+        f"Dispatched for isolated subagent execution{rep_label}.",
+        reason=schema.Stamp.SUBAGENT_DISPATCH,
+    )
+    new_st.dispatch_id = dispatch_id
+    updated = True
+  return updated
+
+
+class DispatchHandoffMixin(state_lib.CLIRunnerHost):
   """Mixin handling exit-6 dispatch bundles, receipt ingest, and notifications."""
-
-  if TYPE_CHECKING:
-    _last_json_result: Optional[dict[str, Any]]
-
-    # pylint: disable=unused-argument,missing-function-docstring
-    def _record_passport_json_result(
-        self,
-        runner: engine.LightflowEngine,
-        ordered_stages: list[str],
-        passport: schema.Passport,
-        pm: PassportManager,
-        *,
-        state: str,
-        error: str = "",
-        env_note: str = "",
-        bundle: Any = None,
-        resume_command: Optional[str] = None,
-    ) -> None:
-      ...
-
-    # pylint: enable=unused-argument,missing-function-docstring
 
   def _send_status_notification(
       self,
@@ -143,7 +242,7 @@ class DispatchHandoffMixin:
     )
     engine.safe_print(f"\nExecution Failed: {redacted_err}")
     self._last_json_result = {
-        "lightflow": runner.workflow.name,
+        "lightflow": runner.lightflow.name,
         "log_id": runner.log_id,
         "state_dir": getattr(runner, "cli_state_dir", None),
         "state": "FAILED",
@@ -213,6 +312,39 @@ class DispatchHandoffMixin:
       ingested.append(s_name)
     return ingested
 
+  def _fail_dispatch_preparation(
+      self,
+      runner: engine.LightflowEngine,
+      passport: schema.Passport,
+      pm: PassportManager,
+      failures: list[str],
+      *,
+      bundle: Optional[subagent_dispatch.SubagentDispatchBundle] = None,
+  ) -> NoReturn:
+    """Notifies, prints, records JSON, and raises for dispatch prep failures."""
+    headline = (
+        "Lightflow failed while preparing subagent dispatch:"
+        f" {'; '.join(failures)}"
+    )
+    self._send_status_notification(runner, passport, headline, is_failed=True)
+    print(f"\n{headline}")
+    if bundle is not None:
+      print(
+          f"  Also dispatched subagent stage(s) [{bundle.dispatch_id}]:"
+          f" {', '.join(bundle.stage_names)}"
+      )
+      print(f"  Dispatch manifest: {bundle.manifest_path}")
+    self._record_passport_json_result(
+        runner,
+        [s.name for s in runner.lightflow.stages],
+        passport,
+        pm,
+        state="FAILED",
+        error=headline,
+        bundle=bundle,
+    )
+    raise LightflowRunFailedError(headline, already_reported=True)
+
   def _materialize_dispatched_bundle(
       self,
       runner: engine.LightflowEngine,
@@ -246,95 +378,40 @@ class DispatchHandoffMixin:
     dispatch_dir = subagent_dispatch.dispatch_dir_for_run(
         pm.resolved_path, prior_inflight_stages=prior_inflight
     )
-    resume_cmd = _continue_command(
+    resume_cmd = state_lib.continue_command(
         runner,
         pm.workflow_id,
         include_lightflow=not passport.lightflow_path,
     )
-    eff_mc = engine.effective_max_concurrency(runner.workflow, max_concurrency)
+    eff_mc = engine.effective_max_concurrency(runner.lightflow, max_concurrency)
 
     bundle: Optional[subagent_dispatch.SubagentDispatchBundle] = None
     requests: list[subagent_dispatch.SubagentDispatchRequest] = []
     # Single pre-pass fail-closed check: any dispatched stage with declared
     # protected_paths must already carry a valid, complete pre-dispatch
     # baseline snapshot.
-    baseline_failures: list[str] = []
-    failed_baseline_stages: set[str] = set()
-    baseline_payload: Optional[dict[str, Any]] = None
-    prep_rb_notifs: list[tuple[str, str]] = []
-    for s_name in dispatched:
-      st_proto = runner.get_stage(s_name)
-      expected_prot = (
-          engine.effective_stage_protected_paths(runner.workflow, st_proto)
-          if st_proto is not None
-          else ()
-      )
-      if expected_prot:
-        try:
-          runner.validate_persisted_protected_baseline(
-              s_name, passport, expected_prot
-          )
-        except engine.EngineError as be:
-          if baseline_payload is None:
-            baseline_payload = engine.payload_to_dict(passport.payload)
-          err_text = runner.record_subagent_failure(
-              s_name,
-              st_proto,
-              passport,
-              baseline_payload,
-              f"Protected path verification failed: {be}",
-              pending_notifications=prep_rb_notifs,
-              announce=False,
-              clear_pending=True,
-          )
-          baseline_failures.append(f"{s_name}: {err_text}")
-          failed_baseline_stages.add(s_name)
-    if failed_baseline_stages:
-      dispatched = [s for s in dispatched if s not in failed_baseline_stages]
-      if not dispatched:
-        pm.save_passport(passport)
-        for title, msg in prep_rb_notifs:
-          engine.send_notification(title, msg)
-        if not fail_immediately:
-          return None
-        headline = (
-            "Lightflow failed while preparing subagent dispatch:"
-            f" {'; '.join(baseline_failures)}"
-        )
-        self._send_status_notification(
-            runner, passport, headline, is_failed=True
-        )
-        print(f"\n{headline}")
-        self._record_passport_json_result(
-            runner,
-            [s.name for s in runner.workflow.stages],
-            passport,
-            pm,
-            state="FAILED",
-            error=headline,
-        )
-        raise LightflowRunFailedError(headline, already_reported=True)
-
-    has_fresh_pending = any(
-        runner.has_pending_subagent_request(s_name) for s_name in dispatched
+    dispatched, baseline_failures, baseline_payload, prep_rb_notifs = (
+        _verify_dispatched_protected_baselines(runner, passport, dispatched)
     )
-    if len(dids) == 1 and not has_fresh_pending and not baseline_failures:
-      existing = subagent_dispatch.load_existing_bundle(
+    if baseline_failures and not dispatched:
+      pm.save_passport(passport)
+      for title, msg in prep_rb_notifs:
+        engine.send_notification(title, msg)
+      if not fail_immediately:
+        return None
+      self._fail_dispatch_preparation(runner, passport, pm, baseline_failures)
+
+    if not baseline_failures:
+      reused = _try_reuse_existing_bundle(
+          runner,
           dispatch_dir,
-          dids[0],
+          dids,
           dispatched,
-          max_concurrency=eff_mc,
-          resume_command=resume_cmd,
+          eff_mc=eff_mc,
+          resume_cmd=resume_cmd,
       )
-      if existing is not None:
-        loaded_reqs = _requests_from_manifest(
-            existing.manifest_path, dispatched
-        )
-        if loaded_reqs is not None:
-          for s_name in dispatched:
-            runner.consume_pending_subagent_request(s_name)
-          bundle = existing
-          requests = loaded_reqs
+      if reused is not None:
+        bundle, requests = reused
 
     if bundle is None:
       if len(dids) == 1 and not _bundle_exists_on_disk(dispatch_dir, dids[0]):
@@ -388,38 +465,9 @@ class DispatchHandoffMixin:
         requests.append(req)
       target_stages = [req.stage_name for req in requests]
       if target_stages:
-        updated = False
-        for s_name in target_stages:
-          st = latest_stamp.get(s_name)
-          if st is None or getattr(st, "dispatch_id", "") != dispatch_id:
-            rep_attempt, _ = engine.latest_subagent_repair_feedback(
-                passport, s_name, across_dispatches=True
-            )
-            st_proto = runner.get_stage(s_name)
-            if st_proto is not None and st_proto.subagent_action:
-              rep_max = engine.effective_subagent_max_repairs(
-                  st_proto.subagent_action
-              )
-            else:
-              rep_max = 0
-            if rep_attempt > 0 and rep_max >= rep_attempt:
-              rep_label = (
-                  f" (repair {rep_attempt}/{rep_max},"
-                  f" dispatch_id={dispatch_id})"
-              )
-            elif rep_attempt > 0:
-              rep_label = f" (repair {rep_attempt}, dispatch_id={dispatch_id})"
-            else:
-              rep_label = f" (dispatch_id={dispatch_id})"
-            new_st = engine.add_stamp(
-                passport,
-                s_name,
-                schema.StampStatus.PENDING,
-                f"Dispatched for isolated subagent execution{rep_label}.",
-                reason=schema.Stamp.SUBAGENT_DISPATCH,
-            )
-            new_st.dispatch_id = dispatch_id
-            updated = True
+        updated = _stamp_coalesced_dispatches(
+            runner, passport, latest_stamp, target_stages, dispatch_id
+        )
         if updated or prep_failures:
           pm.save_passport(passport)
           for title, msg in prep_rb_notifs:
@@ -427,7 +475,7 @@ class DispatchHandoffMixin:
         bundle = subagent_dispatch.write_dispatch_bundle(
             dispatch_dir,
             dispatch_id,
-            runner.workflow.name,
+            runner.lightflow.name,
             requests,
             max_concurrency=eff_mc,
             resume_command=resume_cmd,
@@ -444,30 +492,9 @@ class DispatchHandoffMixin:
           if bundle is None:
             return None
           return bundle, requests, resume_cmd, eff_mc
-        headline = (
-            "Lightflow failed while preparing subagent dispatch:"
-            f" {'; '.join(prep_failures)}"
+        self._fail_dispatch_preparation(
+            runner, passport, pm, prep_failures, bundle=bundle
         )
-        self._send_status_notification(
-            runner, passport, headline, is_failed=True
-        )
-        print(f"\n{headline}")
-        if bundle is not None:
-          print(
-              f"  Also dispatched subagent stage(s) [{bundle.dispatch_id}]:"
-              f" {', '.join(bundle.stage_names)}"
-          )
-          print(f"  Dispatch manifest: {bundle.manifest_path}")
-        self._record_passport_json_result(
-            runner,
-            [s.name for s in runner.workflow.stages],
-            passport,
-            pm,
-            state="FAILED",
-            error=headline,
-            bundle=bundle,
-        )
-        raise LightflowRunFailedError(headline, already_reported=True)
     if bundle is None:
       return None
     return bundle, requests, resume_cmd, eff_mc
@@ -487,7 +514,7 @@ class DispatchHandoffMixin:
   ) -> None:
     """Prints the exit-6 subagent dispatch handoff and raises exit 6."""
     banner = subagent_dispatch.format_dispatch_handoff(
-        runner.workflow.name,
+        runner.lightflow.name,
         bundle,
         requests,
         resume_command=resume_cmd,
