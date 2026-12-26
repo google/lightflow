@@ -203,6 +203,33 @@ def _consume_entry_budget(budget: list[int], raw_path: str) -> None:
     )
 
 
+def _hash_file_with_budget(
+    file_path: str,
+    raw_path: str,
+    *,
+    budget: list[int],
+    error_subject: str,
+    error_path: Optional[str] = None,
+) -> str:
+  """Consumes entry/byte budgets and returns the SHA-256 hex digest of a file."""
+  _consume_entry_budget(budget, raw_path)
+  limit_label = (
+      f"{_MAX_PROTECTED_TOTAL_BYTES // (1024 * 1024)} MiB total protected_paths"
+  )
+  try:
+    hex_digest, nbytes = hash_file_sha256(
+        file_path, max_bytes=budget[1], limit_label=limit_label
+    )
+  except OSError as e:
+    shown_path = raw_path if error_path is None else error_path
+    raise EngineError(
+        f"Cannot read {error_subject} '{_safe_err_text(shown_path)}':"
+        f" {_safe_err_text(e)}"
+    ) from e
+  budget[1] -= nbytes
+  return hex_digest
+
+
 def _hash_dir_tree(
     abs_path: str,
     raw_path: str,
@@ -211,9 +238,6 @@ def _hash_dir_tree(
 ) -> str:
   """Computes a deterministic SHA-256 hex digest of a directory tree."""
   tree_hash = hashlib.sha256()
-  limit_label = (
-      f"{_MAX_PROTECTED_TOTAL_BYTES // (1024 * 1024)} MiB total protected_paths"
-  )
 
   def _walk_dir(cur_dir: str, rel_root: str) -> None:
     tree_hash.update(_encode_path_record(f"D:{rel_root}\0"))
@@ -256,17 +280,13 @@ def _hash_dir_tree(
       elif stat.S_ISREG(mode):
         if name.endswith(".pyc"):
           continue
-        _consume_entry_budget(budget, raw_path)
-        try:
-          fhex, nbytes = hash_file_sha256(
-              epath, max_bytes=budget[1], limit_label=limit_label
-          )
-        except OSError as e:
-          raise EngineError(
-              f"Cannot read protected file '{_safe_err_text(epath)}':"
-              f" {_safe_err_text(e)}"
-          ) from e
-        budget[1] -= nbytes
+        fhex = _hash_file_with_budget(
+            epath,
+            raw_path,
+            budget=budget,
+            error_subject="protected file",
+            error_path=epath,
+        )
         tree_hash.update(_encode_path_record(f"F:{rel_entry}:{fhex}\0"))
       else:
         _consume_entry_budget(budget, raw_path)
@@ -329,22 +349,12 @@ def _snapshot_single_path(
         ) from e
     else:
       if stat.S_ISREG(target_st.st_mode):
-        _consume_entry_budget(budget, raw_path)
-        try:
-          hex_digest, nbytes = hash_file_sha256(
-              abs_path,
-              max_bytes=budget[1],
-              limit_label=(
-                  f"{_MAX_PROTECTED_TOTAL_BYTES // (1024 * 1024)} MiB total"
-                  " protected_paths"
-              ),
-          )
-        except OSError as e:
-          raise EngineError(
-              "Cannot read protected symlink target"
-              f" '{_safe_err_text(raw_path)}': {_safe_err_text(e)}"
-          ) from e
-        budget[1] -= nbytes
+        hex_digest = _hash_file_with_budget(
+            abs_path,
+            raw_path,
+            budget=budget,
+            error_subject="protected symlink target",
+        )
         target_digest = f"file:{hex_digest}"
       elif stat.S_ISDIR(target_st.st_mode):
         target_digest = "dir:" + _hash_dir_tree(
@@ -355,22 +365,12 @@ def _snapshot_single_path(
     return f"symlink:{_safe_err_text(link_target)}|{target_digest}"
 
   if stat.S_ISREG(mode):
-    _consume_entry_budget(budget, raw_path)
-    try:
-      hex_digest, nbytes = hash_file_sha256(
-          abs_path,
-          max_bytes=budget[1],
-          limit_label=(
-              f"{_MAX_PROTECTED_TOTAL_BYTES // (1024 * 1024)} MiB total"
-              " protected_paths"
-          ),
-      )
-    except OSError as e:
-      raise EngineError(
-          f"Cannot read protected file '{_safe_err_text(raw_path)}':"
-          f" {_safe_err_text(e)}"
-      ) from e
-    budget[1] -= nbytes
+    hex_digest = _hash_file_with_budget(
+        abs_path,
+        raw_path,
+        budget=budget,
+        error_subject="protected file",
+    )
     return f"file:{hex_digest}"
 
   if stat.S_ISDIR(mode):

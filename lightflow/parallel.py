@@ -53,9 +53,9 @@ _PrepKind = executor_lib._PrepKind
 _PreparedStage = executor_lib._PreparedStage
 _DeferredSubagentDispatch = executor_lib._DeferredSubagentDispatch
 _StageOutcome = executor_lib._StageOutcome
-_is_gate_stage = executor_lib._is_gate_stage
-_is_polling_stage = executor_lib._is_polling_stage
-_is_subagent_stage = executor_lib._is_subagent_stage
+is_gate_stage = executor_lib.is_gate_stage
+is_polling_stage = executor_lib.is_polling_stage
+is_subagent_stage = executor_lib.is_subagent_stage
 
 if TYPE_CHECKING:
   # pylint: disable=unused-argument,missing-function-docstring
@@ -253,10 +253,10 @@ class _ParallelRun:
     for idx, stage_name in enumerate(runnable):
       stage_proto = self._engine.get_stage(stage_name)
       is_inline = (
-          _is_gate_stage(stage_proto)
+          is_gate_stage(stage_proto)
           or self._engine.is_loop_collector(stage_name)
           or (
-              _is_subagent_stage(stage_proto)
+              is_subagent_stage(stage_proto)
               and self._engine._subagent_executor is None
           )
       )
@@ -264,7 +264,7 @@ class _ParallelRun:
         remaining_ready.append(stage_name)
         continue
 
-      is_polling = _is_polling_stage(stage_proto)
+      is_polling = is_polling_stage(stage_proto)
       pending_notifications: list[tuple[str, str]] = []
       prep_kind = _PrepKind.DEFERRED
       prepared = None

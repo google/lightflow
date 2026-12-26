@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import math
 import threading
 import time
@@ -50,7 +51,6 @@ effective_waiting_instructions_expr = (
 )
 add_stamp = payload_lib.add_stamp
 payload_to_dict = payload_lib.payload_to_dict
-set_payload = payload_lib.set_payload
 _COMPLETED = payload_lib._COMPLETED
 _FAILED = payload_lib._FAILED
 _RunCancelledError = executor_lib._RunCancelledError
@@ -102,14 +102,199 @@ def poll_tick_budget(
   return budget, True
 
 
+@dataclasses.dataclass(frozen=True)
+class _PollConfig:
+  """Resolved polling runtime thresholds and tick action for one stage."""
+
+  action: schema.PythonAction
+  interval: int
+  timeout: int
+  max_attempts: int
+  tick_timeout: Optional[int]
+  yield_after_first_tick: bool
+  wait_cap_active: bool
+  max_poll_wait_seconds: Optional[int]
+
+
+def _resolve_poll_config(
+    stage_name: str,
+    stage: schema.Stage,
+    max_poll_wait_seconds: Optional[int],
+) -> tuple[Optional[_PollConfig], Optional[_StageOutcome]]:
+  """Resolves polling limits and tick action, or returns a FAILED outcome."""
+  policy = stage.polling_policy
+  assert policy is not None
+  # pylint: disable=g-long-ternary
+  interval = (
+      policy.interval_seconds
+      if policy.HasField("interval_seconds")
+      and policy.interval_seconds is not None
+      else 30
+  )
+  timeout = (
+      policy.timeout_seconds
+      if policy.HasField("timeout_seconds")
+      and policy.timeout_seconds is not None
+      else 3600
+  )
+  # pylint: enable=g-long-ternary
+  yield_after_first_tick = False
+  wait_cap_active = False
+  if max_poll_wait_seconds is not None:
+    if max_poll_wait_seconds <= 0:
+      yield_after_first_tick = True
+    elif timeout <= 0 or max_poll_wait_seconds < timeout:
+      timeout = max_poll_wait_seconds
+      wait_cap_active = True
+  if (
+      policy.HasField("poll_tick_action")
+      and policy.poll_tick_action is not None
+  ):
+    action = policy.poll_tick_action
+  elif stage.HasField("python_action") and stage.python_action is not None:
+    action = stage.python_action
+  else:
+    err_msg = (
+        f"Stage '{stage_name}' has a polling policy but defines no"
+        " execution actions."
+    )
+    return None, _StageOutcome(
+        stage_name=stage_name,
+        status=_FAILED,
+        message=err_msg,
+        error=EngineError(err_msg),
+    )
+  return (
+      _PollConfig(
+          action=action,
+          interval=interval,
+          timeout=timeout,
+          max_attempts=policy.max_attempts or 0,
+          tick_timeout=(
+              stage.timeout_seconds
+              if stage.HasField("timeout_seconds")
+              else None
+          ),
+          yield_after_first_tick=yield_after_first_tick,
+          wait_cap_active=wait_cap_active,
+          max_poll_wait_seconds=max_poll_wait_seconds,
+      ),
+      None,
+  )
+
+
+def _format_poll_yield_message(
+    stage_name: str,
+    cfg: _PollConfig,
+    elapsed: float,
+    *,
+    in_flight: bool,
+    last_progress_msg: str,
+) -> str:
+  """Formats the human-readable POLL_YIELD message for `stage_name`."""
+  progress_note = (
+      f" (last progress: {last_progress_msg})" if last_progress_msg else ""
+  )
+  if in_flight:
+    if cfg.wait_cap_active:
+      reason_text = (
+          f"reached --max_poll_wait_seconds={cfg.max_poll_wait_seconds} after"
+          f" {elapsed:.1f}s"
+      )
+    else:
+      reason_text = f"polling timed out after {elapsed:.1f}s"
+    return (
+        f"Stage '{stage_name}' {reason_text} while a poll tick was still"
+        f" running{progress_note}. Yielding control back to operator/agent."
+        " State is preserved; the tick's worker thread ends with this process."
+    )
+  if cfg.yield_after_first_tick:
+    return (
+        f"Stage '{stage_name}' reached --max_poll_wait_seconds=0 after 1"
+        f" probe{progress_note}. Yielding control back to operator/agent. State"
+        " is preserved."
+    )
+  if cfg.timeout > 0 and elapsed >= cfg.timeout:
+    if cfg.wait_cap_active:
+      return (
+          f"Stage '{stage_name}' reached"
+          f" --max_poll_wait_seconds={cfg.max_poll_wait_seconds} after"
+          f" {elapsed:.1f}s{progress_note}. Yielding control back to"
+          " operator/agent. State is preserved."
+      )
+    return (
+        f"Stage '{stage_name}' polling timed out after {elapsed:.1f}s waiting"
+        f" for external condition{progress_note}. Yielding control back to"
+        " operator/agent. State is preserved."
+    )
+  return (
+      f"Stage '{stage_name}' polling exceeded max attempts"
+      f" ({cfg.max_attempts}){progress_note}. Yielding control back to"
+      " operator/agent. State is preserved."
+  )
+
+
+class _PollProgressReporter:
+  """Deduplicates identical poll tick progress lines with periodic heartbeats."""
+
+  def __init__(
+      self,
+      stage_name: str,
+      start_time: float,
+      cancel_event: Optional[threading.Event],
+  ) -> None:
+    self._stage_name = stage_name
+    self._start_time = start_time
+    self._cancel_event = cancel_event
+    self._last_printed_msg: Optional[str] = None
+    self._last_print_time = start_time
+    self._suppressed_ticks = 0
+
+  def flush_suppressed(self, elapsed: float) -> None:
+    """Emits a summary line if consecutive identical ticks were suppressed."""
+    if self._suppressed_ticks > 0 and (
+        self._cancel_event is None or not self._cancel_event.is_set()
+    ):
+      notifications.safe_print(
+          f"  ⏳ [{self._stage_name}] ({self._suppressed_ticks} identical"
+          f" tick(s) suppressed, {_format_poll_elapsed(elapsed)} elapsed)",
+          flush=True,
+      )
+      self._suppressed_ticks = 0
+
+  def emit_tick(self, attempts: int, redacted_msg: str, now: float) -> None:
+    """Prints a new progress message or a periodic heartbeat."""
+    if not redacted_msg or (
+        self._cancel_event is not None and self._cancel_event.is_set()
+    ):
+      return
+    elapsed = now - self._start_time
+    if attempts == 1 or redacted_msg != self._last_printed_msg:
+      self.flush_suppressed(elapsed)
+      notifications.safe_print(
+          f"  ⏳ [{self._stage_name}] {redacted_msg}", flush=True
+      )
+      self._last_printed_msg = redacted_msg
+      self._last_print_time = now
+      return
+    self._suppressed_ticks += 1
+    if now - self._last_print_time >= _POLL_HEARTBEAT_INTERVAL_SECONDS:
+      notifications.safe_print(
+          f"  ⏳ [{self._stage_name}] still waiting ({attempts} ticks,"
+          f" {_format_poll_elapsed(elapsed)} elapsed): {redacted_msg}",
+          flush=True,
+      )
+      self._suppressed_ticks = 0
+      self._last_print_time = now
+
+
 class PollingMixin:
   """Mixin providing `polling_policy` tick callbacks, worker loop, and yield."""
 
   if TYPE_CHECKING:
     # pylint: disable=unused-argument,missing-function-docstring
     lightflow: schema.Lightflow
-    workflow: schema.Lightflow
-    _strict_expressions: bool
+    strict_expressions: bool
     _static_secret_values: tuple[str, ...]
 
     def redact_text(
@@ -132,10 +317,17 @@ class PollingMixin:
     ) -> None:
       ...
 
-    def scrub_passport_stamps(
+    def _commit_stage_payload(
         self,
         passport: schema.Passport,
         payload_dict: dict[str, Any],
+        stage_name: str,
+        stage_output: dict[str, Any],
+        *,
+        replace: bool,
+        warn_collisions: bool = True,
+        outputs_only: Optional[bool] = None,
+        pre_payload: Optional[dict[str, Any]] = None,
     ) -> None:
       ...
 
@@ -154,7 +346,7 @@ class PollingMixin:
     def snapshot_stage_protected_paths(self, stage_name: str) -> dict[str, str]:
       ...
 
-    def _verify_protected_baseline_error(
+    def verify_protected_baseline_error(
         self,
         stage_name: str,
         baseline: dict[str, str],
@@ -231,12 +423,14 @@ class PollingMixin:
       with lock if lock is not None else contextlib.nullcontext():
         _raise_if_cancelled(cancel_event)
         p_dict = payload_to_dict(passport.payload)
-        self.scrub_passport_stamps(passport, p_dict)
         if message and self.lightflow.secret_keys:
           # Redact against both pre-mutation `p_dict` (for overwritten secrets)
           # and `new_payload` (for secrets introduced on this tick).
-          message = self._redact(message, {"_in": p_dict, "_out": new_payload})
-        self.apply_stage_result(
+          message = self.redact_text(
+              message, p_dict, stage_outputs=(new_payload,)
+          )
+        self._commit_stage_payload(
+            passport,
             p_dict,
             s_name,
             new_payload,
@@ -245,7 +439,6 @@ class PollingMixin:
         )
         if message:
           pending_stamp.message = message
-        set_payload(passport.payload, p_dict)
         if save_callback:
           save_callback(passport)
 
@@ -259,6 +452,51 @@ class PollingMixin:
             save_callback(passport)
 
     return on_poll_tick, on_poll_instructions
+
+  def _evaluate_poll_waiting_instructions(
+      self,
+      stage_name: str,
+      stage: schema.Stage,
+      policy: schema.PollingPolicy,
+      local_payload: dict[str, Any],
+      *,
+      secret_snapshots: Sequence[dict[str, Any]],
+      ancestor_statuses: Optional[Mapping[str, str]],
+      cancel_event: Optional[threading.Event],
+  ) -> tuple[str, Optional[_StageOutcome]]:
+    """Evaluates optional waiting guidance, returning `(text, fail_outcome)`."""
+    if not (
+        policy.waiting_instructions or policy.waiting_instructions_template
+    ):
+      return "", None
+    try:
+      wait_expr = effective_waiting_instructions_expr(policy)
+      evaluated_wait = evaluate_cel(
+          wait_expr,
+          local_payload,
+          strict=self.strict_expressions,
+          stage_statuses=ancestor_statuses,
+      )
+      waiting_instr = (
+          str(evaluated_wait).strip() if evaluated_wait is not None else ""
+      )
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      return "", self._fail_outcome(
+          stage_name,
+          stage,
+          local_payload,
+          "Waiting instructions evaluation failed:"
+          f" {e}\n{traceback.format_exc()}",
+          cancel_event=cancel_event,
+          extra_redaction_payloads=secret_snapshots,
+      )
+    if waiting_instr and (
+        self.lightflow.secret_keys or self._static_secret_values
+    ):
+      waiting_instr = self.redact_text(
+          waiting_instr, local_payload, *secret_snapshots
+      )
+    return waiting_instr, None
 
   def _run_polling_worker(
       self,
@@ -275,62 +513,17 @@ class PollingMixin:
     """Executes a `polling_policy` stage, coordinating Passport updates via callbacks."""
     policy = stage.polling_policy
     assert policy is not None
-    # pylint: disable=g-long-ternary
-    interval = (
-        policy.interval_seconds
-        if policy.HasField("interval_seconds")
-        and policy.interval_seconds is not None
-        else 30
+    cfg, cfg_error = _resolve_poll_config(
+        stage_name, stage, max_poll_wait_seconds
     )
-    timeout = (
-        policy.timeout_seconds
-        if policy.HasField("timeout_seconds")
-        and policy.timeout_seconds is not None
-        else 3600
-    )
-    # pylint: enable=g-long-ternary
-    yield_after_first_tick = False
-    wait_cap_active = False
-    if max_poll_wait_seconds is not None:
-      if max_poll_wait_seconds <= 0:
-        yield_after_first_tick = True
-      elif timeout <= 0 or max_poll_wait_seconds < timeout:
-        timeout = max_poll_wait_seconds
-        wait_cap_active = True
-    max_attempts = policy.max_attempts or 0
-    tick_timeout = (
-        stage.timeout_seconds if stage.HasField("timeout_seconds") else None
-    )
-
-    if (
-        policy.HasField("poll_tick_action")
-        and policy.poll_tick_action is not None
-    ):
-      action = policy.poll_tick_action
-    elif stage.HasField("python_action") and stage.python_action is not None:
-      action = stage.python_action
-    else:
-      err_msg = (
-          f"Stage '{stage_name}' has a polling policy but defines no"
-          " execution actions."
-      )
-      return _StageOutcome(
-          stage_name=stage_name,
-          status=_FAILED,
-          message=err_msg,
-          error=EngineError(err_msg),
-      )
+    if cfg_error is not None:
+      return cfg_error
+    assert cfg is not None
 
     local_payload = input_snapshot
-    seen_secret_vals: set[str] = set()
-    secret_snapshots: list[dict[str, Any]] = []
-    if self.workflow.secret_keys:
-      init_vals = payload_lib.extract_secret_values(
-          input_snapshot, self.workflow.secret_keys
-      )
-      if init_vals:
-        seen_secret_vals.update(init_vals)
-        secret_snapshots.append(copy.deepcopy(input_snapshot))
+    secret_tracker = payload_lib.SecretSnapshotTracker(
+        self.lightflow.secret_keys, input_snapshot
+    )
     start_time = time.monotonic()
     try:
       protected_baseline = self.snapshot_stage_protected_paths(stage_name)
@@ -342,27 +535,15 @@ class PollingMixin:
           f"Protected path snapshot failed: {e}",
           error=e,
           cancel_event=cancel_event,
-          extra_redaction_payloads=tuple(secret_snapshots),
+          extra_redaction_payloads=secret_tracker.snapshots,
           run_rollback=False,
       )
     attempts = 0
-    last_printed_msg: Optional[str] = None
-    last_print_time = start_time
-    suppressed_ticks = 0
+    progress_reporter = _PollProgressReporter(
+        stage_name, start_time, cancel_event
+    )
     last_progress_msg = ""
     last_waiting_instr = ""
-
-    def _flush_suppressed_ticks(elapsed: float) -> None:
-      nonlocal suppressed_ticks
-      if suppressed_ticks > 0 and (
-          cancel_event is None or not cancel_event.is_set()
-      ):
-        notifications.safe_print(
-            f"  ⏳ [{stage_name}] ({suppressed_ticks} identical tick(s)"
-            f" suppressed, {_format_poll_elapsed(elapsed)} elapsed)",
-            flush=True,
-        )
-        suppressed_ticks = 0
 
     def _commit_poll_tick(
         new_payload: dict[str, Any], redacted_tick_msg: str
@@ -370,10 +551,7 @@ class PollingMixin:
       nonlocal last_progress_msg
       on_poll_tick(stage_name, new_payload, redacted_tick_msg)
       self.apply_stage_result(
-          local_payload,
-          stage_name,
-          new_payload,
-          replace=False,
+          local_payload, stage_name, new_payload, replace=False
       )
       if redacted_tick_msg:
         last_progress_msg = redacted_tick_msg
@@ -384,58 +562,23 @@ class PollingMixin:
         in_flight: bool = False,
         waiting_instr: str = "",
     ) -> _StageOutcome:
-      """Builds a redacted POLL_YIELD `_StageOutcome` after flushing ticks."""
-      _flush_suppressed_ticks(elapsed)
-      progress_note = (
-          f" (last progress: {last_progress_msg})" if last_progress_msg else ""
+      progress_reporter.flush_suppressed(elapsed)
+      err_msg = _format_poll_yield_message(
+          stage_name,
+          cfg,
+          elapsed,
+          in_flight=in_flight,
+          last_progress_msg=last_progress_msg,
       )
-      if in_flight:
-        if wait_cap_active:
-          reason_text = (
-              f"reached --max_poll_wait_seconds={max_poll_wait_seconds} after"
-              f" {elapsed:.1f}s"
-          )
-        else:
-          reason_text = f"polling timed out after {elapsed:.1f}s"
-        err_msg = (
-            f"Stage '{stage_name}' {reason_text} while a poll tick was still"
-            f" running{progress_note}. Yielding control back to"
-            " operator/agent. State is preserved; the tick's worker thread ends"
-            " with this process."
+      instr = last_waiting_instr if in_flight else waiting_instr
+      if self.lightflow.secret_keys or self._static_secret_values:
+        err_msg = self.redact_text(
+            err_msg, local_payload, *secret_tracker.snapshots
         )
-        instr = last_waiting_instr
-      else:
-        if yield_after_first_tick:
-          err_msg = (
-              f"Stage '{stage_name}' reached --max_poll_wait_seconds=0 after 1"
-              f" probe{progress_note}. Yielding control back to"
-              " operator/agent. State is preserved."
-          )
-        elif timeout > 0 and elapsed >= timeout:
-          if wait_cap_active:
-            err_msg = (
-                f"Stage '{stage_name}' reached"
-                f" --max_poll_wait_seconds={max_poll_wait_seconds} after"
-                f" {elapsed:.1f}s{progress_note}. Yielding control back to"
-                " operator/agent. State is preserved."
-            )
-          else:
-            err_msg = (
-                f"Stage '{stage_name}' polling timed out after {elapsed:.1f}s"
-                f" waiting for external condition{progress_note}. Yielding"
-                " control back to operator/agent. State is preserved."
-            )
-        else:
-          err_msg = (
-              f"Stage '{stage_name}' polling exceeded max attempts"
-              f" ({max_attempts}){progress_note}. Yielding control back to"
-              " operator/agent. State is preserved."
-          )
-        instr = waiting_instr
-      if self.workflow.secret_keys or self._static_secret_values:
-        err_msg = self.redact_text(err_msg, local_payload, *secret_snapshots)
         if instr:
-          instr = self.redact_text(instr, local_payload, *secret_snapshots)
+          instr = self.redact_text(
+              instr, local_payload, *secret_tracker.snapshots
+          )
       return _StageOutcome(
           stage_name=stage_name,
           status=_FAILED,
@@ -449,7 +592,7 @@ class PollingMixin:
         *,
         live_workers: Collection[threading.Thread] = (),
     ) -> Optional[_StageOutcome]:
-      prot_msg, prot_err = self._verify_protected_baseline_error(
+      prot_msg, prot_err = self.verify_protected_baseline_error(
           stage_name, protected_baseline
       )
       if not prot_msg:
@@ -462,22 +605,24 @@ class PollingMixin:
           live_workers=live_workers,
           error=prot_err,
           cancel_event=cancel_event,
-          extra_redaction_payloads=tuple(secret_snapshots),
+          extra_redaction_payloads=secret_tracker.snapshots,
       )
 
     while True:
       _raise_if_cancelled(cancel_event)
       attempts += 1
       budget_left = (
-          timeout - (time.monotonic() - start_time)
-          if timeout > 0 and not yield_after_first_tick
+          cfg.timeout - (time.monotonic() - start_time)
+          if cfg.timeout > 0 and not cfg.yield_after_first_tick
           else None
       )
-      tick_budget, budget_bound = poll_tick_budget(tick_timeout, budget_left)
+      tick_budget, budget_bound = poll_tick_budget(
+          cfg.tick_timeout, budget_left
+      )
       try:
         new_payload, message = self._execute_action_with_timeout(
             stage_name,
-            action,
+            cfg.action,
             local_payload,
             timeout=tick_budget,
             cancel_event=cancel_event,
@@ -492,8 +637,6 @@ class PollingMixin:
           tamper_outcome = _check_poll_protected(live_workers=tick_workers)
           if tamper_outcome is not None:
             return tamper_outcome
-          # The polling budget ran out while a tick was in flight: yield rather
-          # than fail (and never roll back).
           return _build_poll_yield_outcome(
               time.monotonic() - start_time, in_flight=True
           )
@@ -509,28 +652,19 @@ class PollingMixin:
             f"Polling tick failed: {e}\n{traceback.format_exc()}",
             live_workers=tick_workers,
             cancel_event=cancel_event,
-            extra_redaction_payloads=tuple(secret_snapshots),
+            extra_redaction_payloads=secret_tracker.snapshots,
         )
 
-      if self.workflow.secret_keys and isinstance(new_payload, dict):
-        tick_vals = set(
-            payload_lib.extract_secret_values(
-                new_payload, self.workflow.secret_keys
-            )
-        )
-        if tick_vals - seen_secret_vals:
-          seen_secret_vals.update(tick_vals)
-          secret_snapshots.append(copy.deepcopy(new_payload))
-
+      secret_tracker.record(new_payload)
       tamper_outcome = _check_poll_protected()
       if tamper_outcome is not None:
         return tamper_outcome
 
-      if (self.workflow.secret_keys or self._static_secret_values) and message:
+      if (self.lightflow.secret_keys or self._static_secret_values) and message:
         redacted_tick_msg = self.redact_text(
             message,
             local_payload,
-            *secret_snapshots,
+            *secret_tracker.snapshots,
             stage_outputs=(
                 (new_payload,) if isinstance(new_payload, dict) else ()
             ),
@@ -538,21 +672,15 @@ class PollingMixin:
       else:
         redacted_tick_msg = message
 
-      # Evaluate condition (and post_condition when met) on a tentative copy
-      # before persisting the tick via on_poll_tick so a failing post_condition
-      # never pollutes passport.payload.
       tentative_payload = copy.deepcopy(local_payload)
       self.apply_stage_result(
-          tentative_payload,
-          stage_name,
-          new_payload,
-          replace=False,
+          tentative_payload, stage_name, new_payload, replace=False
       )
       try:
         condition_passed = evaluate_cel(
             policy.condition,
             tentative_payload,
-            strict=self._strict_expressions,
+            strict=self.strict_expressions,
             stage_statuses=ancestor_statuses,
         )
       except Exception as e:  # pylint: disable=broad-exception-caught
@@ -563,7 +691,7 @@ class PollingMixin:
             local_payload,
             f"Condition evaluation failed: {e}\n{traceback.format_exc()}",
             cancel_event=cancel_event,
-            extra_redaction_payloads=tuple(secret_snapshots),
+            extra_redaction_payloads=secret_tracker.snapshots,
         )
 
       if condition_passed:
@@ -572,7 +700,10 @@ class PollingMixin:
             self.evaluate_stage_post_condition(
                 stage_name,
                 tentative_payload,
-                extra_redaction_payloads=(local_payload, *secret_snapshots),
+                extra_redaction_payloads=(
+                    local_payload,
+                    *secret_tracker.snapshots,
+                ),
                 stage_statuses=ancestor_statuses,
             )
           except ValueError as e:
@@ -582,7 +713,10 @@ class PollingMixin:
                 tentative_payload,
                 str(e),
                 cancel_event=cancel_event,
-                extra_redaction_payloads=(local_payload, *secret_snapshots),
+                extra_redaction_payloads=(
+                    local_payload,
+                    *secret_tracker.snapshots,
+                ),
             )
         _commit_poll_tick(new_payload, redacted_tick_msg)
         if redacted_tick_msg:
@@ -601,80 +735,37 @@ class PollingMixin:
 
       _commit_poll_tick(new_payload, redacted_tick_msg)
 
-      # Evaluate optional waiting guidance so `status` and `POLL_YIELD` surface
-      # exact links/actions needed to unblock this poll.
-      waiting_instr = ""
-      if policy.waiting_instructions or policy.waiting_instructions_template:
-        try:
-          wait_expr = effective_waiting_instructions_expr(policy)
-          evaluated_wait = evaluate_cel(
-              wait_expr,
-              local_payload,
-              strict=self._strict_expressions,
-              stage_statuses=ancestor_statuses,
-          )
-          waiting_instr = (
-              str(evaluated_wait).strip() if evaluated_wait is not None else ""
-          )
-        except Exception as e:  # pylint: disable=broad-exception-caught
-          return self._fail_outcome(
-              stage_name,
-              stage,
-              local_payload,
-              "Waiting instructions evaluation failed:"
-              f" {e}\n{traceback.format_exc()}",
-              cancel_event=cancel_event,
-              extra_redaction_payloads=tuple(secret_snapshots),
-          )
-        if waiting_instr and (
-            self.workflow.secret_keys or self._static_secret_values
-        ):
-          waiting_instr = self.redact_text(
-              waiting_instr, local_payload, *secret_snapshots
-          )
-        if waiting_instr != last_waiting_instr:
-          last_waiting_instr = waiting_instr
-          if on_poll_instructions is not None:
-            on_poll_instructions(stage_name, waiting_instr)
+      waiting_instr, wait_fail = self._evaluate_poll_waiting_instructions(
+          stage_name,
+          stage,
+          policy,
+          local_payload,
+          secret_snapshots=secret_tracker.snapshots,
+          ancestor_statuses=ancestor_statuses,
+          cancel_event=cancel_event,
+      )
+      if wait_fail is not None:
+        return wait_fail
+      if waiting_instr != last_waiting_instr:
+        last_waiting_instr = waiting_instr
+        if on_poll_instructions is not None:
+          on_poll_instructions(stage_name, waiting_instr)
 
-      # Deduplicate identical tick messages so multi-hour polls do not flood
-      # console logs, while still emitting a periodic heartbeat.
       now = time.monotonic()
       elapsed = now - start_time
-      if redacted_tick_msg and (
-          cancel_event is None or not cancel_event.is_set()
-      ):
-        redacted_msg = redacted_tick_msg
-        if attempts == 1 or redacted_msg != last_printed_msg:
-          _flush_suppressed_ticks(elapsed)
-          notifications.safe_print(
-              f"  ⏳ [{stage_name}] {redacted_msg}", flush=True
-          )
-          last_printed_msg = redacted_msg
-          last_print_time = now
-        else:
-          suppressed_ticks += 1
-          if now - last_print_time >= _POLL_HEARTBEAT_INTERVAL_SECONDS:
-            notifications.safe_print(
-                f"  ⏳ [{stage_name}] still waiting ({attempts} ticks,"
-                f" {_format_poll_elapsed(elapsed)} elapsed): {redacted_msg}",
-                flush=True,
-            )
-            suppressed_ticks = 0
-            last_print_time = now
+      progress_reporter.emit_tick(attempts, redacted_tick_msg, now)
 
-      # Check thresholds
       if (
-          yield_after_first_tick
-          or (timeout > 0 and elapsed >= timeout)
-          or (max_attempts > 0 and attempts >= max_attempts)
+          cfg.yield_after_first_tick
+          or (cfg.timeout > 0 and elapsed >= cfg.timeout)
+          or (cfg.max_attempts > 0 and attempts >= cfg.max_attempts)
       ):
         return _build_poll_yield_outcome(elapsed, waiting_instr=waiting_instr)
 
       sleep_for = (
-          min(interval, max(0.0, timeout - elapsed))
-          if timeout > 0
-          else interval
+          min(cfg.interval, max(0.0, cfg.timeout - elapsed))
+          if cfg.timeout > 0
+          else cfg.interval
       )
       self._sleep_or_cancel(sleep_for, cancel_event)
 

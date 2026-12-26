@@ -22,8 +22,8 @@ import copy
 import datetime
 import getpass
 import importlib
+import inspect
 import json
-import math
 import os
 import re
 import shlex
@@ -31,7 +31,7 @@ import shutil
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Literal, NamedTuple, Optional
+from typing import Any, Callable, Literal, NamedTuple, Optional, TYPE_CHECKING
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 fcntl: Any = None
@@ -51,9 +51,11 @@ if os.name == "nt":
 
 try:
   from . import engine
+  from . import json_output
   from . import schema
 except ImportError:
   from lightflow import engine  # pyrefly: ignore[missing-import]
+  from lightflow import json_output  # pyrefly: ignore[missing-import]
   from lightflow import schema  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
@@ -173,501 +175,21 @@ EXIT_WAITING = 5
 # to an external subagent runner.
 EXIT_DISPATCHED = 6
 
-# Schema version for machine-readable `--json` CLI output envelopes.
-JSON_SCHEMA_VERSION = 1
+# Re-export JSON CLI output helpers from `json_output` for backwards compat.
+JSON_SCHEMA_VERSION = json_output.JSON_SCHEMA_VERSION
 LIGHTFLOW_VERSION = "0.9.7"
-
-_VALUE_TAKING_CLI_FLAGS = frozenset({
-    "--lightflow",
-    "--workflow",
-    "--log_id",
-    "--log-id",
-    "--stage",
-    "--payload",
-    "--payload_file",
-    "--payload-file",
-    "--resolution",
-    "--comment",
-    "--operator",
-    "--status",
-    "--error",
-    "--state_dir",
-    "--state-dir",
-    "--output",
-    "--out",
-    "--title",
-    "--max_concurrency",
-    "--max-concurrency",
-    "--max_poll_wait_seconds",
-    "--max-poll-wait-seconds",
-})
+LAST_PROGRESS_RE = json_output.LAST_PROGRESS_RE
+resume_cmd_with_state_dir = json_output.resume_cmd_with_state_dir
+extract_json_flag = json_output.extract_json_flag
+extract_cli_command = json_output.extract_cli_command
+_sanitize_json_value = json_output.sanitize_json_value
+build_run_json_result = json_output.build_run_json_result
+finalize_json_envelope = json_output.finalize_json_envelope
+dumps_json_envelope = json_output.dumps_json_envelope
+redirect_stdout_to_stderr = json_output.redirect_stdout_to_stderr
 
 
-def extract_json_flag(argv: Sequence[str]) -> tuple[list[str], bool]:
-  """Strips `--json` / `--json=true|false` / `--no-json` from CLI argv.
-
-  Skips value tokens immediately following known value-taking flags so inputs
-  such as `--comment --json` or `--payload --json` are never mistaken for the
-  global JSON mode switch.
-
-  Args:
-    argv: Raw CLI arguments (excluding program name).
-
-  Returns:
-    `(cleaned_argv, json_mode)` where `json_mode` is True when JSON output was
-    requested (automatically disabled if `-h`/`--help` is also present).
-
-  Raises:
-    ValueError: If `--json=<value>` carries an unrecognized boolean literal.
-  """
-  cleaned: list[str] = []
-  json_mode = False
-  saw_help = False
-  seen_command = False
-  i = 0
-  n = len(argv)
-  while i < n:
-    arg = argv[i]
-    if arg == "--":
-      tail = argv[i:]
-      if any(tok in ("-h", "--help") for tok in tail[1:]):
-        saw_help = True
-      cleaned.extend(tail)
-      break
-    if (
-        seen_command
-        and arg in _VALUE_TAKING_CLI_FLAGS
-        and i + 1 < n
-        and argv[i + 1] not in ("-h", "--help")
-    ):
-      cleaned.append(arg)
-      cleaned.append(argv[i + 1])
-      i += 2
-      continue
-    if arg in ("-h", "--help"):
-      saw_help = True
-      cleaned.append(arg)
-      i += 1
-      continue
-    if arg == "--json":
-      if i + 1 < n and argv[i + 1].lower() in ("true", "false"):
-        json_mode = argv[i + 1].lower() == "true"
-        i += 2
-      else:
-        json_mode = True
-        i += 1
-      continue
-    if arg.startswith("--json="):
-      raw_val = arg[len("--json=") :]
-      norm_val = raw_val.strip().lower()
-      if norm_val in ("true", "1"):
-        json_mode = True
-      elif norm_val in ("false", "0"):
-        json_mode = False
-      else:
-        raise ValueError(
-            f"Invalid '--json' value {raw_val!r}: expected true or false."
-        )
-      i += 1
-      continue
-    if arg in ("--nojson", "--no-json", "--no_json"):
-      json_mode = False
-      i += 1
-      continue
-    if not seen_command and not arg.startswith("-"):
-      seen_command = True
-    cleaned.append(arg)
-    i += 1
-
-  if saw_help or (cleaned and cleaned[0] == "help"):
-    json_mode = False
-  return cleaned, json_mode
-
-
-def extract_cli_command(argv: Sequence[str]) -> str:
-  """Extracts the normalized Lightflow subcommand name from cleaned argv."""
-  if not argv:
-    return ""
-  first = argv[0]
-  if first in ("-V", "--version"):
-    return "version"
-  if first == "--" or first.startswith("-"):
-    return ""
-  return first.replace("-", "_")
-
-
-def _sanitize_json_value(value: Any) -> Any:
-  """Recursively converts non-finite floats and non-JSON types safely."""
-  if isinstance(value, bool) or value is None or isinstance(value, (int, str)):
-    return value
-  if isinstance(value, float):
-    return value if math.isfinite(value) else None
-  if isinstance(value, dict):
-    return {str(k): _sanitize_json_value(v) for k, v in value.items()}
-  if isinstance(value, (list, tuple)):
-    return [_sanitize_json_value(item) for item in value]
-  if isinstance(value, (set, frozenset)):
-    return [_sanitize_json_value(item) for item in sorted(value, key=str)]
-  return str(value)
-
-
-def build_run_json_result(
-    *,
-    lightflow_name: str,
-    log_id: str,
-    passport_path: str,
-    state: str,
-    ordered_stages: Sequence[str],
-    effective: Mapping[str, str],
-    latest: Mapping[str, Any],
-    stages_by_name: Mapping[str, Any],
-    payload_dict: dict[str, Any],
-    secret_keys: Sequence[str],
-    static_secret_values: Optional[Sequence[str]] = None,
-    resume_command: str = "",
-    env_note: str = "",
-    cli_state_dir: Optional[str] = None,
-    dispatched: Sequence[str] = (),
-    dispatched_id: str = "",
-    dispatch_dir: str = "",
-    dispatch_mismatch_info: Optional[tuple[str, str, bool]] = None,
-    bundle: Any = None,
-    receipt_statuses: Optional[Mapping[str, tuple[str, str]]] = None,
-    paused: Sequence[str] = (),
-    failed: Sequence[str] = (),
-    rejected: Sequence[str] = (),
-    waiting: Sequence[str] = (),
-    repairing: Sequence[str] = (),
-    verbose: bool = False,
-    passport: Optional[Any] = None,
-    error: str = "",
-) -> dict[str, Any]:
-  """Builds a secret-redacted structured run payload for `--json` mode."""
-  resolved_static_secrets = (
-      engine.collect_static_secret_values(stages_by_name.values(), secret_keys)
-      if static_secret_values is None
-      else static_secret_values
-  )
-
-  def _redact_str(text: str) -> str:
-    return engine.redact_text_multi(
-        text,
-        (payload_dict,),
-        secret_keys,
-        extra_secret_values=resolved_static_secrets,
-    )
-
-  redacted_payload = engine.redact_payload(
-      payload_dict, secret_keys, extra_secret_values=resolved_static_secrets
-  )
-  raw_outputs = redacted_payload.get(engine.STAGE_OUTPUTS_KEY)
-  outputs = raw_outputs if isinstance(raw_outputs, dict) else {}
-
-  stages_map = {
-      s_name: effective.get(s_name) or "NOT_STARTED"
-      for s_name in ordered_stages
-  }
-
-  paused_gates: list[dict[str, Any]] = []
-  for s_name in paused:
-    st = latest.get(s_name)
-    st_proto = stages_by_name.get(s_name)
-    op_act = None
-    if (
-        st_proto is not None
-        and st_proto.HasField("operator_action")
-        and st_proto.operator_action
-    ):
-      op_act = st_proto.operator_action
-    parsed_schema: Any = None
-    if op_act and op_act.json_schema and op_act.json_schema.strip():
-      try:
-        parsed_schema = json.loads(op_act.json_schema)
-      except (TypeError, ValueError):
-        parsed_schema = op_act.json_schema
-    raw_instr = getattr(st, "instructions", "") if st is not None else ""
-    raw_rcmd = getattr(st, "resume_command", "") if st is not None else ""
-    resolved_rcmd = _resume_cmd_with_state_dir(raw_rcmd, cli_state_dir)
-    paused_gates.append({
-        "stage": s_name,
-        "instructions": _redact_str(raw_instr) if raw_instr else "",
-        "json_schema": parsed_schema,
-        "post_condition": (
-            _redact_str(st_proto.post_condition)
-            if st_proto is not None and st_proto.post_condition
-            else None
-        ),
-        "resume_command": _redact_str(resolved_rcmd) if resolved_rcmd else None,
-    })
-
-  waiting_stages: list[dict[str, Any]] = []
-  for s_name in waiting:
-    st = latest.get(s_name)
-    raw_msg = getattr(st, "message", "") if st is not None else ""
-    redacted_msg = _redact_str(raw_msg)
-    m_prog = _LAST_PROGRESS_RE.search(redacted_msg)
-    raw_instr = getattr(st, "instructions", "") if st is not None else ""
-    waiting_stages.append({
-        "stage": s_name,
-        "instructions": _redact_str(raw_instr) if raw_instr else "",
-        "last_progress": m_prog.group(1) if m_prog else "",
-    })
-
-  dispatched_obj: Optional[dict[str, Any]] = None
-  if dispatched:
-    did = (
-        getattr(bundle, "dispatch_id", "")
-        if bundle is not None
-        else dispatched_id
-    )
-    batch_dir = getattr(bundle, "batch_dir", "") if bundle is not None else ""
-    manifest_path = (
-        getattr(bundle, "manifest_path", "") if bundle is not None else ""
-    )
-    runner_script_path = (
-        getattr(bundle, "runner_script_path", "") if bundle is not None else ""
-    )
-    if (
-        bundle is None
-        and did
-        and dispatch_dir
-        and dispatch_mismatch_info is None
-    ):
-      try:
-        batch_dir = engine.subagent_dispatch.batch_dir_for_dispatch(
-            dispatch_dir, did
-        )
-        manifest_path = os.path.join(batch_dir, f"dispatch_{did}.json")
-        runner_script_path = os.path.join(batch_dir, f"run_{did}.py")
-      except engine.EngineError:
-        batch_dir = ""
-        manifest_path = ""
-        runner_script_path = ""
-    receipts_map = {
-        s_name: {
-            "status": tag,
-            "detail": _redact_str(detail) if detail else "",
-        }
-        for s_name, (tag, detail) in (receipt_statuses or {}).items()
-    }
-    by_did: dict[str, list[str]] = {}
-    for s_name in dispatched:
-      s_st = latest.get(s_name)
-      s_did = getattr(s_st, "dispatch_id", "") if s_st is not None else ""
-      if s_did:
-        by_did.setdefault(s_did, []).append(s_name)
-    dispatched_obj = {
-        "dispatch_id": did or None,
-        "stages": list(dispatched),
-        "batch_dir": batch_dir or None,
-        "manifest_path": manifest_path or None,
-        "runner_script_path": runner_script_path or None,
-        "resume_command": resume_command or None,
-        "receipts": receipts_map,
-    }
-    if dispatch_mismatch_info is not None:
-      env_root, prev_root, prev_is_default = dispatch_mismatch_info
-      _, restore_hint = (
-          engine.subagent_dispatch.format_dispatch_mismatch_labels(
-              prev_root, prev_is_default
-          )
-      )
-      dispatched_obj["dispatch_root_mismatch"] = {
-          "active_root": env_root,
-          "expected_root": prev_root,
-          "expected_is_default": prev_is_default,
-          "hint": f"{restore_hint[0].upper()}{restore_hint[1:]}.",
-      }
-    if len(by_did) > 1:
-      batches_list: list[dict[str, Any]] = []
-      for b_did, b_stages in by_did.items():
-        b_dir = ""
-        b_man = ""
-        b_run = ""
-        if dispatch_dir and dispatch_mismatch_info is None:
-          try:
-            b_dir = engine.subagent_dispatch.batch_dir_for_dispatch(
-                dispatch_dir, b_did
-            )
-            b_man = os.path.join(b_dir, f"dispatch_{b_did}.json")
-            b_run = os.path.join(b_dir, f"run_{b_did}.py")
-          except engine.EngineError:
-            pass
-        batches_list.append({
-            "dispatch_id": b_did,
-            "stages": b_stages,
-            "batch_dir": b_dir or None,
-            "manifest_path": b_man or None,
-            "runner_script_path": b_run or None,
-        })
-      dispatched_obj["batches"] = batches_list
-
-  top_resume_cmd: Optional[str] = resume_command or None
-  if state == "PAUSED":
-    if len(paused_gates) == 1 and paused_gates[0].get("resume_command"):
-      top_resume_cmd = paused_gates[0]["resume_command"]
-    elif len(paused_gates) > 1:
-      top_resume_cmd = None
-  elif state == "REJECTED":
-    if len(rejected) == 1 and resume_command:
-      rej_gate = rejected[0]
-      rej_proto = stages_by_name.get(rej_gate)
-      rej_placeholder = ""
-      if (
-          rej_proto is not None
-          and rej_proto.HasField("operator_action")
-          and rej_proto.operator_action
-      ):
-        rej_placeholder = engine.payload_placeholder(
-            rej_proto.operator_action.json_schema
-        )
-      suffix = f" {rej_placeholder}" if rej_placeholder else ""
-      top_resume_cmd = (
-          f"{resume_command} --stage={rej_gate} --resolution=APPROVE{suffix}"
-      )
-    elif len(rejected) > 1:
-      top_resume_cmd = None
-
-  failed_reasons: dict[str, str] = {}
-  for s_name in failed:
-    st = latest.get(s_name)
-    raw_msg = getattr(st, "message", "") if st is not None else ""
-    if raw_msg:
-      failed_reasons[s_name] = " ".join(_redact_str(raw_msg).split())
-
-  result: dict[str, Any] = {
-      "lightflow": lightflow_name or None,
-      "log_id": log_id or None,
-      "passport_path": passport_path or None,
-      "state_dir": cli_state_dir,
-      "state": state,
-      "stages": stages_map,
-      "failed_stages": list(failed),
-      "failed_reasons": failed_reasons,
-      "rejected_stages": list(rejected),
-      "paused_gates": paused_gates,
-      "waiting_stages": waiting_stages,
-      "dispatched": dispatched_obj,
-      "repairing_stages": list(repairing),
-      "resume_command": top_resume_cmd,
-      "env_note": env_note or None,
-      "outputs": outputs,
-      "error": _redact_str(error) if error else None,
-  }
-  if verbose and passport is not None:
-    stamps_out: list[dict[str, Any]] = []
-    for st in passport.stamps:
-      stamps_out.append({
-          "stage_name": st.stage_name,
-          "status": effective_status_name(st),
-          "timestamp": st.timestamp.ToJsonString(),
-          "message": _redact_str(st.message) if st.message else "",
-          "dispatch_id": getattr(st, "dispatch_id", "") or None,
-      })
-    result["payload"] = redacted_payload
-    result["stamps"] = stamps_out
-  return result
-
-
-def finalize_json_envelope(
-    base: Optional[dict[str, Any]],
-    *,
-    command: str,
-    exit_code: int,
-    default_state: str,
-    error: Optional[str] = None,
-    default_env_note: str = "",
-) -> dict[str, Any]:
-  """Merges command data into the versioned top-level `--json` envelope."""
-  envelope: dict[str, Any] = {
-      "schema_version": JSON_SCHEMA_VERSION,
-      "command": command or "unknown",
-      "exit_code": int(exit_code),
-      "state": default_state,
-  }
-  if base:
-    envelope.update(base)
-  envelope["schema_version"] = JSON_SCHEMA_VERSION
-  envelope["command"] = command or envelope.get("command") or "unknown"
-  envelope["exit_code"] = int(exit_code)
-  cur_state = envelope.get("state")
-  if (
-      not cur_state
-      or default_state == "INTERRUPTED"
-      or (int(exit_code) != 0 and cur_state in ("OK", "COMPLETED"))
-  ):
-    envelope["state"] = default_state
-  if not envelope.get("error"):
-    envelope["error"] = error if error else None
-  if not envelope.get("env_note") and default_env_note:
-    envelope["env_note"] = default_env_note
-  return _sanitize_json_value(envelope)
-
-
-def dumps_json_envelope(envelope: dict[str, Any]) -> str:
-  """Serializes a finalized `--json` envelope as strict RFC 8259 JSON."""
-  return json.dumps(
-      _sanitize_json_value(envelope),
-      indent=2,
-      allow_nan=False,
-  )
-
-
-@contextlib.contextmanager
-def redirect_stdout_to_stderr():
-  """Routes both Python `sys.stdout` and OS fd 1 to stderr for `--json` mode.
-
-  All human banners, stage progress, and child-process stdout inside the block
-  are sent to stderr. On exit, all Python stdout/stderr buffers are flushed
-  while fd 1 still points to stderr, then OS fd 1 and `sys.stdout` are restored
-  so the caller can emit a single machine-parseable JSON envelope on stdout.
-  """
-  orig_stdout = sys.stdout
-  saved_fd: Optional[int] = None
-  out_fd: Optional[int] = None
-  try:
-    cand_out = orig_stdout.fileno()
-    cand_err = sys.stderr.fileno()
-    if cand_out >= 0 and cand_err >= 0 and cand_out != cand_err:
-      for stream in (orig_stdout, sys.__stdout__, sys.stderr):
-        if stream is not None:
-          try:
-            stream.flush()
-          except (AttributeError, OSError, ValueError):
-            pass
-      saved_fd = os.dup(cand_out)
-      out_fd = cand_out
-      os.dup2(cand_err, out_fd)
-  except (AttributeError, OSError, ValueError):
-    if saved_fd is not None:
-      try:
-        os.close(saved_fd)
-      except OSError:
-        pass
-    saved_fd = None
-    out_fd = None
-  sys.stdout = sys.stderr
-  try:
-    yield
-  finally:
-    for stream in (sys.stderr, sys.stdout, orig_stdout, sys.__stdout__):
-      if stream is not None:
-        try:
-          stream.flush()
-        except (AttributeError, OSError, ValueError):
-          pass
-    sys.stdout = orig_stdout
-    if saved_fd is not None and out_fd is not None:
-      try:
-        os.dup2(saved_fd, out_fd)
-      finally:
-        try:
-          os.close(saved_fd)
-        except OSError:
-          pass
-
-
-_STAMP_ICONS = {
+STAMP_ICONS = {
     "PENDING": "🔄",
     "DISPATCHED": "🤖",
     "REPAIR": "🔁",
@@ -681,7 +203,7 @@ _STAMP_ICONS = {
 }
 
 # Prefix of the FAILED stamp message `resume --resolution=REJECT` writes.
-_REJECTED_PREFIX = "Rejected by "
+REJECTED_PREFIX = engine.REJECTED_STAMP_PREFIX
 
 # How long a contended lock is retried before giving up. Covers a `status`
 # probe's momentary lock; a real run holds its lock far longer.
@@ -689,7 +211,7 @@ _LOCK_RETRY_SECONDS = 0.25
 _LOCK_RETRY_INTERVAL_SECONDS = 0.025
 
 
-def _ensure_utf8_stdio(*, include_strict_utf8: bool = False) -> None:
+def ensure_utf8_stdio(*, include_strict_utf8: bool = False) -> None:
   """Reconfigures stdout and stderr to UTF-8 with replacement error handling."""
   for stream in (sys.stdout, sys.stderr):
     enc = getattr(stream, "encoding", None)
@@ -712,7 +234,7 @@ def _ensure_utf8_stdio(*, include_strict_utf8: bool = False) -> None:
           pass
 
 
-_ensure_utf8_stdio()
+ensure_utf8_stdio()
 
 
 def _try_lock(fd: Any, exclusive: bool) -> bool:
@@ -768,7 +290,7 @@ def _retry_on_windows_sharing(fn: Callable[[], Any]) -> Any:
       time.sleep(_LOCK_RETRY_INTERVAL_SECONDS)
 
 
-def _current_operator() -> str:
+def current_operator() -> str:
   """Returns the invoking operator identity (with agent session provenance if set)."""
   explicit = os.environ.get("LIGHTFLOW_OPERATOR", "").strip()
   if explicit:
@@ -792,7 +314,7 @@ def _env_state_dir() -> Optional[str]:
   return raw or None
 
 
-def _validate_state_root_safety(path: str) -> None:
+def validate_state_root_safety(path: str) -> None:
   """Rejects NUL bytes and filesystem roots for Lightflow state paths."""
   if "\x00" in path:
     raise ValueError("Invalid Lightflow state path: contains NUL byte.")
@@ -1108,7 +630,7 @@ class PassportManager:
       )
     elif env_state_dir:
       try:
-        _validate_state_root_safety(env_state_dir)
+        validate_state_root_safety(env_state_dir)
       except ValueError:
         pass
       else:
@@ -1153,7 +675,7 @@ class PassportManager:
 
   def _validate_path_safety(self, path: str) -> None:
     """Validates that the path resides within allowed safe directories."""
-    _validate_state_root_safety(path)
+    validate_state_root_safety(path)
     raw_path = os.path.abspath(os.path.expanduser(path))
     normalized = os.path.realpath(raw_path)
     for candidate in (raw_path, normalized):
@@ -1164,9 +686,9 @@ class PassportManager:
         )
     env_state_dir = _env_state_dir()
     if self.state_root:
-      _validate_state_root_safety(self.state_root)
+      validate_state_root_safety(self.state_root)
     elif not self._used_explicit_path and env_state_dir:
-      _validate_state_root_safety(env_state_dir)
+      validate_state_root_safety(env_state_dir)
     self._validate_platform_sandbox(path, normalized, env_state_dir)
 
     if os.path.exists(normalized) and hasattr(os, "getuid"):
@@ -1300,7 +822,7 @@ resolve_lightflow_path = engine.resolve_lightflow_path
 _TRIGGER_RULE_NAMES = {0: "ALL_SUCCESS", 1: "ALL_DONE", 2: "NONE_FAILED"}
 
 
-def _trigger_rule_name(stage_proto: schema.Stage) -> str:
+def trigger_rule_name(stage_proto: schema.Stage) -> str:
   """Returns the stage's trigger rule as a name (ALL_SUCCESS by default).
 
   Args:
@@ -1318,7 +840,7 @@ def _trigger_rule_name(stage_proto: schema.Stage) -> str:
     return "ALL_SUCCESS"
 
 
-def _parse_bounded_int_flag(
+def parse_bounded_int_flag(
     flag_name: str,
     value: Optional[int | str],
     *,
@@ -1357,7 +879,7 @@ def _parse_bounded_int_flag(
   return parsed
 
 
-def _latest_stamp_is_poll_yield(
+def latest_stamp_is_poll_yield(
     passport: schema.Passport, stage_name: str
 ) -> bool:
   """True when `stage_name`'s latest stamp is a polling yield (timeout/attempts)."""
@@ -1367,7 +889,7 @@ def _latest_stamp_is_poll_yield(
   return False
 
 
-def _rearm_yielded_polls(
+def rearm_yielded_polls(
     ordered_stages: list[str], passport: schema.Passport, operator: str
 ) -> list[str]:
   """Re-arms polling stages that yielded, so a `resume` polls them again.
@@ -1385,7 +907,7 @@ def _rearm_yielded_polls(
     The re-armed stage names.
   """
   rearmed = [
-      s for s in ordered_stages if _latest_stamp_is_poll_yield(passport, s)
+      s for s in ordered_stages if latest_stamp_is_poll_yield(passport, s)
   ]
   for stage_name in rearmed:
     engine.add_stamp(
@@ -1399,90 +921,16 @@ def _rearm_yielded_polls(
   return rearmed
 
 
-_ROLLBACK_FAILED_RE = re.compile(r"Rollback action '([^']+)' failed: (.+)")
-_ROLLBACK_SKIPPED_RE = re.compile(r"(?:^|\n)Rollback '[^']+' skipped:")
+ROLLBACK_FAILED_RE = engine.payload_lib.ROLLBACK_FAILED_RE
+_ROLLBACK_SKIPPED_RE = engine.payload_lib.ROLLBACK_SKIPPED_RE
+rollback_outcome = engine.rollback_outcome
 
-
-def rollback_outcome(message: str) -> str:
-  """Classifies the engine-appended rollback outcome in a stage stamp message."""
-  if not message:
-    return ""
-  if _ROLLBACK_FAILED_RE.search(message):
-    return "failed"
-  if _ROLLBACK_SKIPPED_RE.search(message):
-    return "skipped"
-  if "\nRollback executed successfully" in message or message.startswith(
-      "Rollback executed successfully"
-  ):
-    return "rolled_back"
-  return ""
-
-
-# Pulls the last poll-tick message out of a polling yield stamp. Anchored on
-# the fixed text that follows it because the tick message itself may contain
-# ")." (e.g. "status=RUNNING (75%).").
-_LAST_PROGRESS_RE = re.compile(
-    r"\(last progress: (.*)\)\. Yielding control", re.S
-)
 
 _MISSING_KEY_RE = re.compile(
     r"no such key(?:/index)? '([^']+)'.*?\(in expression '(.*?)'\)", re.S
 )
 
-
-def effective_status_name(stamp: Any) -> str:
-  """Returns the user-facing status of a stamp.
-
-  The engine stamps three different situations as FAILED; tell them apart so
-  `status`, `list`, the visualizer and the failure footer agree: REJECTED (an
-  operator said no), BLOCKED (never ran because an upstream failed) and
-  WAITING (a polling stage yielded). Everything else is the stamp's own
-  status name. Accepts either a `Stamp` message or a serialized stamp dict.
-
-  Args:
-    stamp: Any Passport stamp (message or dict).
-
-  Returns:
-    One of COMPLETED, SKIPPED, PENDING, DISPATCHED, REPAIR, PAUSED, FAILED,
-    REJECTED, BLOCKED, WAITING, PROGRAM_CHANGED.
-  """
-  if isinstance(stamp, dict):
-    name = str(stamp.get("status") or "STATUS_UNSPECIFIED")
-    reason = stamp.get("reason")
-    message = stamp.get("message") or ""
-  else:
-    name = schema.StampStatus.Name(stamp.status)
-    reason = stamp.reason
-    message = stamp.message or ""
-  if engine.is_program_changed_stamp(stamp):
-    return "PROGRAM_CHANGED"
-  if name == "PENDING" and engine.is_subagent_dispatch_stamp(stamp):
-    return "DISPATCHED"
-  if name == "PENDING" and engine.is_subagent_repair_stamp(stamp):
-    return "REPAIR"
-  if name != "FAILED":
-    return name
-  by_reason = {
-      schema.Stamp.REJECTED: "REJECTED",
-      schema.Stamp.UPSTREAM_FAILED: "BLOCKED",
-      schema.Stamp.POLL_YIELD: "WAITING",
-      "REJECTED": "REJECTED",
-      "UPSTREAM_FAILED": "BLOCKED",
-      "POLL_YIELD": "WAITING",
-  }
-  if reason in by_reason:
-    return by_reason[reason]
-  # Passports written before `reason` existed: fall back to the message text.
-  # The yield check is anchored on the engine's own message prefix so an
-  # action's exception text that merely contains the marker is not mistaken
-  # for a yield (github.com/google/lightflow/issues/14).
-  if message.startswith(_REJECTED_PREFIX):
-    return "REJECTED"
-  if message == engine.UPSTREAM_FAILED_MESSAGE:
-    return "BLOCKED"
-  if engine.is_poll_yield_stamp(stamp):
-    return "WAITING"
-  return "FAILED"
+effective_status_name = engine.effective_status_name
 
 
 class StageStatusPartition(NamedTuple):
@@ -1522,12 +970,23 @@ def partition_stages_by_status(
   )
 
 
+def validate_string_flag(flag_name: str, value: Any) -> str:
+  """Validates a string CLI flag, rejecting bare booleans and containers."""
+  if value is None:
+    return ""
+  if isinstance(value, (bool, list, dict, set, tuple)):
+    raise ValueError(
+        f"Invalid '--{flag_name}' value {value!r}: expected a string."
+    )
+  return str(value).strip()
+
+
 def build_not_found_error(
     pm: PassportManager,
     log_id: str,
     norm_state_dir: Optional[str],
     *,
-    context: Literal["status", "resume", "visualize"],
+    context: Literal["status", "resume", "visualize", "rewind", "replay"],
 ) -> tuple[dict[str, Any], LightflowStateNotFoundError]:
   """Builds the structured `NOT_FOUND` JSON envelope and user-facing error."""
   json_result = {
@@ -1559,6 +1018,30 @@ def build_not_found_error(
           f"No execution state found for log ID '{log_id}' {where}. Nothing"
           " to resume; use 'start' to begin a new run, or 'list' to find the"
           " right log ID."
+      )
+  elif context == "rewind":
+    if norm_state_dir:
+      msg = (
+          f"No execution state found for log ID '{log_id}' {where}. Nothing"
+          " to rewind; check --state_dir, or run"
+          f" 'list --state_dir={shlex.quote(norm_state_dir)}'."
+      )
+    else:
+      msg = (
+          f"No execution state found for log ID '{log_id}' {where}. Nothing"
+          " to rewind; check LIGHTFLOW_STATE_DIR, or run 'list'."
+      )
+  elif context == "replay":
+    if norm_state_dir:
+      msg = (
+          f"No execution state found for log ID '{log_id}' {where}. Nothing"
+          " to replay; check --state_dir, or run"
+          f" 'list --state_dir={shlex.quote(norm_state_dir)}'."
+      )
+    else:
+      msg = (
+          f"No execution state found for log ID '{log_id}' {where}. Nothing"
+          " to replay; check LIGHTFLOW_STATE_DIR, or run 'list'."
       )
   elif context == "status":
     if norm_state_dir:
@@ -1614,7 +1097,7 @@ def merge_payload_with_secret_scrub(
   payload_dict = engine.payload_to_dict(passport.payload)
   if extra_payload:
     pre_payload = (
-        copy.deepcopy(payload_dict) if runner.workflow.secret_keys else None
+        copy.deepcopy(payload_dict) if runner.lightflow.secret_keys else None
     )
     runner.scrub_passport_stamps(passport, payload_dict)
     payload_dict.update(extra_payload)
@@ -1623,6 +1106,25 @@ def merge_payload_with_secret_scrub(
   if operator is not None:
     payload_dict["operator"] = operator
   engine.set_payload(passport.payload, payload_dict)
+
+
+def _precedence_run_state(
+    statuses: Collection[str], *, running: bool
+) -> Optional[str]:
+  """Returns the highest-precedence active/terminal state, or None."""
+  if running:
+    return "RUNNING"
+  for candidate in (
+      "FAILED",
+      "REJECTED",
+      "REPAIR",
+      "DISPATCHED",
+      "PAUSED",
+      "WAITING",
+  ):
+    if candidate in statuses:
+      return candidate
+  return None
 
 
 def run_state(
@@ -1634,29 +1136,18 @@ def run_state(
   """Computes the overall run state (`status` and the visualizer header)."""
   latest = engine.latest_stamps_by_stage(stamps)
   names = stage_names or list(latest.keys())
-  effective = {
-      s: effective_status_name(latest[s]) if s in latest else "" for s in names
+  status_set = {
+      effective_status_name(latest[s]) if s in latest else "" for s in names
   }
-  if running:
-    return "RUNNING"
-  if any(effective[s] == "FAILED" for s in names):
-    return "FAILED"
-  if any(effective[s] == "REJECTED" for s in names):
-    return "REJECTED"
-  if any(effective[s] == "REPAIR" for s in names):
-    return "REPAIR"
-  if any(effective[s] == "DISPATCHED" for s in names):
-    return "DISPATCHED"
-  if any(effective[s] == "PAUSED" for s in names):
-    return "PAUSED"
-  if any(effective[s] == "WAITING" for s in names):
-    return "WAITING"
-  if any(effective[s] not in ("COMPLETED", "SKIPPED") for s in names):
+  active = _precedence_run_state(status_set, running=running)
+  if active is not None:
+    return active
+  if any(s not in ("COMPLETED", "SKIPPED") for s in status_set):
     return "INCOMPLETE"
   return "COMPLETED"
 
 
-def _is_execution_pending_stamp(stamp: Any) -> bool:
+def is_execution_pending_stamp(stamp: Any) -> bool:
   """True when `stamp` is a stage-execution entry PENDING stamp.
 
   Excludes queued `REARMED` and `POLL_RESUME` control-flow stamps (falling back
@@ -1685,18 +1176,18 @@ def _is_execution_pending_stamp(stamp: Any) -> bool:
   return not message.startswith(("Re-armed by ", "Re-armed for retry by "))
 
 
-def _interrupted_stages(ordered_stages: list[str], stamps: Any) -> list[str]:
+def interrupted_stages(ordered_stages: list[str], stamps: Any) -> list[str]:
   """Lists stages whose latest stamp is an in-flight PENDING stamp."""
   latest = engine.latest_stamps_by_stage(stamps)
   return [
       stage_name
       for stage_name in ordered_stages
       if (stamp := latest.get(stage_name)) is not None
-      and _is_execution_pending_stamp(stamp)
+      and is_execution_pending_stamp(stamp)
   ]
 
 
-def _runnable_pending_stages(
+def runnable_pending_stages(
     ordered_stages: list[str],
     stamps: Any,
     *,
@@ -1715,7 +1206,7 @@ def _runnable_pending_stages(
   ]
 
 
-def _missing_top_level_keys_from_failures(
+def missing_top_level_keys_from_failures(
     messages_by_stage: dict[str, str], failed_stages: list[str]
 ) -> list[str]:
   """Extracts top-level payload keys named by strict-mode failures.
@@ -1749,7 +1240,7 @@ def _missing_top_level_keys_from_failures(
   return keys
 
 
-def _continue_command(
+def continue_command(
     runner: Any, log_id: str, *, include_lightflow: bool
 ) -> str:
   """Renders the plain `resume` command that continues a failed run."""
@@ -1770,18 +1261,54 @@ def _continue_command(
   return " ".join(args)
 
 
-def _resume_cmd_with_state_dir(cmd: str, cli_state_dir: Optional[str]) -> str:
-  """Appends `--state_dir=<quoted>` when `cli_state_dir` is set and absent."""
-  if (
-      not cmd
-      or not cli_state_dir
-      or engine.subagent_dispatch._has_state_dir_flag(cmd)  # pylint: disable=protected-access
-  ):
-    return cmd
-  return f"{cmd} --state_dir={shlex.quote(cli_state_dir)}"
+def format_declared_effects_lines(
+    runner: engine.LightflowEngine,
+    ordered_stages: list[str],
+    *,
+    include_kind: bool = True,
+) -> list[str]:
+  """Builds compact summary lines for stages declaring `effects`."""
+  lines: list[str] = []
+  raw_loop_meta = getattr(runner, "loop_metadata", None)
+  if isinstance(raw_loop_meta, engine.LoopMetadata) and raw_loop_meta.has_loops:
+    loop_meta = raw_loop_meta
+  else:
+    loop_meta = None
+  seen_loop_inner: set[tuple[str, str]] = set()
+  for stage_name in ordered_stages:
+    st = runner.get_stage(stage_name)
+    if not st or not st.effects:
+      continue
+    if include_kind:
+      if st.HasField("subagent_action") and st.subagent_action:
+        kind = " (subagent_action)"
+      elif st.HasField("operator_action") and st.operator_action:
+        kind = " (operator_action)"
+      elif st.HasField("polling_policy") and st.polling_policy:
+        kind = " (polling_policy)"
+      else:
+        kind = " (python_action)"
+    else:
+      kind = ""
+    if loop_meta is not None and stage_name in loop_meta.stage_to_loop:
+      loop_name, _, inner_name = loop_meta.stage_to_loop[stage_name]
+      if (loop_name, inner_name) in seen_loop_inner:
+        continue
+      seen_loop_inner.add((loop_name, inner_name))
+      spec = loop_meta.get_collector(loop_name)
+      max_iters = spec.reachable_iterations(inner_name) if spec else 1
+      if max_iters <= 0:
+        continue
+      lines.append(
+          f"  - {loop_name} → {inner_name}{kind} (×{max_iters} max):"
+          f" {', '.join(st.effects)}"
+      )
+      continue
+    lines.append(f"  - {stage_name}{kind}: {', '.join(st.effects)}")
+  return lines
 
 
-def _raise_for_run_state(
+def raise_for_run_state(
     state: str,
     paused: list[str],
     failed: list[str],
@@ -1865,7 +1392,7 @@ def _raise_for_run_state(
     )
 
 
-def _parse_payload_arg(
+def parse_payload_arg(
     payload: str | dict[str, Any],
     *,
     context_label: str = "--payload",
@@ -1941,7 +1468,7 @@ def _parse_payload_arg(
   return dict(parsed)
 
 
-def _resolve_payload_input(payload: Any, payload_file: Any = None) -> Any:
+def resolve_payload_input(payload: Any, payload_file: Any = None) -> Any:
   """Normalizes `--payload` and `--payload_file` into one payload argument."""
   if payload_file is None:
     return payload
@@ -1996,7 +1523,7 @@ def collect_runs(
   """
   norm_state_dir = normalize_state_dir(state_dir)
   root = norm_state_dir or os.path.abspath(default_state_root())
-  _validate_state_root_safety(root)
+  validate_state_root_safety(root)
   prefix = "lightflow_state_"
   runs: list[RunSummary] = []
   orphan_locks: list[str] = []
@@ -2046,7 +1573,7 @@ def collect_runs(
   return runs, orphan_locks, root
 
 
-_STATE_ICONS = {
+STATE_ICONS = {
     "RUNNING": "🔄",
     "DISPATCHED": "🤖",
     "REPAIR": "🔁",
@@ -2059,7 +1586,7 @@ _STATE_ICONS = {
 }
 
 
-def _require_manifest(given: str, resolver: Callable[[str], str]) -> str:
+def require_manifest(given: str, resolver: Callable[[str], str]) -> str:
   """Resolves a user-supplied manifest path, failing clearly if it is absent.
 
   Args:
@@ -2081,7 +1608,7 @@ def _require_manifest(given: str, resolver: Callable[[str], str]) -> str:
   return resolved
 
 
-def _manifest_for_run(
+def manifest_for_run(
     explicit: Optional[str],
     passport: schema.Passport,
     log_id: str,
@@ -2129,7 +1656,7 @@ def _manifest_for_run(
   return resolver(recorded)
 
 
-def _check_same_lightflow(
+def check_same_lightflow(
     passport: schema.Passport, workflow_name: str, log_id: str
 ) -> None:
   """Refuses to drive a run's Passport with a differently named lightflow.
@@ -2151,14 +1678,15 @@ def _check_same_lightflow(
     )
 
 
-def _record_manifest_path(
+def record_manifest_path(
     pm: "PassportManager",
     passport: schema.Passport,
     workflow_path: str,
     workflow_name: str,
     *,
     explicit: bool,
-) -> None:
+    save: bool = True,
+) -> str:
   """Re-records the manifest path when the caller passed a different one.
 
   A run remembers where its manifest was on `start`. When the file moves and
@@ -2168,33 +1696,42 @@ def _record_manifest_path(
   the same lightflow name.
 
   Args:
-    pm: The run's PassportManager (used to save).
+    pm: The run's PassportManager (used to save when `save=True`).
     passport: Its loaded Passport (mutated and saved when re-recording).
     workflow_path: The manifest path the caller passed.
     workflow_name: That manifest's `name:`.
     explicit: Whether the caller passed `--lightflow` at all.
+    save: When True (default), saves `passport` and prints the update note
+      immediately. When False, mutates `passport` in memory and returns the note
+      so the caller can save atomically and print afterward.
+
+  Returns:
+    The human-readable update note if the path changed, else `""`.
   """
   if not explicit:
-    return
+    return ""
   recorded = getattr(passport, "lightflow_path", "") or ""
   new_path = os.path.abspath(workflow_path)
   if new_path == recorded:
-    return
+    return ""
   recorded_name = getattr(passport, "lightflow_name", "") or ""
   if recorded_name and recorded_name != workflow_name:
-    return  # `start` reports this mismatch; do not silently adopt it here.
+    return ""  # `start` reports this mismatch; do not silently adopt it here.
   passport.lightflow_path = new_path
   if not recorded_name:
     passport.lightflow_name = workflow_name
-  pm.save_passport(passport)
   shown_old = recorded or "<none recorded>"
-  print(
+  note = (
       f"ℹ️ Manifest path updated for '{pm.workflow_id}': {shown_old} →"
       f" {new_path} (later commands can omit --lightflow)."
   )
+  if save:
+    pm.save_passport(passport)
+    print(note)
+  return note
 
 
-def _describe_discarded_state(log_id: str, passport: schema.Passport) -> str:
+def describe_discarded_state(log_id: str, passport: schema.Passport) -> str:
   """One loud line saying what `start --force` is about to throw away.
 
   Args:
@@ -2255,11 +1792,11 @@ def _ran_because_of(
     return False
   stage_proto = runner.get_stage(dep)
   return (
-      stage_proto is not None and _trigger_rule_name(stage_proto) == "ALL_DONE"
+      stage_proto is not None and trigger_rule_name(stage_proto) == "ALL_DONE"
   )
 
 
-def _collect_cascaded_dependents(
+def collect_cascaded_dependents(
     runner: engine.LightflowEngine,
     roots: list[str],
     latest_stamp: dict[str, schema.Stamp],
@@ -2298,7 +1835,7 @@ def _collect_cascaded_dependents(
           dep_stage = runner.get_stage(dep)
           if (
               dep_stage is not None
-              and _trigger_rule_name(dep_stage) == "ALL_DONE"
+              and trigger_rule_name(dep_stage) == "ALL_DONE"
           ):
             _add_failure_path_descendants(dep)
       elif (
@@ -2314,7 +1851,7 @@ def _collect_cascaded_dependents(
   return rearm_deps, reran
 
 
-def _stamp_epoch(stamp: Any) -> float:
+def stamp_epoch(stamp: Any) -> float:
   """Returns a stamp's timestamp as a POSIX epoch, or 0.0 if unset/unparsable.
 
   Goes through the JSON (RFC 3339) form, which both the protobuf Timestamp and
@@ -2339,6 +1876,34 @@ def _stamp_epoch(stamp: Any) -> float:
   return parsed.timestamp()
 
 
+def resolve_dry_run_state_dir(
+    log_id: str, norm_state_dir: Optional[str]
+) -> str:
+  """Computes the effective state dir for `dry_run` without creating it."""
+  raw_id = str(log_id).strip() if log_id else ""
+  if norm_state_dir is not None:
+    return PassportManager(
+        raw_id or "dry_run_probe", state_root=norm_state_dir
+    ).resolved_path
+  expanded_id = os.path.expanduser(raw_id) if raw_id else ""
+  is_explicit_path = bool(raw_id) and (
+      raw_id.startswith("/")
+      or raw_id.startswith("~")
+      or os.path.isabs(expanded_id)
+  )
+  if is_explicit_path:
+    return PassportManager(raw_id).resolved_path
+  default_root = default_state_root()
+  validate_state_root_safety(default_root)
+  if raw_id:
+    try:
+      return PassportManager(raw_id).resolved_path
+    except ValueError as ve:
+      if not str(ve).startswith("Invalid workflow_id"):
+        raise
+  return os.path.join(default_root, "lightflow_state___dry_run__")
+
+
 def _summarise_run(
     passport: schema.Passport, running: bool
 ) -> tuple[str, float]:
@@ -2357,33 +1922,21 @@ def _summarise_run(
   """
   latest = engine.latest_stamps_by_stage(passport.stamps)
   last_ts = max(
-      0.0, max((_stamp_epoch(stamp) for stamp in passport.stamps), default=0.0)
+      0.0, max((stamp_epoch(stamp) for stamp in passport.stamps), default=0.0)
   )
   states = {effective_status_name(st) for st in latest.values()}
-  if running:
-    state = "RUNNING"
-  elif "FAILED" in states:
-    state = "FAILED"
-  elif "REJECTED" in states:
-    state = "REJECTED"
-  elif "REPAIR" in states:
-    state = "REPAIR"
-  elif "DISPATCHED" in states:
-    state = "DISPATCHED"
-  elif "PAUSED" in states:
-    state = "PAUSED"
-  elif "WAITING" in states:
-    state = "WAITING"
-  elif "BLOCKED" in states:
-    state = "INCOMPLETE"
-  elif "PENDING" in states or not states:
-    state = "STARTED"
-  else:
-    state = "COMPLETED"
+  state = _precedence_run_state(states, running=running)
+  if state is None:
+    if "BLOCKED" in states:
+      state = "INCOMPLETE"
+    elif "PENDING" in states or not states:
+      state = "STARTED"
+    else:
+      state = "COMPLETED"
   return state, last_ts
 
 
-def _manifest_cell(path: str) -> str:
+def manifest_cell(path: str) -> str:
   """Renders the `list` MANIFEST column, flagging a recorded path that is gone.
 
   Args:
@@ -2397,7 +1950,7 @@ def _manifest_cell(path: str) -> str:
   return f"{path} (missing — pass --lightflow=<new path> once to re-record)"
 
 
-def _format_duration(seconds: float) -> str:
+def format_duration(seconds: float) -> str:
   seconds = max(0.0, seconds)
   if seconds < 60:
     return f"{seconds:.1f}s"
@@ -2406,7 +1959,7 @@ def _format_duration(seconds: float) -> str:
   return f"{int(seconds // 3600)}h{int((seconds % 3600) // 60):02d}m"
 
 
-def _format_age(epoch: float) -> str:
+def format_age(epoch: float) -> str:
   if not epoch:
     return "-"
   delta = max(0.0, time.time() - epoch)
@@ -2417,3 +1970,251 @@ def _format_age(epoch: float) -> str:
   if delta < 172800:
     return f"{int(delta // 3600)}h ago"
   return f"{int(delta // 86400)}d ago"
+
+
+def is_bool_param(param: Optional[inspect.Parameter]) -> bool:
+  """Returns True when `param` is a boolean flag parameter."""
+  if param is None:
+    return False
+  if isinstance(param.default, bool):
+    return True
+  ann = getattr(param, "annotation", inspect.Parameter.empty)
+  if ann is bool:
+    return True
+  if isinstance(ann, str):
+    return ann.strip() == "bool"
+  return False
+
+
+def _cli_last_json_result(cli: Any) -> Optional[dict[str, Any]]:
+  """Reads a CLI instance's last JSON payload, supporting legacy doubles."""
+  if hasattr(cli, "last_json_result"):
+    return cli.last_json_result
+  return getattr(cli, "_last_json_result", None)
+
+
+def run_cli_harness(
+    cli: Any,
+    invoke_fn: Callable[[], None],
+    *,
+    command: str,
+    json_mode: bool,
+    cli_exit_types: tuple[type[BaseException], ...] = (),
+    cli_exit_handler: Optional[
+        Callable[[BaseException], Optional[tuple[int, str, Optional[str]]]]
+    ] = None,
+) -> None:
+  """Runs `invoke_fn`, maps Lightflow exceptions to exit codes, and emits JSON."""
+  interrupted = False
+  exit_code = 0
+  should_exit = False
+  default_state = "OK"
+  err_text: Optional[str] = None
+  default_env_note = ""
+  sigint_msg = (
+      "Lightflow interrupted (SIGINT). Saved state is preserved; run 'status'"
+      " or 'resume' to continue."
+  )
+  stdout_ctx = (
+      redirect_stdout_to_stderr() if json_mode else contextlib.nullcontext()
+  )
+  with stdout_ctx:
+    try:
+      invoke_fn()
+    except cli_exit_types as e:
+      mapped = cli_exit_handler(e) if cli_exit_handler is not None else None
+      if mapped is None:
+        raise
+      exit_code, default_state, err_text = mapped
+      should_exit = True
+    except SystemExit as e:
+      if not json_mode:
+        raise
+      raw_code = e.code
+      if raw_code in (None, 0):
+        exit_code = 0
+        should_exit = True
+        default_state = "OK"
+      else:
+        exit_code = (
+            raw_code
+            if isinstance(raw_code, int) and not isinstance(raw_code, bool)
+            else EXIT_FAILED
+        )
+        should_exit = True
+        default_state = "ERROR"
+        if isinstance(raw_code, str) and raw_code.strip():
+          err_text = str(raw_code)
+        else:
+          err_text = f"CLI exited with code {exit_code}."
+    except (
+        engine.OperatorActionSuspended,
+        LightflowAlreadyPausedError,
+    ) as e:
+      if not json_mode or str(e).strip():
+        print(f"\n{e}")
+      exit_code = EXIT_SUSPENDED
+      should_exit = True
+      default_state = "PAUSED"
+    except (
+        engine.SubagentDispatchSuspended,
+        LightflowSubagentDispatchedError,
+    ) as e:
+      if not json_mode and not getattr(e, "already_reported", False):
+        print(f"\n{e}")
+      exit_code = EXIT_DISPATCHED
+      should_exit = True
+      default_state = "DISPATCHED"
+    except LightflowAlreadyCompletedError as e:
+      if not json_mode:
+        print(f"\n{e}")
+      exit_code = 0
+      should_exit = True
+      default_state = "COMPLETED"
+    except LightflowWaitingError as e:
+      if not json_mode and not e.already_reported:
+        print(f"\n{e}")
+        if getattr(e, "env_note", ""):
+          print(e.env_note)
+      exit_code = EXIT_WAITING
+      should_exit = True
+      default_state = "WAITING"
+      default_env_note = getattr(e, "env_note", "") or ""
+    except LightflowRunFailedError as e:
+      if not json_mode and not e.already_reported:
+        print(f"\n{e}")
+        if getattr(e, "env_note", ""):
+          print(e.env_note)
+      exit_code = EXIT_FAILED
+      should_exit = True
+      default_state = "FAILED"
+      err_text = str(e)
+      default_env_note = getattr(e, "env_note", "") or ""
+    except LightflowStateNotFoundError as e:
+      if not json_mode:
+        print(f"\n{e}")
+      exit_code = EXIT_NO_STATE
+      should_exit = True
+      default_state = "NOT_FOUND"
+      err_text = str(e)
+    except LightflowRunningError as e:
+      if not json_mode:
+        print(f"\n{e}")
+      exit_code = EXIT_RUNNING
+      should_exit = True
+      default_state = "RUNNING"
+      if not _cli_last_json_result(cli):
+        err_text = str(e)
+    except KeyboardInterrupt:
+      interrupted = True
+      exit_code = 130
+      should_exit = True
+      default_state = "INTERRUPTED"
+      err_text = sigint_msg
+      if not json_mode:
+        print(f"\n⚠️ {sigint_msg}", file=sys.stderr)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      if not json_mode:
+        print(f"Error: {e}", file=sys.stderr)
+      exit_code = EXIT_FAILED
+      should_exit = True
+      default_state = "ERROR"
+      err_text = str(e)
+    finally:
+      if not interrupted:
+        try:
+          engine.wait_for_notifications(timeout=3.0)
+        except KeyboardInterrupt:
+          if not json_mode:
+            raise
+          interrupted = True
+          exit_code = 130
+          should_exit = True
+          default_state = "INTERRUPTED"
+          err_text = sigint_msg
+
+  if json_mode:
+    envelope = finalize_json_envelope(
+        _cli_last_json_result(cli),
+        command=command,
+        exit_code=exit_code,
+        default_state=default_state,
+        error=err_text,
+        default_env_note=default_env_note,
+    )
+    sys.stdout.write(dumps_json_envelope(envelope) + "\n")
+    sys.stdout.flush()
+  if should_exit:
+    sys.exit(exit_code)
+
+
+# Backwards-compatibility aliases for external callers and tests.
+_current_operator = current_operator
+_ensure_utf8_stdio = ensure_utf8_stdio
+_missing_top_level_keys_from_failures = missing_top_level_keys_from_failures
+_parse_payload_arg = parse_payload_arg
+_resolve_payload_input = resolve_payload_input
+
+
+class CLIRunnerHost:
+  """Typing base shared by CLI runner mixins (`LightflowRunnerCLI`)."""
+
+  if TYPE_CHECKING:
+    _last_json_result: Optional[dict[str, Any]]
+
+    # pylint: disable=unused-argument,missing-function-docstring
+    def _make_engine(
+        self,
+        workflow_proto: schema.Lightflow,
+        workflow_path: str,
+        log_id: str,
+        *,
+        state_dir: Optional[str] = None,
+        cli_state_dir: Optional[str] = None,
+    ) -> engine.LightflowEngine:
+      ...
+
+    def _make_passport_manager(
+        self, log_id: str, state_dir: Optional[str] = None
+    ) -> PassportManager:
+      ...
+
+    def _record_passport_json_result(
+        self,
+        runner: engine.LightflowEngine,
+        ordered_stages: list[str],
+        passport: schema.Passport,
+        pm: PassportManager,
+        *,
+        state: str,
+        error: str = "",
+        env_note: str = "",
+        bundle: Any = None,
+        resume_command: Optional[str] = None,
+    ) -> None:
+      ...
+
+    def _ingest_subagent_dispatches(
+        self,
+        runner: engine.LightflowEngine,
+        ordered_stages: list[str],
+        passport: schema.Passport,
+        pm: PassportManager,
+        *,
+        on_before_ingest: Optional[Callable[[], None]] = None,
+    ) -> list[str]:
+      ...
+
+    def _execute_engine_loop(
+        self,
+        runner: engine.LightflowEngine,
+        ordered_stages: list[str],
+        passport: schema.Passport,
+        pm: PassportManager,
+        *,
+        max_poll_wait_seconds: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
+    ) -> None:
+      ...
+
+    # pylint: enable=unused-argument,missing-function-docstring

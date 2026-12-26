@@ -16,12 +16,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Collection, Sequence
 import copy
 import dataclasses
 import difflib
 import json
-from typing import Any, Optional, TYPE_CHECKING
+from typing import Any, Optional
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -38,26 +38,10 @@ except ImportError:
   from lightflow import subagent_dispatch  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
-# pylint: disable=protected-access
 LightflowAlreadyCompletedError = state_lib.LightflowAlreadyCompletedError
 LightflowAlreadyPausedError = state_lib.LightflowAlreadyPausedError
 PassportManager = state_lib.PassportManager
-_REJECTED_PREFIX = state_lib._REJECTED_PREFIX
-_check_same_lightflow = state_lib._check_same_lightflow
-_collect_cascaded_dependents = state_lib._collect_cascaded_dependents
-_current_operator = state_lib._current_operator
-_interrupted_stages = state_lib._interrupted_stages
-_runnable_pending_stages = state_lib._runnable_pending_stages
-_latest_stamp_is_poll_yield = state_lib._latest_stamp_is_poll_yield
-_manifest_for_run = state_lib._manifest_for_run
-_parse_bounded_int_flag = state_lib._parse_bounded_int_flag
-_parse_payload_arg = state_lib._parse_payload_arg
-_rearm_yielded_polls = state_lib._rearm_yielded_polls
-_record_manifest_path = state_lib._record_manifest_path
-_resolve_payload_input = state_lib._resolve_payload_input
 effective_status_name = state_lib.effective_status_name
-_concurrency_note = status_view_lib._concurrency_note
-_audit_program_drift = status_view_lib._audit_program_drift
 
 
 @dataclasses.dataclass(frozen=True)
@@ -149,13 +133,13 @@ def _parse_resume_options(
 ) -> _ResumeOptions:
   """Parses and validates `resume` flags before acquiring the run lock."""
   payload_explicit = (payload_file is not None) or (payload is not None)
-  effective_payload = _resolve_payload_input(
+  effective_payload = state_lib.resolve_payload_input(
       "{}" if payload is None else payload, payload_file
   )
-  poll_wait_cap = _parse_bounded_int_flag(
+  poll_wait_cap = state_lib.parse_bounded_int_flag(
       "--max_poll_wait_seconds", max_poll_wait_seconds, min_value=0
   )
-  concurrency_override = _parse_bounded_int_flag(
+  concurrency_override = state_lib.parse_bounded_int_flag(
       "--max_concurrency",
       max_concurrency,
       min_value=1,
@@ -164,7 +148,7 @@ def _parse_resume_options(
   # `operator` is who decided (recorded in the payload); `actor` is the full
   # audit identity for stamp messages, keeping the session that made the call
   # visible when an operator is supplied explicitly.
-  session = _current_operator()
+  session = state_lib.current_operator()
   actor = (
       f"{operator} (via {session})"
       if operator and operator != session
@@ -268,7 +252,7 @@ def _validate_operator_approval_payload(
   copy_to_stage_output = (
       outputs_only if stage_outputs_only is None else stage_outputs_only
   )
-  input_dict = _parse_payload_arg(
+  input_dict = state_lib.parse_payload_arg(
       effective_payload,
       context_label=f"Operator action stage '{stage}' resume payload",
       allow_outputs=False,
@@ -355,7 +339,7 @@ def _validate_subagent_resume_payload(
     extra_secret_values: Collection[str] = (),
 ) -> dict[str, Any]:
   """Parses and validates a manual `--stage=<subagent> --payload` submission."""
-  input_dict = _parse_payload_arg(
+  input_dict = state_lib.parse_payload_arg(
       effective_payload,
       context_label=f"Subagent action stage '{stage}' resume payload",
       allow_outputs=False,
@@ -433,67 +417,135 @@ def _check_redispatch_failed_abort(stage: str, stamp: Any) -> None:
     )
 
 
-class ResumeHandlersMixin:
+def _resolve_resume_target_stage(
+    active_workflow: schema.Lightflow, stage: Optional[str]
+) -> Optional[schema.Stage]:
+  """Looks up `--stage` on `active_workflow`, raising on unknown names."""
+  if stage is None:
+    return None
+  stage_def = next((s for s in active_workflow.stages if s.name == stage), None)
+  if stage_def is None:
+    stage_names = [s.name for s in active_workflow.stages]
+    close = difflib.get_close_matches(stage, stage_names, n=1, cutoff=0.6)
+    hint = f" Did you mean '{close[0]}'?" if close else ""
+    raise ValueError(
+        f"Unknown stage '{stage}'.{hint} Stages in this lightflow:"
+        f" {stage_names}."
+    )
+  return stage_def
+
+
+def _select_rearm_targets(
+    runner: engine.LightflowEngine,
+    passport: schema.Passport,
+    latest_stamp: dict[str, schema.Stamp],
+    latest_status: dict[str, int],
+    failed_stages: list[str],
+    *,
+    stage: Optional[str],
+    skip_stages: Optional[set[str]],
+) -> list[str]:
+  """Selects root failed/yielded stages to re-arm (explicit or implicit)."""
+  if stage:
+    current = latest_status.get(stage)
+    if current != schema.StampStatus.FAILED:
+      status_name = (
+          effective_status_name(latest_stamp[stage]).title()
+          if stage in latest_stamp
+          else "Unstarted"
+      )
+      raise ValueError(
+          f"Stage '{stage}' is not failed. Current status: {status_name}."
+          f" Failed stages: {', '.join(failed_stages) or 'none'}."
+      )
+    return [stage]
+  if not failed_stages:
+    return []
+  # Only root failures are re-armed implicitly: REJECTED gates need an
+  # explicit --stage, and BLOCKED collateral whose upstream is still FAILED
+  # is picked up when cascade is True.
+  blocked_by_failed_upstream = set()
+  for failed_name in failed_stages:
+    blocked_by_failed_upstream.update(
+        runner.get_downstream_dependents(failed_name)
+    )
+  has_dispatched = any(
+      engine.is_subagent_dispatch_stamp(st)
+      or engine.is_subagent_repair_stamp(st)
+      for st in latest_stamp.values()
+  )
+  newly_failed = bool(
+      skip_stages
+      and any(
+          s in latest_stamp
+          and latest_stamp[s].status == schema.StampStatus.FAILED
+          and not state_lib.latest_stamp_is_poll_yield(passport, s)
+          for s in skip_stages
+      )
+  )
+  return [
+      name
+      for name in failed_stages
+      if (not skip_stages or name not in skip_stages)
+      and effective_status_name(latest_stamp[name]) != "REJECTED"
+      and not (
+          (has_dispatched or newly_failed)
+          and state_lib.latest_stamp_is_poll_yield(passport, name)
+      )
+      and (
+          effective_status_name(latest_stamp[name]) != "BLOCKED"
+          or name not in blocked_by_failed_upstream
+      )
+  ]
+
+
+def _clear_and_report_rearmed(
+    runner: engine.LightflowEngine,
+    ordered_stages: list[str],
+    passport: schema.Passport,
+    rearmed: list[str],
+    failed_roots: set[str],
+    repolled: set[str],
+    *,
+    is_redispatch: bool,
+) -> None:
+  """Clears snapshots/stale outputs for `rearmed` stages and prints summary."""
+  for stage_name in rearmed:
+    if stage_name in passport.protected_path_snapshots:
+      del passport.protected_path_snapshots[stage_name]
+  failed = [s for s in rearmed if s in failed_roots]
+  isolated_stages = runner.outputs_only_stage_names()
+  if runner.is_outputs_only_mode():
+    to_clear = [s for s in rearmed if s not in repolled]
+  else:
+    to_clear = [
+        s
+        for s in rearmed
+        if s not in repolled and (s in failed_roots or s in isolated_stages)
+    ]
+  runner.clear_stage_outputs(passport, to_clear, stage_order=ordered_stages)
+  polls = [s for s in rearmed if s in repolled]
+  downstream = [
+      s for s in rearmed if s not in failed_roots and s not in repolled
+  ]
+  parts = []
+  if failed:
+    label = (
+        "Re-dispatched subagent stage(s)"
+        if is_redispatch
+        else "Re-armed failed stage(s)"
+    )
+    parts.append(f"{label}: {', '.join(failed)}")
+  if polls:
+    parts.append(f"Polling again: {', '.join(polls)}")
+  line = "; ".join(parts)
+  if downstream:
+    line += f" (+{len(downstream)} downstream: {', '.join(downstream)})"
+  print(line)
+
+
+class ResumeHandlersMixin(state_lib.CLIRunnerHost):
   """Mixin implementing `resume`, gate decisions, subagent overrides, and re-arming."""
-
-  if TYPE_CHECKING:
-    # pylint: disable=unused-argument,missing-function-docstring
-
-    def _make_engine(
-        self,
-        workflow_proto: schema.Lightflow,
-        workflow_path: str,
-        log_id: str,
-        *,
-        state_dir: Optional[str] = None,
-        cli_state_dir: Optional[str] = None,
-    ) -> engine.LightflowEngine:
-      ...
-
-    def _make_passport_manager(
-        self, log_id: str, state_dir: Optional[str] = None
-    ) -> PassportManager:
-      ...
-
-    def _ingest_subagent_dispatches(
-        self,
-        runner: engine.LightflowEngine,
-        ordered_stages: list[str],
-        passport: schema.Passport,
-        pm: PassportManager,
-        *,
-        on_before_ingest: Optional[Callable[[], None]] = None,
-    ) -> list[str]:
-      ...
-
-    def _execute_engine_loop(
-        self,
-        runner: engine.LightflowEngine,
-        ordered_stages: list[str],
-        passport: schema.Passport,
-        pm: PassportManager,
-        *,
-        max_poll_wait_seconds: Optional[int] = None,
-        max_concurrency: Optional[int] = None,
-    ) -> None:
-      ...
-
-    def _record_passport_json_result(
-        self,
-        runner: engine.LightflowEngine,
-        ordered_stages: list[str],
-        passport: schema.Passport,
-        pm: PassportManager,
-        *,
-        state: str,
-        error: str = "",
-        env_note: str = "",
-        bundle: Any = None,
-        resume_command: Optional[str] = None,
-    ) -> None:
-      ...
-
-    # pylint: enable=unused-argument,missing-function-docstring
 
   def resume(
       self,
@@ -606,13 +658,17 @@ class ResumeHandlersMixin:
 
       # 2. Parse configuration (from --lightflow, else the path the run
       # recorded when it started).
-      workflow_path = _manifest_for_run(
+      workflow_path = state_lib.manifest_for_run(
           lightflow or workflow, passport, log_id, engine.resolve_lightflow_path
       )
       workflow_proto = engine.load_lightflow(workflow_path)
-      _check_same_lightflow(passport, workflow_proto.name, pm.workflow_id)
-      mc_note = _concurrency_note(workflow_proto, opts.concurrency_override)
-      _record_manifest_path(
+      state_lib.check_same_lightflow(
+          passport, workflow_proto.name, pm.workflow_id
+      )
+      mc_note = status_view_lib.concurrency_note(
+          workflow_proto, opts.concurrency_override
+      )
+      state_lib.record_manifest_path(
           pm,
           passport,
           workflow_path,
@@ -633,23 +689,11 @@ class ResumeHandlersMixin:
 
       runner, _ = self._compile_runner(ctx)
       active_workflow = (
-          runner.workflow
-          if isinstance(runner.workflow, schema.Lightflow)
+          runner.lightflow
+          if isinstance(runner.lightflow, schema.Lightflow)
           else workflow_proto
       )
-      stage_def = (
-          next((s for s in active_workflow.stages if s.name == stage), None)
-          if stage is not None
-          else None
-      )
-      if stage is not None and stage_def is None:
-        stage_names = [s.name for s in active_workflow.stages]
-        close = difflib.get_close_matches(stage, stage_names, n=1, cutoff=0.6)
-        hint = f" Did you mean '{close[0]}'?" if close else ""
-        raise ValueError(
-            f"Unknown stage '{stage}'.{hint} Stages in this lightflow:"
-            f" {stage_names}."
-        )
+      stage_def = _resolve_resume_target_stage(active_workflow, stage)
       is_subagent_target = (
           stage_def is not None
           and stage_def.HasField("subagent_action")
@@ -725,27 +769,7 @@ class ResumeHandlersMixin:
 
       # 2c. Auto-ingest any ready per-stage subagent receipts on disk before
       # evaluating paused gates or continuing the DAG.
-      ingested_stages: list[str] = []
-      if ctx.has_dispatched_subagents():
-        runner, ordered_stages = self._compile_runner(ctx)
-        resume_header = (
-            f"Resuming execution of lightflow '{workflow_proto.name}'"
-            f"{mc_note}..."
-        )
-
-        def _on_before_auto_ingest() -> None:
-          self._audit_program_drift_once(ctx, save=False)
-          ctx.announce(resume_header)
-
-        ingested_stages = self._ingest_subagent_dispatches(
-            runner,
-            ordered_stages,
-            passport,
-            pm,
-            on_before_ingest=_on_before_auto_ingest,
-        )
-        if ingested_stages:
-          ctx.refresh_latest()
+      ingested_stages = self._auto_ingest_on_resume(ctx)
 
       # 3. Anything other than answering a paused gate is a plain
       # continuation, which re-arms failed stages on the way in.
@@ -788,6 +812,31 @@ class ResumeHandlersMixin:
         )
       self._resolve_operator_gate(ctx, stage, stage_def.operator_action)
 
+  def _auto_ingest_on_resume(self, ctx: _ResumeContext) -> list[str]:
+    """Ingests any ready on-disk subagent receipts and refreshes `ctx`."""
+    if not ctx.has_dispatched_subagents():
+      return []
+    runner, ordered_stages = self._compile_runner(ctx)
+    resume_header = (
+        f"Resuming execution of lightflow '{ctx.workflow_proto.name}'"
+        f"{ctx.mc_note}..."
+    )
+
+    def _on_before_auto_ingest() -> None:
+      self._audit_program_drift_once(ctx, save=False)
+      ctx.announce(resume_header)
+
+    ingested = self._ingest_subagent_dispatches(
+        runner,
+        ordered_stages,
+        ctx.passport,
+        ctx.pm,
+        on_before_ingest=_on_before_auto_ingest,
+    )
+    if ingested:
+      ctx.refresh_latest()
+    return ingested
+
   def _compile_runner(
       self, ctx: _ResumeContext
   ) -> tuple[engine.LightflowEngine, list[str]]:
@@ -817,11 +866,11 @@ class ResumeHandlersMixin:
       gate_stage: Optional[str] = None,
       save: bool = True,
   ) -> bool:
-    """Runs `_audit_program_drift` at most once per `resume` invocation."""
+    """Runs `audit_program_drift` at most once per `resume` invocation."""
     if ctx.program_audited:
       return False
     runner, _ = self._compile_runner(ctx)
-    dirty = _audit_program_drift(
+    dirty = status_view_lib.audit_program_drift(
         runner, ctx.passport, ctx.pm, gate_stage=gate_stage, save=save
     )
     ctx.program_audited = True
@@ -840,7 +889,7 @@ class ResumeHandlersMixin:
     runner, ordered_stages = self._compile_runner(ctx)
     rearmed_deps: list[str] = []
     if cascade:
-      rearm_deps, reran = _collect_cascaded_dependents(
+      rearm_deps, reran = state_lib.collect_cascaded_dependents(
           runner,
           [stage],
           ctx.latest_stamp_by_stage,
@@ -884,7 +933,9 @@ class ResumeHandlersMixin:
       return
     _, ordered_stages = self._compile_runner(ctx)
     if (
-        _rearm_yielded_polls(ordered_stages, ctx.passport, ctx.opts.actor)
+        state_lib.rearm_yielded_polls(
+            ordered_stages, ctx.passport, ctx.opts.actor
+        )
         and save
     ):
       ctx.pm.save_passport(ctx.passport)
@@ -1201,7 +1252,7 @@ class ResumeHandlersMixin:
         subagent_action,
         ctx.passport,
         ctx.workflow_proto.secret_keys,
-        extra_secret_values=runner._static_secret_values,
+        extra_secret_values=runner.static_secret_values,
     )
     stage_proto = runner.get_stage(stage)
     expected_protected = (
@@ -1242,7 +1293,7 @@ class ResumeHandlersMixin:
             (sub_payload_dict,),
             ctx.workflow_proto.secret_keys,
             stage_outputs=(input_dict,),
-            extra_secret_values=runner._static_secret_values,
+            extra_secret_values=runner.static_secret_values,
         )
         stage_state = "FAILED" if is_failed_subagent else "DISPATCHED"
         sep = "\n" if "\n" in redacted_err else " "
@@ -1351,7 +1402,7 @@ class ResumeHandlersMixin:
           and prior is not reopened
       ):
         reopened.instructions = prior.instructions
-        reopened.resume_command = state_lib._resume_cmd_with_state_dir(
+        reopened.resume_command = state_lib.resume_cmd_with_state_dir(
             prior.resume_command, ctx.cli_state_dir
         )
         break
@@ -1395,7 +1446,7 @@ class ResumeHandlersMixin:
     opts = ctx.opts
     input_dict: dict[str, Any] = {}
     if opts.effective_payload and opts.effective_payload not in ("{}", ""):
-      input_dict = _parse_payload_arg(
+      input_dict = state_lib.parse_payload_arg(
           opts.effective_payload,
           context_label=f"Operator action stage '{stage}' resume payload",
           allow_outputs=False,
@@ -1424,7 +1475,7 @@ class ResumeHandlersMixin:
           pre_sources,
           ctx.workflow_proto.secret_keys,
           stage_outputs=(input_dict,) if input_dict else (),
-          extra_secret_values=runner._static_secret_values,
+          extra_secret_values=runner.static_secret_values,
       )
     runner.apply_gate_decision(
         payload_dict,
@@ -1442,7 +1493,7 @@ class ResumeHandlersMixin:
     failed_stamp = engine.add_stamp(
         ctx.passport, stage, schema.StampStatus.FAILED
     )
-    reject_msg = f"{_REJECTED_PREFIX}{opts.actor}."
+    reject_msg = f"{state_lib.REJECTED_PREFIX}{opts.actor}."
     if effective_comment:
       reject_msg += f" Reason: {effective_comment}"
     if ctx.workflow_proto.secret_keys:
@@ -1456,7 +1507,7 @@ class ResumeHandlersMixin:
           redaction_sources,
           ctx.workflow_proto.secret_keys,
           stage_outputs=(input_dict,) if input_dict else (),
-          extra_secret_values=runner._static_secret_values,
+          extra_secret_values=runner.static_secret_values,
       )
     failed_stamp.message = reject_msg
     failed_stamp.reason = schema.Stamp.REJECTED
@@ -1511,7 +1562,7 @@ class ResumeHandlersMixin:
         stage_outputs_only=runner.is_stage_outputs_only(stage),
         exclude_stages=runner.outputs_only_stage_names(),
         gate_state="REJECTED" if ctx.reopening_rejected else "PAUSED",
-        extra_secret_values=runner._static_secret_values,
+        extra_secret_values=runner.static_secret_values,
     )
     pre_payload = (
         copy.deepcopy(payload_dict) if ctx.workflow_proto.secret_keys else None
@@ -1528,7 +1579,7 @@ class ResumeHandlersMixin:
           pre_sources,
           ctx.workflow_proto.secret_keys,
           stage_outputs=(input_dict,) if input_dict else (),
-          extra_secret_values=runner._static_secret_values,
+          extra_secret_values=runner.static_secret_values,
       )
     try:
       runner.apply_gate_decision(
@@ -1552,7 +1603,7 @@ class ResumeHandlersMixin:
           err_sources,
           ctx.workflow_proto.secret_keys,
           stage_outputs=(input_dict,),
-          extra_secret_values=runner._static_secret_values,
+          extra_secret_values=runner.static_secret_values,
       )
       gate_state = "REJECTED" if ctx.reopening_rejected else "PAUSED"
       raise ValueError(
@@ -1572,7 +1623,7 @@ class ResumeHandlersMixin:
     if ctx.reopening_rejected:
       self._reopen_rejected_gate(ctx, stage)
       payload_dict = engine.payload_to_dict(ctx.passport.payload)
-      runner._apply_gate_decision_unchecked(
+      runner.apply_gate_decision(
           payload_dict,
           stage,
           input_dict,
@@ -1580,6 +1631,7 @@ class ResumeHandlersMixin:
           comment=effective_comment,
           operator=opts.operator,
           stage_order=ordered_stages,
+          validate_post_condition=False,
       )
     if pre_payload is not None:
       runner.scrub_passport_stamps(ctx.passport, pre_payload)
@@ -1601,7 +1653,7 @@ class ResumeHandlersMixin:
           redaction_sources,
           ctx.workflow_proto.secret_keys,
           stage_outputs=(input_dict,) if input_dict else (),
-          extra_secret_values=runner._static_secret_values,
+          extra_secret_values=runner.static_secret_values,
       )
     stamp.message = stamp_msg
 
@@ -1651,7 +1703,7 @@ class ResumeHandlersMixin:
         and not dispatched
         and not ctx.has_pending_subagent_repairs()
         and not ingested_stages
-        and not _runnable_pending_stages(
+        and not state_lib.runnable_pending_stages(
             ordered_stages,
             ctx.passport.stamps,
             blocked_stages=blocked_by_waiters,
@@ -1702,7 +1754,7 @@ class ResumeHandlersMixin:
 
     extra_payload: dict[str, Any] = {}
     if opts.effective_payload and opts.effective_payload not in ("{}", ""):
-      extra_payload = _parse_payload_arg(
+      extra_payload = state_lib.parse_payload_arg(
           opts.effective_payload,
           context_label="Resume payload",
           allow_outputs=False,
@@ -1712,7 +1764,7 @@ class ResumeHandlersMixin:
         for name in ordered_stages
         if name in ctx.latest_stamp_by_stage
         and ctx.latest_stamp_by_stage[name].status == schema.StampStatus.FAILED
-        and not _latest_stamp_is_poll_yield(ctx.passport, name)
+        and not state_lib.latest_stamp_is_poll_yield(ctx.passport, name)
         and effective_status_name(ctx.latest_stamp_by_stage[name]) != "REJECTED"
     ]
     repairing = [
@@ -1771,7 +1823,7 @@ class ResumeHandlersMixin:
     elif audit_dirty:
       ctx.pm.save_passport(ctx.passport)
 
-    for interrupted_name in _interrupted_stages(
+    for interrupted_name in state_lib.interrupted_stages(
         ordered_stages, ctx.passport.stamps
     ):
       print(
@@ -1841,58 +1893,17 @@ class ResumeHandlersMixin:
     )
 
     # 1. Resolve which stages the caller is asking to re-arm.
-    if stage:
-      current = latest_status.get(stage)
-      if current != schema.StampStatus.FAILED:
-        status_name = (
-            effective_status_name(latest_stamp[stage]).title()
-            if stage in latest_stamp
-            else "Unstarted"
-        )
-        raise ValueError(
-            f"Stage '{stage}' is not failed. Current status: {status_name}."
-            f" Failed stages: {', '.join(failed_stages) or 'none'}."
-        )
-      targets = [stage]
-    else:
-      if not failed_stages:
-        return []
-      # Only root failures are re-armed implicitly: REJECTED gates need an
-      # explicit --stage, and BLOCKED collateral whose upstream is still FAILED
-      # is picked up below when cascade is True.
-      blocked_by_failed_upstream = set()
-      for failed_name in failed_stages:
-        blocked_by_failed_upstream.update(
-            runner.get_downstream_dependents(failed_name)
-        )
-      has_dispatched = any(
-          engine.is_subagent_dispatch_stamp(st)
-          or engine.is_subagent_repair_stamp(st)
-          for st in latest_stamp.values()
-      )
-      newly_failed = bool(
-          skip_stages
-          and any(
-              s in latest_stamp
-              and latest_stamp[s].status == schema.StampStatus.FAILED
-              and not _latest_stamp_is_poll_yield(passport, s)
-              for s in skip_stages
-          )
-      )
-      targets = [
-          name
-          for name in failed_stages
-          if (not skip_stages or name not in skip_stages)
-          and effective_status_name(latest_stamp[name]) != "REJECTED"
-          and not (
-              (has_dispatched or newly_failed)
-              and _latest_stamp_is_poll_yield(passport, name)
-          )
-          and (
-              effective_status_name(latest_stamp[name]) != "BLOCKED"
-              or name not in blocked_by_failed_upstream
-          )
-      ]
+    targets = _select_rearm_targets(
+        runner,
+        passport,
+        latest_stamp,
+        latest_status,
+        failed_stages,
+        stage=stage,
+        skip_stages=skip_stages,
+    )
+    if not targets:
+      return []
 
     # 2. Expand to the collateral subgraph.
     # When cascading, re-arm downstream dependents stamped FAILED, SKIPPED, or
@@ -1903,7 +1914,7 @@ class ResumeHandlersMixin:
     # cascading so POLL_YIELD stages downstream of a retried failure (e.g. an
     # ALL_DONE poll on the failure path) receive REARMED and clear stale state.
     initial_polls = {
-        s for s in targets if _latest_stamp_is_poll_yield(passport, s)
+        s for s in targets if state_lib.latest_stamp_is_poll_yield(passport, s)
     }
     failed_roots = {s for s in targets if s not in initial_polls}
     cascaded_from_failures: set[str] = set()
@@ -1915,7 +1926,7 @@ class ResumeHandlersMixin:
     rearm = set(targets)
     reran: set[str] = set()
     if cascade:
-      cascaded_rearm, reran = _collect_cascaded_dependents(
+      cascaded_rearm, reran = state_lib.collect_cascaded_dependents(
           runner,
           targets,
           latest_stamp,
@@ -1955,36 +1966,13 @@ class ResumeHandlersMixin:
 
     rearmed = [s for s in ordered_stages if s in rearm]
     if rearmed:
-      for stage_name in rearmed:
-        if stage_name in passport.protected_path_snapshots:
-          del passport.protected_path_snapshots[stage_name]
-      failed = [s for s in rearmed if s in failed_roots]
-      isolated_stages = runner.outputs_only_stage_names()
-      if runner.is_outputs_only_mode():
-        to_clear = [s for s in rearmed if s not in repolled]
-      else:
-        to_clear = [
-            s
-            for s in rearmed
-            if s not in repolled and (s in failed_roots or s in isolated_stages)
-        ]
-      runner.clear_stage_outputs(passport, to_clear, stage_order=ordered_stages)
-      polls = [s for s in rearmed if s in repolled]
-      downstream = [
-          s for s in rearmed if s not in failed_roots and s not in repolled
-      ]
-      parts = []
-      if failed:
-        label = (
-            "Re-dispatched subagent stage(s)"
-            if is_redispatch
-            else "Re-armed failed stage(s)"
-        )
-        parts.append(f"{label}: {', '.join(failed)}")
-      if polls:
-        parts.append(f"Polling again: {', '.join(polls)}")
-      line = "; ".join(parts)
-      if downstream:
-        line += f" (+{len(downstream)} downstream: {', '.join(downstream)})"
-      print(line)
+      _clear_and_report_rearmed(
+          runner,
+          ordered_stages,
+          passport,
+          rearmed,
+          failed_roots,
+          repolled,
+          is_redispatch=is_redispatch,
+      )
     return rearmed

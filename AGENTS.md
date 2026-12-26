@@ -37,6 +37,12 @@ lightflow resume --log_id=my_run
 lightflow resume --log_id=my_run --stage=<subagent_stage> --payload='{...}'
 lightflow resume --log_id=my_run --stage=<subagent_stage> --status=FAILED --error='reason'
 lightflow resume --log_id=my_run --stage=<subagent_stage> --redispatch
+
+# 6. Pipeline R&D iteration without discarding upstream work:
+#    `replay` tests one stage read-only against cached Passport outputs (never writes passport.json or dispatch files);
+#    `rewind` invalidates a stage (including `<loop>__<i>__<inner>` or an outer `repeat_until` loop) + downstream dependents so `resume` re-runs only from there
+lightflow replay --log_id=my_run --stage=<stage> [--payload='{...}']
+lightflow rewind --log_id=my_run --from_stage=<stage> [--comment="..."]
 ```
 
 ## Guardrail Rules for Agents
@@ -80,12 +86,20 @@ lightflow resume --log_id=my_run --stage=<subagent_stage> --redispatch
         under `protected_paths` never auto-repair and fail immediately
         (`exit 1`); revert/inspect the modified files and run `resume` to
         re-arm.
--   **Prefer `resume` over `start --force` after failures**: Lightflow's
-    append-only `Passport` preserves completed stages so side effects are never
-    duplicated. Fix the failing action and call `resume` (edits to the manifest
-    or action files between checkpoints are logged as `PROGRAM_CHANGED` and
-    proceed cleanly). For bounded `repeat_until` loops (expanded to
-    `<loop>__<i>__<inner>` stages plus collector `<loop>`), if a loop exhausts
-    `max_iterations` under `on_max_iterations: FAIL`, bump `max_iterations` (and
-    any `iteration_vars` lists) in the manifest and call `resume` to continue
-    from pass `N+1` without repeating completed passes.
+-   **Prefer `resume`, `replay`, and `rewind` over `start --force`**:
+    Lightflow's append-only `Passport` preserves completed stages so side
+    effects are never duplicated. Fix a failing action and call `resume` (edits
+    to the manifest or action files between checkpoints are logged as
+    `PROGRAM_CHANGED` and proceed cleanly). While iterating on a pipeline in
+    R&D, keep actively-edited workflow files (`lightflow.yaml`, `actions.py`)
+    **out of `protected_paths`** (reserve `protected_paths` for immutable
+    rubrics/fixtures that `READ_WRITE` subagents must not touch, and use
+    isolated worktrees / `workspace: branch` for concurrent runs), test single
+    stages read-only with `lightflow replay --log_id=<id> --stage=<stage>`, and
+    invalidate from an edited stage onward with
+    `lightflow rewind --log_id=<id> --from_stage=<stage>` followed by `resume`.
+    For bounded `repeat_until` loops (expanded to `<loop>__<i>__<inner>` stages
+    plus collector `<loop>`), if a loop exhausts `max_iterations` under
+    `on_max_iterations: FAIL`, bump `max_iterations` (and any `iteration_vars`
+    lists) in the manifest and call `resume` to continue from pass `N+1` without
+    repeating completed passes.
