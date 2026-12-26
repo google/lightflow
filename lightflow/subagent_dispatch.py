@@ -1322,7 +1322,7 @@ def write_stage_receipt(
   )
   if existing_raw is not None:
     try:
-      existing = json.loads(existing_raw.decode("utf-8"))
+      existing = json.loads(existing_raw.decode("utf-8-sig"))
       if (
           isinstance(existing, dict)
           and existing.get("dispatch_id") == dispatch_id
@@ -1372,7 +1372,7 @@ def read_dispatch_receipts(
     if raw_bytes is None:
       continue
     try:
-      data = json.loads(raw_bytes.decode("utf-8"))
+      data = json.loads(raw_bytes.decode("utf-8-sig"))
     except (
         UnicodeDecodeError,
         json.JSONDecodeError,

@@ -186,7 +186,7 @@ def _is_completed(result_path: str, stage_name: str) -> bool:
   except (OSError, ValueError):
     return False
   try:
-    rec = json.loads(raw.decode("utf-8"))
+    rec = json.loads(raw.decode("utf-8-sig"))
   except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
     return False
   return (

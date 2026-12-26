@@ -618,6 +618,28 @@ class SubagentEngineTest(unittest.TestCase):
       with self.assertRaisesRegex(engine.EngineError, "exceed 131072 bytes"):
         eng_big.build_subagent_dispatch_request("s_big", {})
 
+  def test_completed_receipt_with_utf8_bom(self) -> None:
+    sd = engine.subagent_dispatch
+    with tempfile.TemporaryDirectory() as tmp:
+      output = {"note": "before\ufeffafter"}
+      path = sd.write_stage_receipt(
+          tmp, "d0001", "s1", "COMPLETED", output=output
+      )
+      with open(path, "rb") as f:
+        original = b"\xef\xbb\xbf" + f.read()
+      with open(path, "wb") as f:
+        f.write(original)
+
+      details = sd.inspect_receipt_details(tmp, "d0001", ["s1"])
+      self.assertEqual(details["s1"][0], "COMPLETED")
+      receipt = sd.read_dispatch_receipts(tmp, "d0001", ["s1"])["s1"]
+      self.assertEqual(receipt.output, output)
+      with mock.patch.object(subagent_runner_template, "DISPATCH_ID", "d0001"):
+        self.assertTrue(subagent_runner_template._is_completed(path, "s1"))
+      sd.write_stage_receipt(tmp, "d0001", "s1", "FAILED", error="late")
+      with open(path, "rb") as f:
+        self.assertEqual(f.read(), original)
+
   def test_subagent_runner_log_fallback_and_recursion_guards(self):
     sd = engine.subagent_dispatch
     self.assertEqual(sd.format_toolset_label("NONE"), "NONE (prompt-enforced)")

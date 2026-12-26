@@ -135,6 +135,19 @@ def sample_rollback_marker(
 class SchemaAndManifestParserTest(unittest.TestCase):
   """Tests YAML, JSON, and Textproto manifest parsing in schema.py."""
 
+  def test_load_manifest_with_utf8_bom(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      for ext, text in (
+          ("yaml", "name: workflow\n"),
+          ("json", '{"name": "workflow"}'),
+          ("textproto", 'name: "workflow"'),
+      ):
+        with self.subTest(ext=ext):
+          path = os.path.join(tmp, "lightflow." + ext)
+          with open(path, "w", encoding="utf-8-sig") as f:
+            f.write(text)
+          self.assertEqual(schema.load_lightflow(path).name, "workflow")
+
   def test_parse_yaml_manifest(self) -> None:
     yaml_text = """
 name: revenue_workflow
