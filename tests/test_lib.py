@@ -3246,6 +3246,19 @@ stages:
         )
     )
 
+  def test_dry_run_does_not_print_a_preview_on_compile_error(self) -> None:
+    broken = self._write(
+        "broken.yaml",
+        "name: broken\nstages:\n  - name: x\n    run_after: [nope]\n",
+    )
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+      with self.assertRaisesRegex(engine.EngineError, "Compilation Error"):
+        lib.LightflowRunnerCLI().dry_run(
+            lightflow=broken, payload={"env": "prod"}
+        )
+    self.assertEqual(buf.getvalue(), "")
+
   def test_dry_run_prints_policies_and_json_payload(self) -> None:
     manifest = self._write(
         "policies.yaml",
@@ -3280,6 +3293,7 @@ stages:
           lightflow=manifest, payload={"env": "prod"}
       )
     out = buf.getvalue()
+    self.assertTrue(out.startswith("=== DRY RUN: policy_wf ===\n"))
     self.assertIn('Initial Payload: {"env": "prod"}', out)
     self.assertIn("Retry: up to 4 attempts, backoff 2s ×2.0", out)
     self.assertIn("Rollback: 'compute' runs if this stage fails", out)

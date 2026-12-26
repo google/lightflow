@@ -2772,15 +2772,6 @@ def run_dry_run(
       secret_scan_wf.stages, workflow_proto.secret_keys
   )
 
-  print(f"=== DRY RUN: {workflow_proto.name} ===")
-  shown = engine.redact_payload(
-      current_payload,
-      workflow_proto.secret_keys,
-      extra_secret_values=static_secret_values,
-  )
-  print(f"Initial Payload: {json.dumps(shown, default=str)}\n")
-  current_payload.setdefault("operator", state._current_operator())
-
   preview_log_id = str(log_id).strip() if log_id else "<log_id>"
   runner = engine.LightflowEngine(
       workflow_proto,
@@ -2829,6 +2820,16 @@ def run_dry_run(
     ordered_stages = runner.compile()
   except Exception as e:
     raise engine.EngineError(f"Compilation Error: {e}") from e
+
+  print(f"=== DRY RUN: {workflow_proto.name} ===")
+  shown = engine.redact_payload(
+      current_payload,
+      workflow_proto.secret_keys,
+      extra_secret_values=static_secret_values,
+  )
+  print(f"Initial Payload: {json.dumps(shown, default=str)}\n")
+  current_payload.setdefault("operator", state._current_operator())
+
   active_workflow = (
       runner.workflow
       if isinstance(runner.workflow, schema.Lightflow)
