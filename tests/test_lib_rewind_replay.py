@@ -1377,7 +1377,8 @@ stages:
     with contextlib.redirect_stdout(io.StringIO()):
       cli.start(lightflow=seq_m, log_id="rp_seq", state_dir=sd_root)
     pm_seq = lib.PassportManager("rp_seq", state_root=sd_root)
-    before_bytes = open(pm_seq.passport_file, "rb").read()
+    with open(pm_seq.passport_file, "rb") as pf:
+      before_bytes = pf.read()
     before_entries = sorted(os.listdir(pm_seq.resolved_path))
 
     with open(mode_path, "w", encoding="utf-8") as mf:
@@ -1468,7 +1469,8 @@ stages:
           "--json",
       ])
     self.assertEqual(tmp_cm.exception.code, 1)
-    self.assertEqual(open(pm_seq.passport_file, "rb").read(), before_bytes)
+    with open(pm_seq.passport_file, "rb") as pf:
+      self.assertEqual(pf.read(), before_bytes)
     self.assertEqual(sorted(os.listdir(pm_seq.resolved_path)), before_entries)
 
     # Outputs-only: subagent (NONE), operator, polling, and WOULD_SKIP.
@@ -1492,7 +1494,7 @@ stages:
       toolset: NONE
       role_template: "Auditor (${{payload.outputs.seed.topic}})"
       prompt_template: "Audit ${{payload.outputs.seed.topic}}."
-      context_files: [{json.dumps(f"'{ctx_path}'")}]
+      context_files: [{json.dumps(repr(ctx_path))}]
       max_repairs: 2
   - name: gate_st
     run_after: [seed]
@@ -1537,7 +1539,8 @@ stages:
         pm_oo.resolved_path
     )
     before_d = sorted(os.listdir(d_dir_oo)) if os.path.isdir(d_dir_oo) else []
-    before_oo_b = open(pm_oo.passport_file, "rb").read()
+    with open(pm_oo.passport_file, "rb") as pf:
+      before_oo_b = pf.read()
 
     with contextlib.redirect_stdout(io.StringIO()):
       cli.replay(log_id="rp_oo", stage="sub_st", state_dir=sd_root)
@@ -1587,7 +1590,8 @@ stages:
       cli.replay(log_id="rp_oo", stage="gated_skip", state_dir=sd_root)
     assert cli._last_json_result is not None
     self.assertEqual(cli._last_json_result["state"], "WOULD_SKIP")
-    self.assertEqual(open(pm_oo.passport_file, "rb").read(), before_oo_b)
+    with open(pm_oo.passport_file, "rb") as pf:
+      self.assertEqual(pf.read(), before_oo_b)
 
     # repeat_until: collector refused, inner stage loop kwarg + override works.
     lp_m = self._write(
