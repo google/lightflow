@@ -94,7 +94,7 @@ Lightflow is a pure-Python package (`PyYAML` and `jsonschema`, with stdlib fallb
 | **Subagent Stage (`subagent_action`)** | Delegates a stage to an **isolated subagent** with a `prompt_template` (plain text with `${...}` interpolation) or CEL `prompt`, optional `context_files`, portable `toolset` (`READ_WRITE` default, `READ_ONLY`, or `NONE`), optional `role` / `role_template`, optional `inherit_context`, and JSON Schema validation. Exits with **`exit 6`** (`DISPATCHED`), hands off a dispatch bundle, and resumes deterministically once results are written. |
 | **Bounded Loop (`repeat_until`)** | Repeats a multi-stage body up to `max_iterations` (`1`–`25`) until a strict-boolean `until` expression holds—statically unrolled at `compile()` time into a cycle-free DAG (`{loop}__{i}__{stage}` + collector `{loop}`) with `loop.index`, `loop.is_first`, `loop.is_last`, `loop.prev.<stage>`, and `iteration_vars`. |
 | **Passport (`passport.json`)** | Append-only JSON state file on disk (`~/.lightflow/lightflow_state_<log_id>/passport.json`) storing the shared `payload`, per-stage outputs (`payload.outputs.<stage>`), and the chronological audit log of **stamps** (top-level statuses `PENDING`, `COMPLETED`, `PAUSED`, `SKIPPED`, `FAILED`, plus `reason`-tagged `DISPATCHED`, `REPAIR`, and `PROGRAM_CHANGED` entries) with operator and session attribution. |
-| **Re-arming (`lightflow resume`)** | Selective recovery after a failure or polling yield: `resume` appends a fresh `PENDING` stamp only to failed stages and their downstream dependents, keeping completed upstream work intact. |
+| **Re-arming (`resume`, `rewind`, `replay`)** | Selective recovery & R&D iteration without repeating completed upstream work: `resume` re-arms failed subgraphs, `replay --stage=<stage>` runs or renders one stage read-only against cached `passport.json` outputs, and `rewind --from_stage=<stage>` invalidates a stage (or loop) and its downstream dependents with an audit stamp so `resume` continues from there. |
 
 ---
 
@@ -145,7 +145,7 @@ pip install -e .
 
 > **Note (Pre-1.0):** Lightflow is pre-1.0 (`0.x`): the CLI, manifest fields, and `passport.json` format (`passport_version: 1`) may still change between minor versions. Pin a release tag (`@v0.9.7`) if you depend on it.
 
-- **Where state lives & `--json` output:** `~/.lightflow/lightflow_state_<log_id>/passport.json` by default (mode `0700`); pass `--state_dir=/some/dir` on stateful CLI commands (`start`, `resume`, `status`, `list`, `cleanup`, `dry_run`, `visualize`; embedded automatically in printed resume commands) or set `LIGHTFLOW_STATE_DIR=/some/dir` to relocate it. Runs remember their manifest path, so `status`, `resume`, `visualize`, and `cleanup` need only `--log_id`. Append `--json` to any CLI subcommand to route human banners and action output to `stderr` and emit a single secret-redacted, versioned JSON envelope (`schema_version: 1`) on `stdout` while preserving the exact exit code (`0`–`6`).
+- **Where state lives & `--json` output:** `~/.lightflow/lightflow_state_<log_id>/passport.json` by default (mode `0700`); pass `--state_dir=/some/dir` on stateful CLI commands (`start`, `resume`, `rewind`, `replay`, `status`, `list`, `cleanup`, `dry_run`, `visualize`; embedded automatically in printed resume commands) or set `LIGHTFLOW_STATE_DIR=/some/dir` to relocate it. Runs remember their manifest path, so `status`, `resume`, `rewind`, `replay`, `visualize`, and `cleanup` need only `--log_id`. Append `--json` to any CLI subcommand to route human banners and action output to `stderr` and emit a single secret-redacted, versioned JSON envelope (`schema_version: 1`) on `stdout` while preserving the exact exit code (`0`–`6`).
 - **Security & trust model:** `python_import` executes arbitrary Python by design — **treat manifests as code**. For agent-authored manifests, set `LIGHTFLOW_ALLOWED_IMPORT_PREFIXES=my_pkg.actions,examples` to restrict imports to allowlisted prefixes and disable manifest-local `sys.path` shadowing. Use top-level `secret_keys: [...]` to redact sensitive values as `<redacted>` across console output, `status`, `dry_run`, and `visualizer.html`. For `subagent_action`, "isolated" means a **fresh LLM conversation context rather than an OS sandbox**: `toolset` is a contract enforced by the host agent, and receipts written inside the per-batch dispatch directory are trusted from the same OS user. Lightflow also provides **detection and verification guardrails**: stage `post_condition` checks, bounded subagent auto-repair (`max_repairs`), SHA-256 `protected_paths` tamper detection, declared `effects` summaries (`dry_run`, `start`, and `visualizer.html`), and automatic `program_digests` drift auditing on `resume`. See the **[Technical Reference (`docs/reference.md`)](./docs/reference.md)** for full details.
 
 ---
@@ -270,9 +270,9 @@ stages:
 Use `operator_action` (`exit 2`) when a step should yield back to the **main agent or human operator** who holds the full conversation context. Use **`subagent_action`** (`exit 6`) when a step needs LLM reasoning in a **fresh, isolated subagent** with controlled files, tools, and a JSON Schema output contract:
 
 ```yaml
-protected_paths:                # SHA-256 checked before/after every subagent_action
-  - lightflow.yaml
-  - actions.py
+protected_paths:                # SHA-256 checked before/after every subagent_action (keep actively-edited workflow code out during R&D)
+  - eval_rubric.md
+  - tests
 stages:
   - name: security_review
     run_after: [prepare_brief]

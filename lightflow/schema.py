@@ -1367,6 +1367,36 @@ class Passport:
       res["program_digests"] = dict(self.program_digests)
     return res
 
+  @staticmethod
+  def _parse_str_map(
+      data: dict[str, Any],
+      snake_key: str,
+      camel_key: str,
+      key_desc: str,
+  ) -> dict[str, str]:
+    """Parses a JSON object mapping string keys to string values."""
+    if snake_key in data:
+      raw = data[snake_key]
+    elif camel_key in data:
+      raw = data[camel_key]
+    else:
+      raw = None
+    parsed: dict[str, str] = {}
+    if raw is not None:
+      if not isinstance(raw, dict):
+        raise ValueError(
+            f"Passport.{snake_key} must be a JSON object mapping"
+            f" {key_desc} to strings, got {type(raw).__name__}."
+        )
+      for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+          raise ValueError(
+              f"Passport.{snake_key} keys and values must be"
+              f" strings, got ({type(k).__name__}, {type(v).__name__})."
+          )
+        parsed[k] = v
+    return parsed
+
   @classmethod
   def from_dict(cls, data: dict[str, Any]) -> Passport:
     if not data:
@@ -1378,46 +1408,18 @@ class Passport:
       ver = data.get("passportVersion")
     if ver is None or ver == 0:
       ver = PASSPORT_FORMAT_VERSION
-    if "protected_path_snapshots" in data:
-      raw_snaps = data["protected_path_snapshots"]
-    elif "protectedPathSnapshots" in data:
-      raw_snaps = data["protectedPathSnapshots"]
-    else:
-      raw_snaps = None
-    parsed_snaps: dict[str, str] = {}
-    if raw_snaps is not None:
-      if not isinstance(raw_snaps, dict):
-        raise ValueError(
-            "Passport.protected_path_snapshots must be a JSON object mapping"
-            f" stage names to strings, got {type(raw_snaps).__name__}."
-        )
-      for k, v in raw_snaps.items():
-        if not isinstance(k, str) or not isinstance(v, str):
-          raise ValueError(
-              "Passport.protected_path_snapshots keys and values must be"
-              f" strings, got ({type(k).__name__}, {type(v).__name__})."
-          )
-        parsed_snaps[k] = v
-    if "program_digests" in data:
-      raw_digests = data["program_digests"]
-    elif "programDigests" in data:
-      raw_digests = data["programDigests"]
-    else:
-      raw_digests = None
-    parsed_digests: dict[str, str] = {}
-    if raw_digests is not None:
-      if not isinstance(raw_digests, dict):
-        raise ValueError(
-            "Passport.program_digests must be a JSON object mapping"
-            f" identifiers to strings, got {type(raw_digests).__name__}."
-        )
-      for k, v in raw_digests.items():
-        if not isinstance(k, str) or not isinstance(v, str):
-          raise ValueError(
-              "Passport.program_digests keys and values must be"
-              f" strings, got ({type(k).__name__}, {type(v).__name__})."
-          )
-        parsed_digests[k] = v
+    parsed_snaps = cls._parse_str_map(
+        data,
+        "protected_path_snapshots",
+        "protectedPathSnapshots",
+        "stage names",
+    )
+    parsed_digests = cls._parse_str_map(
+        data,
+        "program_digests",
+        "programDigests",
+        "identifiers",
+    )
     return cls(
         payload=StructDict(copy.deepcopy(payload_data)),
         stamps=StampList(
@@ -1450,6 +1452,8 @@ _unescape_proto_string = parsers._unescape_proto_string
 parse_textproto_to_dict = parsers.parse_textproto_to_dict
 _parse_simple_yaml = parsers._parse_simple_yaml
 check_json_schema = parsers.check_json_schema
+iter_json_schema_errors = parsers.iter_json_schema_errors
+validate_json_schema_stdlib = parsers.validate_json_schema_stdlib
 _validate_json_schema_stdlib = parsers._validate_json_schema_stdlib
 validate_json_schema = parsers.validate_json_schema
 

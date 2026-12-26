@@ -22,7 +22,7 @@ import dataclasses
 import graphlib
 import keyword
 import math
-from typing import Any, Collection, Mapping, Optional, Sequence
+from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -425,32 +425,6 @@ def _is_payload_node(node: ast.AST) -> bool:
   return isinstance(node, ast.Name) and node.id == "payload"
 
 
-def _is_payload_outputs_node(node: ast.AST) -> bool:
-  """Returns True when `node` selects `payload.outputs`."""
-  if isinstance(node, ast.Attribute):
-    return (
-        _is_payload_node(node.value)
-        and node.attr == payload_lib.STAGE_OUTPUTS_KEY
-    )
-  if isinstance(node, ast.Subscript):
-    return (
-        _is_payload_node(node.value)
-        and isinstance(node.slice, ast.Constant)
-        and node.slice.value == payload_lib.STAGE_OUTPUTS_KEY
-    )
-  if (
-      isinstance(node, ast.Call)
-      and isinstance(node.func, ast.Attribute)
-      and _is_payload_node(node.func.value)
-      and node.func.attr == "get"
-      and 1 <= len(node.args) <= 2
-      and isinstance(node.args[0], ast.Constant)
-      and node.args[0].value == payload_lib.STAGE_OUTPUTS_KEY
-  ):
-    return True
-  return False
-
-
 def _is_loop_name(node: ast.AST) -> bool:
   """Returns True when `node` is the bare `loop` identifier."""
   return isinstance(node, ast.Name) and node.id == "loop"
@@ -785,6 +759,56 @@ class _LoopIterCtx:
     return expanded_loop_stage_name(self.loop_name, it, inner_name)
 
 
+def _map_ast_children(
+    node: ast.expr, fn: Callable[[ast.expr], ast.expr]
+) -> ast.expr:
+  """Reconstructs `node` with `fn` applied to each child expression."""
+  if isinstance(node, ast.Attribute):
+    return ast.Attribute(value=fn(node.value), attr=node.attr, ctx=node.ctx)
+  if isinstance(node, ast.Subscript):
+    return ast.Subscript(
+        value=fn(node.value), slice=fn(node.slice), ctx=node.ctx
+    )
+  if isinstance(node, ast.Call):
+    # For method calls (`obj.method(...)`), rewrite only `obj` so method
+    # names like `.get`/`.has`/`.size` are never rewritten as inner stages.
+    if isinstance(node.func, ast.Attribute):
+      rewritten_func: ast.expr = ast.Attribute(
+          value=fn(node.func.value),
+          attr=node.func.attr,
+          ctx=node.func.ctx,
+      )
+    else:
+      rewritten_func = fn(node.func)
+    return ast.Call(
+        func=rewritten_func,
+        args=[fn(a) for a in node.args],
+        keywords=node.keywords,
+    )
+  if isinstance(node, ast.IfExp):
+    return ast.IfExp(
+        test=fn(node.test), body=fn(node.body), orelse=fn(node.orelse)
+    )
+  if isinstance(node, ast.BoolOp):
+    return ast.BoolOp(op=node.op, values=[fn(v) for v in node.values])
+  if isinstance(node, ast.UnaryOp):
+    return ast.UnaryOp(op=node.op, operand=fn(node.operand))
+  if isinstance(node, ast.BinOp):
+    return ast.BinOp(left=fn(node.left), op=node.op, right=fn(node.right))
+  if isinstance(node, ast.List):
+    return ast.List(elts=[fn(e) for e in node.elts], ctx=node.ctx)
+  if isinstance(node, ast.Tuple):
+    return ast.Tuple(elts=[fn(e) for e in node.elts], ctx=node.ctx)
+  if isinstance(node, ast.Set):
+    return ast.Set(elts=[fn(e) for e in node.elts])
+  if isinstance(node, ast.Dict):
+    return ast.Dict(
+        keys=[fn(k) if k is not None else None for k in node.keys],
+        values=[fn(v) for v in node.values],
+    )
+  return node
+
+
 def _rewrite_cel_expr(
     expr: str,
     ctx: _LoopIterCtx,
@@ -843,7 +867,7 @@ def _rewrite_cel_expr(
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and _is_payload_outputs_node(node.func.value)
+        and cel_lite.is_payload_outputs_node(node.func.value)
         and node.func.attr in ("get", "has", "contains")
         and node.args
         and isinstance(node.args[0], ast.Constant)
@@ -867,9 +891,9 @@ def _rewrite_cel_expr(
       new_comps = [_rewrite_node(c) for c in node.comparators]
       chain: list[ast.expr] = [new_left, *new_comps]
       for idx, op in enumerate(node.ops):
-        if isinstance(op, (ast.In, ast.NotIn)) and _is_payload_outputs_node(
-            chain[idx + 1]
-        ):
+        if isinstance(
+            op, (ast.In, ast.NotIn)
+        ) and cel_lite.is_payload_outputs_node(chain[idx + 1]):
           lhs = chain[idx]
           if len(node.ops) == 1 and idx == 0:
             inverts = 0
@@ -999,7 +1023,9 @@ def _rewrite_cel_expr(
       )
 
     # 8. `payload.outputs.<inner>` and `payload.outputs['<inner>']`
-    if isinstance(node, ast.Attribute) and _is_payload_outputs_node(node.value):
+    if isinstance(node, ast.Attribute) and cel_lite.is_payload_outputs_node(
+        node.value
+    ):
       rewritten_base = _rewrite_node(node.value)
       if node.attr in ctx.inner_stage_names:
         return ast.Attribute(
@@ -1011,7 +1037,7 @@ def _rewrite_cel_expr(
 
     if (
         isinstance(node, ast.Subscript)
-        and _is_payload_outputs_node(node.value)
+        and cel_lite.is_payload_outputs_node(node.value)
         and isinstance(node.slice, ast.Constant)
         and isinstance(node.slice.value, str)
         and node.slice.value in ctx.inner_stage_names
@@ -1023,62 +1049,7 @@ def _rewrite_cel_expr(
       )
 
     # 9. Generic recursive descent.
-    if isinstance(node, ast.Attribute):
-      return ast.Attribute(
-          value=_rewrite_node(node.value), attr=node.attr, ctx=node.ctx
-      )
-    if isinstance(node, ast.Subscript):
-      return ast.Subscript(
-          value=_rewrite_node(node.value),
-          slice=_rewrite_node(node.slice),
-          ctx=node.ctx,
-      )
-    if isinstance(node, ast.Call):
-      # For method calls (`obj.method(...)`), rewrite only `obj` so method
-      # names like `.get`/`.has`/`.size` are never rewritten as inner stages.
-      if isinstance(node.func, ast.Attribute):
-        rewritten_func: ast.expr = ast.Attribute(
-            value=_rewrite_node(node.func.value),
-            attr=node.func.attr,
-            ctx=node.func.ctx,
-        )
-      else:
-        rewritten_func = _rewrite_node(node.func)
-      return ast.Call(
-          func=rewritten_func,
-          args=[_rewrite_node(a) for a in node.args],
-          keywords=node.keywords,
-      )
-    if isinstance(node, ast.IfExp):
-      return ast.IfExp(
-          test=_rewrite_node(node.test),
-          body=_rewrite_node(node.body),
-          orelse=_rewrite_node(node.orelse),
-      )
-    if isinstance(node, ast.BoolOp):
-      return ast.BoolOp(
-          op=node.op, values=[_rewrite_node(v) for v in node.values]
-      )
-    if isinstance(node, ast.UnaryOp):
-      return ast.UnaryOp(op=node.op, operand=_rewrite_node(node.operand))
-    if isinstance(node, ast.BinOp):
-      return ast.BinOp(
-          left=_rewrite_node(node.left),
-          op=node.op,
-          right=_rewrite_node(node.right),
-      )
-    if isinstance(node, ast.List):
-      return ast.List(elts=[_rewrite_node(e) for e in node.elts], ctx=node.ctx)
-    if isinstance(node, ast.Tuple):
-      return ast.Tuple(elts=[_rewrite_node(e) for e in node.elts], ctx=node.ctx)
-    if isinstance(node, ast.Set):
-      return ast.Set(elts=[_rewrite_node(e) for e in node.elts])
-    if isinstance(node, ast.Dict):
-      return ast.Dict(
-          keys=[_rewrite_node(k) if k is not None else None for k in node.keys],
-          values=[_rewrite_node(v) for v in node.values],
-      )
-    return node
+    return _map_ast_children(node, _rewrite_node)
 
   rewritten_body = _rewrite_node(tree.body)
   folded_body = _fold_constant_ast(rewritten_body)
@@ -1367,21 +1338,178 @@ def _validate_outer_post_condition(
       )
 
 
+@dataclasses.dataclass(frozen=True)
+class _ValidatedLoopBlock:
+  """Validated metadata extracted from a `repeat_until` container stage."""
+
+  max_iterations: int
+  raw_until: str
+  inner_stages: list[schema.Stage]
+  iter_vars: dict[str, list[Any]]
+  on_max_policy: str
+  include_history: bool
+  entry_names: tuple[str, ...]
+  barrier_names: tuple[str, ...]
+
+
+def _validate_loop_inner_dag(
+    loop_name: str,
+    inner_stages: Sequence[schema.Stage],
+    *,
+    all_outer_names: frozenset[str],
+    secret_keys: frozenset[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+  """Validates inner stage names, acyclicity, entries, and barrier nodes."""
+  seen_inner: set[str] = set()
+  for inner in inner_stages:
+    _validate_identifier(inner.name, f"repeat_until '{loop_name}' inner stage")
+    if inner.name.startswith("_"):
+      raise cel_lite.EngineError(
+          f"repeat_until '{loop_name}': inner stage name '{inner.name}' cannot"
+          " start with '_' (private attributes are blocked in CEL, including"
+          f" payload.outputs.{loop_name}.last.{inner.name})."
+      )
+    if _LOOP_STAGE_SEPARATOR in inner.name:
+      raise cel_lite.EngineError(
+          f"repeat_until '{loop_name}': inner stage name '{inner.name}' cannot"
+          f" contain '{_LOOP_STAGE_SEPARATOR}' (reserved for expanded loop"
+          f" stage names '{loop_name}__<i>__<stage>')."
+      )
+    if inner.HasField("repeat_until"):
+      raise cel_lite.EngineError(
+          f"repeat_until '{loop_name}': nested repeat_until on inner stage"
+          f" '{inner.name}' is not supported."
+      )
+    if inner.name in seen_inner:
+      raise cel_lite.EngineError(
+          f"repeat_until '{loop_name}': duplicate inner stage name"
+          f" '{inner.name}'."
+      )
+    if inner.name == integrity.PROGRAM_AUDIT_STAGE:
+      raise cel_lite.EngineError(
+          f"repeat_until '{loop_name}': inner stage name '{inner.name}' is"
+          " reserved for Lightflow audit stamps."
+      )
+    if inner.name in secret_keys:
+      raise cel_lite.EngineError(
+          f"repeat_until '{loop_name}': inner stage name '{inner.name}'"
+          " collides with secret_keys."
+      )
+    if inner.name in all_outer_names:
+      raise cel_lite.EngineError(
+          f"repeat_until '{loop_name}': inner stage name '{inner.name}'"
+          " collides with an outer stage name. Rename the inner stage to"
+          " avoid shadowing."
+      )
+    seen_inner.add(inner.name)
+
+  children_by_inner: dict[str, list[schema.Stage]] = {
+      st.name: [] for st in inner_stages
+  }
+  ts = graphlib.TopologicalSorter()
+  entry_names: list[str] = []
+  for inner in inner_stages:
+    deps = list(inner.run_after)
+    for dep in deps:
+      if dep == inner.name:
+        raise cel_lite.EngineError(
+            f"repeat_until '{loop_name}': inner stage '{inner.name}' cannot"
+            " depend on itself."
+        )
+      if dep not in seen_inner:
+        raise cel_lite.EngineError(
+            f"repeat_until '{loop_name}': inner stage '{inner.name}' run_after"
+            f" references '{dep}', which is not an inner stage of"
+            f" '{loop_name}'. Declare outer dependencies on"
+            f" '{loop_name}'.run_after instead."
+        )
+      children_by_inner[dep].append(inner)
+    ts.add(inner.name, *deps)
+    if not deps:
+      if inner.trigger_rule != schema.TriggerRule.ALL_SUCCESS:
+        raise cel_lite.EngineError(
+            f"repeat_until '{loop_name}': inner entry stage '{inner.name}'"
+            " (with empty run_after) cannot set a custom trigger_rule; set"
+            f" trigger_rule on outer stage '{loop_name}' instead."
+        )
+      entry_names.append(inner.name)
+  try:
+    ts.prepare()
+  except graphlib.CycleError as exc:
+    raise cel_lite.EngineError(
+        f"repeat_until '{loop_name}' inner stages contain a dependency cycle:"
+        f" {exc}"
+    ) from exc
+
+  barrier_names = tuple(
+      inner.name
+      for inner in inner_stages
+      if (
+          not children_by_inner[inner.name]
+          or any(
+              child.trigger_rule == schema.TriggerRule.ALL_DONE
+              for child in children_by_inner[inner.name]
+          )
+      )
+  )
+  return tuple(entry_names), barrier_names
+
+
+def _validate_loop_iteration_vars(
+    loop_name: str,
+    block: schema.RepeatUntilBlock,
+    max_iterations: int,
+    secret_keys: frozenset[str],
+) -> dict[str, list[Any]]:
+  """Validates `repeat_until.iteration_vars` keys, lengths, and serializability."""
+  iter_vars = payload_lib.iteration_vars_dict(block)
+  for var_key, var_list in iter_vars.items():
+    _validate_identifier(
+        var_key, f"repeat_until '{loop_name}' iteration_vars key"
+    )
+    if var_key.startswith("_"):
+      raise cel_lite.EngineError(
+          f"repeat_until '{loop_name}' iteration_vars key '{var_key}' cannot"
+          " start with '_' (private attributes are blocked in CEL)."
+      )
+    if var_key in secret_keys:
+      raise cel_lite.EngineError(
+          f"repeat_until '{loop_name}' iteration_vars key '{var_key}' collides"
+          " with secret_keys; pass secrets via runtime --payload or"
+          " python_action.static_kwargs instead."
+      )
+    if not isinstance(var_list, list):
+      raise cel_lite.EngineError(
+          f"repeat_until '{loop_name}' iteration_vars['{var_key}'] must be a"
+          f" list, got {type(var_list).__name__}."
+      )
+    if len(var_list) != max_iterations:
+      raise cel_lite.EngineError(
+          f"repeat_until '{loop_name}' iteration_vars['{var_key}'] has"
+          f" {len(var_list)} item(s), but max_iterations is {max_iterations}."
+      )
+    try:
+      payload_lib.validate_payload_serializable({"_": var_list})
+    except Exception as exc:
+      raise cel_lite.EngineError(
+          f"repeat_until '{loop_name}' iteration_vars['{var_key}'] is not"
+          f" JSON-serializable: {exc}"
+      ) from exc
+    _reject_nested_secret_keys(
+        var_list,
+        secret_keys,
+        loop_name=loop_name,
+        var_name=var_key,
+    )
+  return iter_vars
+
+
 def _validate_container_stage(
     stage: schema.Stage,
     *,
     all_outer_names: frozenset[str],
     secret_keys: frozenset[str],
-) -> tuple[
-    int,
-    str,
-    list[schema.Stage],
-    dict[str, list[Any]],
-    str,
-    bool,
-    tuple[str, ...],
-    tuple[str, ...],
-]:
+) -> _ValidatedLoopBlock:
   """Validates a `repeat_until` stage and returns parsed body metadata."""
   loop_name = stage.name
   _validate_identifier(loop_name, "Stage")
@@ -1409,7 +1537,6 @@ def _validate_container_stage(
         f"Stage '{loop_name}' run_if must not be blank whitespace."
     )
 
-  # Container-level restrictions (explicitly enforce oneof in OSS too).
   for forbidden_action in (
       "python_action",
       "operator_action",
@@ -1493,140 +1620,15 @@ def _validate_container_stage(
           f" '{reserved_prefix}*' of repeat_until '{loop_name}'."
       )
 
-  seen_inner: set[str] = set()
-  for inner in inner_stages:
-    _validate_identifier(inner.name, f"repeat_until '{loop_name}' inner stage")
-    if inner.name.startswith("_"):
-      raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}': inner stage name '{inner.name}' cannot"
-          " start with '_' (private attributes are blocked in CEL, including"
-          f" payload.outputs.{loop_name}.last.{inner.name})."
-      )
-    if _LOOP_STAGE_SEPARATOR in inner.name:
-      raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}': inner stage name '{inner.name}' cannot"
-          f" contain '{_LOOP_STAGE_SEPARATOR}' (reserved for expanded loop"
-          f" stage names '{loop_name}__<i>__<stage>')."
-      )
-    if inner.HasField("repeat_until"):
-      raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}': nested repeat_until on inner stage"
-          f" '{inner.name}' is not supported."
-      )
-    if inner.name in seen_inner:
-      raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}': duplicate inner stage name"
-          f" '{inner.name}'."
-      )
-    if inner.name == integrity.PROGRAM_AUDIT_STAGE:
-      raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}': inner stage name '{inner.name}' is"
-          " reserved for Lightflow audit stamps."
-      )
-    if inner.name in secret_keys:
-      raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}': inner stage name '{inner.name}'"
-          " collides with secret_keys."
-      )
-    if inner.name in all_outer_names:
-      raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}': inner stage name '{inner.name}'"
-          " collides with an outer stage name. Rename the inner stage to"
-          " avoid shadowing."
-      )
-    seen_inner.add(inner.name)
-
-  # Validate inner DAG dependencies, acyclicity, entry stages, and barriers.
-  children_by_inner: dict[str, list[schema.Stage]] = {
-      st.name: [] for st in inner_stages
-  }
-  ts = graphlib.TopologicalSorter()
-  entry_names: list[str] = []
-  for inner in inner_stages:
-    deps = list(inner.run_after)
-    for dep in deps:
-      if dep == inner.name:
-        raise cel_lite.EngineError(
-            f"repeat_until '{loop_name}': inner stage '{inner.name}' cannot"
-            " depend on itself."
-        )
-      if dep not in seen_inner:
-        raise cel_lite.EngineError(
-            f"repeat_until '{loop_name}': inner stage '{inner.name}' run_after"
-            f" references '{dep}', which is not an inner stage of"
-            f" '{loop_name}'. Declare outer dependencies on"
-            f" '{loop_name}'.run_after instead."
-        )
-      children_by_inner[dep].append(inner)
-    ts.add(inner.name, *deps)
-    if not deps:
-      if inner.trigger_rule != schema.TriggerRule.ALL_SUCCESS:
-        raise cel_lite.EngineError(
-            f"repeat_until '{loop_name}': inner entry stage '{inner.name}'"
-            " (with empty run_after) cannot set a custom trigger_rule; set"
-            f" trigger_rule on outer stage '{loop_name}' instead."
-        )
-      entry_names.append(inner.name)
-  try:
-    ts.prepare()
-  except graphlib.CycleError as exc:
-    raise cel_lite.EngineError(
-        f"repeat_until '{loop_name}' inner stages contain a dependency cycle:"
-        f" {exc}"
-    ) from exc
-
-  barrier_names = tuple(
-      inner.name
-      for inner in inner_stages
-      if (
-          not children_by_inner[inner.name]
-          or any(
-              child.trigger_rule == schema.TriggerRule.ALL_DONE
-              for child in children_by_inner[inner.name]
-          )
-      )
+  entry_names, barrier_names = _validate_loop_inner_dag(
+      loop_name,
+      inner_stages,
+      all_outer_names=all_outer_names,
+      secret_keys=secret_keys,
   )
-
-  # Validate `iteration_vars`.
-  iter_vars = payload_lib.iteration_vars_dict(block)
-  for var_key, var_list in iter_vars.items():
-    _validate_identifier(
-        var_key, f"repeat_until '{loop_name}' iteration_vars key"
-    )
-    if var_key.startswith("_"):
-      raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}' iteration_vars key '{var_key}' cannot"
-          " start with '_' (private attributes are blocked in CEL)."
-      )
-    if var_key in secret_keys:
-      raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}' iteration_vars key '{var_key}' collides"
-          " with secret_keys; pass secrets via runtime --payload or"
-          " python_action.static_kwargs instead."
-      )
-    if not isinstance(var_list, list):
-      raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}' iteration_vars['{var_key}'] must be a"
-          f" list, got {type(var_list).__name__}."
-      )
-    if len(var_list) != max_iterations:
-      raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}' iteration_vars['{var_key}'] has"
-          f" {len(var_list)} item(s), but max_iterations is {max_iterations}."
-      )
-    try:
-      payload_lib.validate_payload_serializable({"_": var_list})
-    except Exception as exc:
-      raise cel_lite.EngineError(
-          f"repeat_until '{loop_name}' iteration_vars['{var_key}'] is not"
-          f" JSON-serializable: {exc}"
-      ) from exc
-    _reject_nested_secret_keys(
-        var_list,
-        secret_keys,
-        loop_name=loop_name,
-        var_name=var_key,
-    )
+  iter_vars = _validate_loop_iteration_vars(
+      loop_name, block, max_iterations, secret_keys
+  )
 
   max_iter_policy = schema.RepeatUntilBlock.MaxIterationsPolicy
   if block.on_max_iterations == max_iter_policy.FAIL:
@@ -1645,18 +1647,18 @@ def _validate_container_stage(
   _validate_outer_post_condition(
       stage.post_condition,
       loop_name=loop_name,
-      inner_stage_names=frozenset(seen_inner),
+      inner_stage_names=frozenset(st.name for st in inner_stages),
   )
 
-  return (
-      max_iterations,
-      raw_until,
-      inner_stages,
-      iter_vars,
-      on_max_policy,
-      bool(block.include_history),
-      tuple(entry_names),
-      barrier_names,
+  return _ValidatedLoopBlock(
+      max_iterations=max_iterations,
+      raw_until=raw_until,
+      inner_stages=inner_stages,
+      iter_vars=iter_vars,
+      on_max_policy=on_max_policy,
+      include_history=bool(block.include_history),
+      entry_names=entry_names,
+      barrier_names=barrier_names,
   )
 
 
@@ -1837,6 +1839,292 @@ def _rewrite_expanded_inner_stage(
   return cloned
 
 
+def _compute_inner_ancestors(
+    body_stage_names: tuple[str, ...],
+    direct_inner_deps: Mapping[str, tuple[str, ...]],
+) -> dict[str, tuple[str, ...]]:
+  """Computes transitive intra-loop ancestors in manifest order."""
+  inner_ancestors: dict[str, tuple[str, ...]] = {}
+  for name in body_stage_names:
+    anc_set: set[str] = set()
+    stack = list(direct_inner_deps[name])
+    while stack:
+      dep_name = stack.pop()
+      if dep_name not in anc_set:
+        anc_set.add(dep_name)
+        stack.extend(direct_inner_deps[dep_name])
+    inner_ancestors[name] = tuple(
+        cand for cand in body_stage_names if cand in anc_set
+    )
+  return inner_ancestors
+
+
+def _wire_expanded_inner_stage(
+    expanded_inner: schema.Stage,
+    inner: schema.Stage,
+    outer_stage: schema.Stage,
+    *,
+    loop_name: str,
+    iteration: int,
+    is_entry: bool,
+    outer_run_after: tuple[str, ...],
+    outer_run_if: str,
+    outer_full_guard: str,
+    prev_barriers: Sequence[str],
+    cont_guard: str,
+    inner_ancestors: Mapping[str, tuple[str, ...]],
+    until_guard_stages: dict[str, tuple[str, int]],
+    guard_inner_run_if: dict[str, tuple[bool, str]],
+    iter1_compact_run_if: dict[str, str],
+) -> None:
+  """Wires `run_after`, `trigger_rule`, and `run_if` guards onto one expanded stage."""
+  is_non_all_success = (
+      expanded_inner.trigger_rule != schema.TriggerRule.ALL_SUCCESS
+  )
+  del expanded_inner.run_after[:]
+  if iteration == 1:
+    if is_entry:
+      expanded_inner.run_after.extend(outer_run_after)
+      expanded_inner.trigger_rule = outer_stage.trigger_rule
+      if outer_run_if:
+        expanded_inner.run_if = _and_expr(outer_run_if, expanded_inner.run_if)
+      return
+    expanded_inner.run_after.extend(
+        expanded_loop_stage_name(loop_name, 1, dep) for dep in inner.run_after
+    )
+    if is_non_all_success and outer_full_guard:
+      anc_names = [
+          expanded_loop_stage_name(loop_name, 1, a)
+          for a in inner_ancestors[inner.name]
+      ]
+      anc_ok = " || ".join(f"succeeded({a!r})" for a in anc_names)
+      iter1_guard = (
+          f"({anc_ok}) || ({outer_full_guard})" if anc_ok else outer_full_guard
+      )
+      raw_inner_rif = expanded_inner.run_if.strip()
+      pre_guard_rif = "" if raw_inner_rif == "true" else raw_inner_rif
+      expanded_inner.run_if = _and_expr(iter1_guard, expanded_inner.run_if)
+      if expanded_inner.run_if != "false":
+        iter1_compact_run_if[expanded_inner.name] = _and_expr(
+            outer_run_if, pre_guard_rif
+        )
+    return
+
+  if is_entry:
+    expanded_inner.run_after.extend(prev_barriers)
+    expanded_inner.trigger_rule = schema.TriggerRule.NONE_FAILED
+    raw_inner_rif = expanded_inner.run_if.strip()
+    pre_guard_rif = "" if raw_inner_rif == "true" else raw_inner_rif
+    expanded_inner.run_if = _and_expr(cont_guard, expanded_inner.run_if)
+    if expanded_inner.run_if != "false":
+      until_guard_stages[expanded_inner.name] = (loop_name, iteration - 1)
+      guard_inner_run_if[expanded_inner.name] = (True, pre_guard_rif)
+    return
+
+  expanded_inner.run_after.extend(
+      expanded_loop_stage_name(loop_name, iteration, dep)
+      for dep in inner.run_after
+  )
+  if is_non_all_success:
+    anc_names = [
+        expanded_loop_stage_name(loop_name, iteration, a)
+        for a in inner_ancestors[inner.name]
+    ]
+    anc_ok = " || ".join(f"succeeded({a!r})" for a in anc_names)
+    iter_n_guard = f"({anc_ok}) || ({cont_guard})" if anc_ok else cont_guard
+    raw_inner_rif = expanded_inner.run_if.strip()
+    pre_guard_rif = "" if raw_inner_rif == "true" else raw_inner_rif
+    expanded_inner.run_if = _and_expr(iter_n_guard, expanded_inner.run_if)
+    if expanded_inner.run_if != "false":
+      until_guard_stages[expanded_inner.name] = (loop_name, iteration - 1)
+      guard_inner_run_if[expanded_inner.name] = (False, pre_guard_rif)
+
+
+def _build_loop_collector_stage(
+    stage: schema.Stage,
+    *,
+    loop_name: str,
+    max_iterations: int,
+    body_stage_names: tuple[str, ...],
+    barrier_names: tuple[str, ...],
+    outer_full_guard: str,
+) -> schema.Stage:
+  """Constructs the synthetic convergence collector stage `{loop_name}`."""
+  collector = schema.Stage(
+      name=loop_name,
+      description=(
+          stage.description
+          or f"Converge repeat_until '{loop_name}' (max {max_iterations})"
+      ),
+      trigger_rule=schema.TriggerRule.NONE_FAILED,
+      post_condition=stage.post_condition,
+  )
+  collector.run_after.extend(
+      expanded_loop_stage_name(loop_name, max_iterations, b)
+      for b in barrier_names
+  )
+  if outer_full_guard:
+    iter1_all = [
+        expanded_loop_stage_name(loop_name, 1, s) for s in body_stage_names
+    ]
+    iter1_any_ok = " || ".join(f"succeeded({s!r})" for s in iter1_all)
+    collector.run_if = f"({iter1_any_ok}) || ({outer_full_guard})"
+  for meta_k, meta_v in stage.metadata.items():
+    collector.metadata[meta_k] = meta_v
+  return collector
+
+
+def _expand_single_loop_stage(
+    stage: schema.Stage,
+    validated: _ValidatedLoopBlock,
+    expanded: schema.Lightflow,
+    *,
+    stage_to_loop: dict[str, tuple[str, int, str]],
+    until_guard_stages: dict[str, tuple[str, int]],
+    guard_inner_run_if: dict[str, tuple[bool, str]],
+    iter1_compact_run_if: dict[str, str],
+) -> LoopCollectorSpec:
+  """Expands one validated `repeat_until` stage into `expanded`."""
+  loop_name = stage.name
+  max_iterations = validated.max_iterations
+  inner_stages = validated.inner_stages
+  body_stage_names = tuple(st.name for st in inner_stages)
+  inner_name_set = frozenset(body_stage_names)
+  entry_name_set = frozenset(validated.entry_names)
+  outer_run_after = tuple(stage.run_after)
+  outer_run_if = stage.run_if.strip()
+  outer_guard = _outer_trigger_guard(outer_run_after, stage.trigger_rule)
+  outer_full_guard = _and_expr(outer_guard, outer_run_if)
+
+  direct_inner_deps = {st.name: tuple(st.run_after) for st in inner_stages}
+  inner_ancestors = _compute_inner_ancestors(
+      body_stage_names, direct_inner_deps
+  )
+  until_by_iter_list: list[tuple[int, str]] = []
+  iter_stage_names_list: list[tuple[int, tuple[str, ...]]] = []
+  topo_inner = list(
+      graphlib.TopologicalSorter(direct_inner_deps).static_order()
+  )
+  inner_by_name = {st.name: st for st in inner_stages}
+  reachable_counts: dict[str, int] = {name: 0 for name in body_stage_names}
+  loop_statically_dead = False
+
+  for iteration in range(1, max_iterations + 1):
+    iter_ctx = _LoopIterCtx(
+        loop_name=loop_name,
+        iteration=iteration,
+        max_iterations=max_iterations,
+        inner_stage_names=inner_name_set,
+        iter_vars_for_iter={
+            k: v[iteration - 1] for k, v in validated.iter_vars.items()
+        },
+    )
+    rewritten_until = _rewrite_cel_expr(
+        validated.raw_until, iter_ctx, context_label=f"until[iter={iteration}]"
+    )
+    until_by_iter_list.append((iteration, rewritten_until))
+
+    prev_barriers: list[str] = []
+    cont_guard = ""
+    if iteration > 1:
+      prev_it = iteration - 1
+      prev_barriers = [
+          expanded_loop_stage_name(loop_name, prev_it, b)
+          for b in validated.barrier_names
+      ]
+      cont_guard = build_loop_continuation_guard(
+          loop_name,
+          prev_it,
+          validated.barrier_names,
+          body_stage_names,
+          until_by_iter_list[prev_it - 1][1],
+      )
+
+    dead_this_iter: set[str] = set()
+    expanded_by_inner: dict[str, schema.Stage] = {}
+    for inner_name in topo_inner:
+      inner = inner_by_name[inner_name]
+      upstream_dead = (
+          inner.trigger_rule == schema.TriggerRule.ALL_SUCCESS
+          and any(dep in dead_this_iter for dep in inner.run_after)
+      )
+      expanded_inner = _rewrite_expanded_inner_stage(
+          inner,
+          iter_ctx,
+          upstream_unreachable_iter1=(iteration == 1 and upstream_dead),
+      )
+      _wire_expanded_inner_stage(
+          expanded_inner,
+          inner,
+          stage,
+          loop_name=loop_name,
+          iteration=iteration,
+          is_entry=inner_name in entry_name_set,
+          outer_run_after=outer_run_after,
+          outer_run_if=outer_run_if,
+          outer_full_guard=outer_full_guard,
+          prev_barriers=prev_barriers,
+          cont_guard=cont_guard,
+          inner_ancestors=inner_ancestors,
+          until_guard_stages=until_guard_stages,
+          guard_inner_run_if=guard_inner_run_if,
+          iter1_compact_run_if=iter1_compact_run_if,
+      )
+      if upstream_dead or expanded_inner.run_if.strip() == "false":
+        dead_this_iter.add(inner_name)
+      expanded_by_inner[inner_name] = expanded_inner
+
+    if len(dead_this_iter) == len(body_stage_names):
+      loop_statically_dead = True
+    if not loop_statically_dead:
+      for name in body_stage_names:
+        if name not in dead_this_iter:
+          reachable_counts[name] += 1
+
+    expanded_this_iter: list[str] = []
+    for inner in inner_stages:
+      exp_st = expanded_by_inner[inner.name]
+      payload_lib.append_stage(expanded, exp_st)
+      expanded_this_iter.append(exp_st.name)
+      stage_to_loop[exp_st.name] = (loop_name, iteration, inner.name)
+
+    iter_stage_names_list.append((iteration, tuple(expanded_this_iter)))
+
+  collector = _build_loop_collector_stage(
+      stage,
+      loop_name=loop_name,
+      max_iterations=max_iterations,
+      body_stage_names=body_stage_names,
+      barrier_names=validated.barrier_names,
+      outer_full_guard=outer_full_guard,
+  )
+  payload_lib.append_stage(expanded, collector)
+  return LoopCollectorSpec(
+      loop_name=loop_name,
+      max_iterations=max_iterations,
+      body_stage_names=body_stage_names,
+      entry_stage_names=validated.entry_names,
+      barrier_stage_names=validated.barrier_names,
+      until_by_iter=tuple(until_by_iter_list),
+      on_max_iterations=validated.on_max_policy,
+      include_history=validated.include_history,
+      iteration_stage_names=tuple(iter_stage_names_list),
+      outer_run_after=outer_run_after,
+      outer_run_if=outer_run_if,
+      raw_until=validated.raw_until,
+      body_run_after=tuple(
+          (st.name, direct_inner_deps[st.name]) for st in inner_stages
+      ),
+      iteration_vars=tuple(
+          (key, tuple(copy.deepcopy(vals)))
+          for key, vals in validated.iter_vars.items()
+      ),
+      reachable_iterations_by_stage=tuple(
+          (name, reachable_counts[name]) for name in body_stage_names
+      ),
+  )
+
+
 def expand_loops(
     lightflow: schema.Lightflow,
 ) -> tuple[schema.Lightflow, LoopMetadata]:
@@ -1892,253 +2180,30 @@ def expand_loops(
       payload_lib.append_stage(expanded, stage)
       continue
 
-    (
-        max_iterations,
-        raw_until,
-        inner_stages,
-        iter_vars,
-        on_max_policy,
-        include_history,
-        entry_names,
-        barrier_names,
-    ) = _validate_container_stage(
+    validated = _validate_container_stage(
         stage,
         all_outer_names=all_outer_names,
         secret_keys=secret_keys,
     )
-
-    loop_name = stage.name
-    body_stage_names = tuple(st.name for st in inner_stages)
-    inner_name_set = frozenset(body_stage_names)
-    entry_name_set = frozenset(entry_names)
-    outer_run_after = tuple(stage.run_after)
-    outer_run_if = stage.run_if.strip()
-    outer_guard = _outer_trigger_guard(outer_run_after, stage.trigger_rule)
-    outer_full_guard = _and_expr(outer_guard, outer_run_if)
-
-    # Precompute transitive intra-loop ancestors (manifest order) so iteration-1
-    # non-ALL_SUCCESS stages stay immune to top-level payload mutations by
-    # earlier iteration-1 stages while still respecting outer skips/failures.
-    direct_inner_deps = {st.name: tuple(st.run_after) for st in inner_stages}
-    inner_ancestors: dict[str, tuple[str, ...]] = {}
-    for st in inner_stages:
-      anc_set: set[str] = set()
-      stack = list(direct_inner_deps[st.name])
-      while stack:
-        dep_name = stack.pop()
-        if dep_name not in anc_set:
-          anc_set.add(dep_name)
-          stack.extend(direct_inner_deps[dep_name])
-      inner_ancestors[st.name] = tuple(
-          name for name in body_stage_names if name in anc_set
-      )
-
-    total_stage_count += len(inner_stages) * max_iterations + 1
+    total_stage_count += (
+        len(validated.inner_stages) * validated.max_iterations + 1
+    )
     if total_stage_count > MAX_EXPANDED_STAGES:
       raise cel_lite.EngineError(
           f"Expanded workflow '{lightflow.name}' exceeds the maximum of"
           f" {MAX_EXPANDED_STAGES} stages (triggered by repeat_until"
-          f" '{loop_name}' with {max_iterations} iterations x"
-          f" {len(inner_stages)} body stages). Reduce max_iterations or loop"
-          " body size."
+          f" '{stage.name}' with {validated.max_iterations} iterations x"
+          f" {len(validated.inner_stages)} body stages). Reduce max_iterations"
+          " or loop body size."
       )
-
-    until_by_iter_list: list[tuple[int, str]] = []
-    iter_stage_names_list: list[tuple[int, tuple[str, ...]]] = []
-    topo_inner = list(
-        graphlib.TopologicalSorter(direct_inner_deps).static_order()
-    )
-    inner_by_name = {st.name: st for st in inner_stages}
-    reachable_counts: dict[str, int] = {name: 0 for name in body_stage_names}
-    loop_statically_dead = False
-
-    for iteration in range(1, max_iterations + 1):
-      iter_ctx = _LoopIterCtx(
-          loop_name=loop_name,
-          iteration=iteration,
-          max_iterations=max_iterations,
-          inner_stage_names=inner_name_set,
-          iter_vars_for_iter={
-              k: v[iteration - 1] for k, v in iter_vars.items()
-          },
-      )
-      rewritten_until = _rewrite_cel_expr(
-          raw_until, iter_ctx, context_label=f"until[iter={iteration}]"
-      )
-      until_by_iter_list.append((iteration, rewritten_until))
-
-      prev_barriers: list[str] = []
-      cont_guard = ""
-      if iteration > 1:
-        prev_it = iteration - 1
-        prev_barriers = [
-            expanded_loop_stage_name(loop_name, prev_it, b)
-            for b in barrier_names
-        ]
-        cont_guard = build_loop_continuation_guard(
-            loop_name,
-            prev_it,
-            barrier_names,
-            body_stage_names,
-            until_by_iter_list[prev_it - 1][1],
-        )
-
-      dead_this_iter: set[str] = set()
-      expanded_by_inner: dict[str, schema.Stage] = {}
-      for inner_name in topo_inner:
-        inner = inner_by_name[inner_name]
-        upstream_dead = (
-            inner.trigger_rule == schema.TriggerRule.ALL_SUCCESS
-            and any(dep in dead_this_iter for dep in inner.run_after)
-        )
-        expanded_inner = _rewrite_expanded_inner_stage(
-            inner,
-            iter_ctx,
-            upstream_unreachable_iter1=(iteration == 1 and upstream_dead),
-        )
-        is_entry = inner_name in entry_name_set
-        is_non_all_success = (
-            expanded_inner.trigger_rule != schema.TriggerRule.ALL_SUCCESS
-        )
-        del expanded_inner.run_after[:]
-        if iteration == 1:
-          if is_entry:
-            expanded_inner.run_after.extend(outer_run_after)
-            expanded_inner.trigger_rule = stage.trigger_rule
-            if outer_run_if:
-              expanded_inner.run_if = _and_expr(
-                  outer_run_if, expanded_inner.run_if
-              )
-          else:
-            expanded_inner.run_after.extend(
-                expanded_loop_stage_name(loop_name, 1, dep)
-                for dep in inner.run_after
-            )
-            if is_non_all_success and outer_full_guard:
-              anc_names = [
-                  expanded_loop_stage_name(loop_name, 1, a)
-                  for a in inner_ancestors[inner_name]
-              ]
-              anc_ok = " || ".join(f"succeeded({a!r})" for a in anc_names)
-              iter1_guard = (
-                  f"({anc_ok}) || ({outer_full_guard})"
-                  if anc_ok
-                  else outer_full_guard
-              )
-              raw_inner_rif = expanded_inner.run_if.strip()
-              pre_guard_rif = "" if raw_inner_rif == "true" else raw_inner_rif
-              expanded_inner.run_if = _and_expr(
-                  iter1_guard, expanded_inner.run_if
-              )
-              if expanded_inner.run_if != "false":
-                iter1_compact_run_if[expanded_inner.name] = _and_expr(
-                    outer_run_if, pre_guard_rif
-                )
-        else:
-          if is_entry:
-            expanded_inner.run_after.extend(prev_barriers)
-            expanded_inner.trigger_rule = schema.TriggerRule.NONE_FAILED
-            raw_inner_rif = expanded_inner.run_if.strip()
-            pre_guard_rif = "" if raw_inner_rif == "true" else raw_inner_rif
-            expanded_inner.run_if = _and_expr(cont_guard, expanded_inner.run_if)
-            if expanded_inner.run_if != "false":
-              until_guard_stages[expanded_inner.name] = (
-                  loop_name,
-                  iteration - 1,
-              )
-              guard_inner_run_if[expanded_inner.name] = (True, pre_guard_rif)
-          else:
-            expanded_inner.run_after.extend(
-                expanded_loop_stage_name(loop_name, iteration, dep)
-                for dep in inner.run_after
-            )
-            if is_non_all_success:
-              anc_names = [
-                  expanded_loop_stage_name(loop_name, iteration, a)
-                  for a in inner_ancestors[inner_name]
-              ]
-              anc_ok = " || ".join(f"succeeded({a!r})" for a in anc_names)
-              iter_n_guard = (
-                  f"({anc_ok}) || ({cont_guard})" if anc_ok else cont_guard
-              )
-              raw_inner_rif = expanded_inner.run_if.strip()
-              pre_guard_rif = "" if raw_inner_rif == "true" else raw_inner_rif
-              expanded_inner.run_if = _and_expr(
-                  iter_n_guard, expanded_inner.run_if
-              )
-              if expanded_inner.run_if != "false":
-                until_guard_stages[expanded_inner.name] = (
-                    loop_name,
-                    iteration - 1,
-                )
-                guard_inner_run_if[expanded_inner.name] = (False, pre_guard_rif)
-
-        if upstream_dead or expanded_inner.run_if.strip() == "false":
-          dead_this_iter.add(inner_name)
-        expanded_by_inner[inner_name] = expanded_inner
-
-      if len(dead_this_iter) == len(body_stage_names):
-        loop_statically_dead = True
-      if not loop_statically_dead:
-        for name in body_stage_names:
-          if name not in dead_this_iter:
-            reachable_counts[name] += 1
-
-      expanded_this_iter: list[str] = []
-      for inner in inner_stages:
-        exp_st = expanded_by_inner[inner.name]
-        payload_lib.append_stage(expanded, exp_st)
-        expanded_this_iter.append(exp_st.name)
-        stage_to_loop[exp_st.name] = (loop_name, iteration, inner.name)
-
-      iter_stage_names_list.append((iteration, tuple(expanded_this_iter)))
-
-    # Emit synthetic convergence collector `{L}` wired to `B(N)` only.
-    collector = schema.Stage(
-        name=loop_name,
-        description=(
-            stage.description
-            or f"Converge repeat_until '{loop_name}' (max {max_iterations})"
-        ),
-        trigger_rule=schema.TriggerRule.NONE_FAILED,
-        post_condition=stage.post_condition,
-    )
-    collector.run_after.extend(
-        expanded_loop_stage_name(loop_name, max_iterations, b)
-        for b in barrier_names
-    )
-    if outer_full_guard:
-      iter1_all = [
-          expanded_loop_stage_name(loop_name, 1, s) for s in body_stage_names
-      ]
-      iter1_any_ok = " || ".join(f"succeeded({s!r})" for s in iter1_all)
-      collector.run_if = f"({iter1_any_ok}) || ({outer_full_guard})"
-    for meta_k, meta_v in stage.metadata.items():
-      collector.metadata[meta_k] = meta_v
-
-    payload_lib.append_stage(expanded, collector)
-    collectors[loop_name] = LoopCollectorSpec(
-        loop_name=loop_name,
-        max_iterations=max_iterations,
-        body_stage_names=body_stage_names,
-        entry_stage_names=entry_names,
-        barrier_stage_names=barrier_names,
-        until_by_iter=tuple(until_by_iter_list),
-        on_max_iterations=on_max_policy,
-        include_history=include_history,
-        iteration_stage_names=tuple(iter_stage_names_list),
-        outer_run_after=outer_run_after,
-        outer_run_if=outer_run_if,
-        raw_until=raw_until,
-        body_run_after=tuple(
-            (st.name, direct_inner_deps[st.name]) for st in inner_stages
-        ),
-        iteration_vars=tuple(
-            (key, tuple(copy.deepcopy(vals))) for key, vals in iter_vars.items()
-        ),
-        reachable_iterations_by_stage=tuple(
-            (name, reachable_counts[name]) for name in body_stage_names
-        ),
+    collectors[stage.name] = _expand_single_loop_stage(
+        stage,
+        validated,
+        expanded,
+        stage_to_loop=stage_to_loop,
+        until_guard_stages=until_guard_stages,
+        guard_inner_run_if=guard_inner_run_if,
+        iter1_compact_run_if=iter1_compact_run_if,
     )
 
   for orig_stage in lightflow.stages:
@@ -2161,3 +2226,172 @@ def expand_loops(
           iter1_compact_run_if=iter1_compact_run_if,
       ),
   )
+
+
+def check_shrunk_loop_orphans(
+    loop_metadata: LoopMetadata,
+    passport: Optional[schema.Passport],
+    *,
+    loop_name: Optional[str] = None,
+) -> None:
+  """Raises `EngineError` if `passport` has stamps beyond `max_iterations`."""
+  if (
+      passport is None
+      or not isinstance(loop_metadata, LoopMetadata)
+      or not loop_metadata.has_loops
+  ):
+    return
+  sep = _LOOP_STAGE_SEPARATOR
+  if loop_name is not None:
+    spec_only = loop_metadata.get_collector(loop_name)
+    targets = [(loop_name, spec_only)] if spec_only is not None else []
+  else:
+    targets = list(loop_metadata.collectors.items())
+  for cur_loop_name, spec in targets:
+    prefix = f"{cur_loop_name}{sep}"
+    body_set = frozenset(spec.body_stage_names)
+    orphan_iters: set[int] = set()
+    orphan_stages: set[str] = set()
+    removed_inner_stages: set[str] = set()
+    for stamp in passport.stamps:
+      if payload_lib.is_program_changed_stamp(stamp):
+        continue
+      s_name = stamp.stage_name
+      if not s_name.startswith(prefix):
+        continue
+      rest = s_name[len(prefix) :]
+      parts = rest.split(sep, 1)
+      if (
+          len(parts) == 2
+          and parts[0].isascii()
+          and parts[0].isdigit()
+          and not (len(parts[0]) > 1 and parts[0].startswith("0"))
+          and bool(parts[1])
+      ):
+        iter_num = int(parts[0])
+        if iter_num > spec.max_iterations:
+          orphan_iters.add(iter_num)
+          orphan_stages.add(s_name)
+        elif parts[1] not in body_set:
+          removed_inner_stages.add(s_name)
+    if orphan_iters:
+      min_needed = max(orphan_iters)
+      raise cel_lite.EngineError(
+          f"Loop '{cur_loop_name}' has recorded passport stamp(s) for"
+          f" iteration(s) {sorted(orphan_iters)} beyond current"
+          f" max_iterations={spec.max_iterations}"
+          f" ({', '.join(sorted(orphan_stages))}). Restore max_iterations >="
+          f" {min_needed} in the manifest to continue, or run 'start --force'"
+          " to restart."
+      )
+    if removed_inner_stages:
+      raise cel_lite.EngineError(
+          f"Loop '{cur_loop_name}' has recorded passport stamp(s) for"
+          " removed/renamed inner stage(s)"
+          f" ({', '.join(sorted(removed_inner_stages))}) no longer present in"
+          " the manifest. Restore the previous loop body in the manifest to"
+          " continue, or run 'start --force' to restart."
+      )
+
+
+def check_loop_manifest_compatibility(
+    loop_metadata: LoopMetadata,
+    passport: Optional[schema.Passport],
+    *,
+    loop_name: Optional[str] = None,
+) -> None:
+  """Rejects shrunk, orphaned, retroactive, or post-terminal loop edits."""
+  if (
+      passport is None
+      or not isinstance(loop_metadata, LoopMetadata)
+      or not loop_metadata.has_loops
+  ):
+    return
+  check_shrunk_loop_orphans(loop_metadata, passport, loop_name=loop_name)
+  latest_stamp = payload_lib.latest_stamps_by_stage(passport.stamps)
+  latest_status: dict[str, int] = {
+      name: st.status for name, st in latest_stamp.items()
+  }
+  completed = schema.StampStatus.COMPLETED
+  skipped = schema.StampStatus.SKIPPED
+  failed = schema.StampStatus.FAILED
+  if loop_name is not None:
+    spec_only = loop_metadata.get_collector(loop_name)
+    targets = [(loop_name, spec_only)] if spec_only is not None else []
+  else:
+    targets = list(loop_metadata.collectors.items())
+  for cur_loop_name, spec in targets:
+    col_status = latest_status.get(cur_loop_name)
+    if col_status in (completed, skipped):
+      missing_stages: list[str] = []
+      for k in range(1, spec.max_iterations + 1):
+        for inner_name in spec.body_stage_names:
+          exp_name = spec.expanded_stage_name(k, inner_name)
+          if exp_name not in latest_status:
+            missing_stages.append(exp_name)
+      if missing_stages:
+        preview = ", ".join(missing_stages[:6])
+        if len(missing_stages) > 6:
+          preview += f", ... (+{len(missing_stages) - 6} more)"
+        state_verb = "completed" if col_status == completed else "skipped"
+        raise cel_lite.EngineError(
+            f"Loop '{cur_loop_name}' already {state_verb}, but the current"
+            f" manifest introduces unstarted loop stage(s) ({preview};"
+            f" max_iterations={spec.max_iterations}). Restore the previous loop"
+            " definition in the manifest to continue, or run 'start --force' to"
+            " restart."
+        )
+      continue
+
+    started_iters = [
+        k
+        for k in range(1, spec.max_iterations + 1)
+        if any(
+            spec.expanded_stage_name(k, inner_name) in latest_status
+            for inner_name in spec.body_stage_names
+        )
+    ]
+    if not started_iters:
+      continue
+    max_started_iter = max(started_iters)
+    col_stamp = latest_stamp.get(cur_loop_name)
+    collector_ran = (
+        col_stamp is not None
+        and col_stamp.status == failed
+        and not payload_lib.is_upstream_failed_stamp(col_stamp)
+    )
+    retroactive_stages: list[str] = []
+    for k in started_iters:
+      iter_has_non_terminal = any(
+          latest_status[exp_name] not in (completed, skipped)
+          for inner_name in spec.body_stage_names
+          if (exp_name := spec.expanded_stage_name(k, inner_name))
+          in latest_status
+      )
+      is_closed = (k < max_started_iter) or (
+          collector_ran and not iter_has_non_terminal
+      )
+      if is_closed:
+        for inner_name in spec.body_stage_names:
+          exp_name = spec.expanded_stage_name(k, inner_name)
+          if exp_name not in latest_status:
+            retroactive_stages.append(exp_name)
+        continue
+      for inner_name, deps in spec.body_run_after:
+        exp_child = spec.expanded_stage_name(k, inner_name)
+        if exp_child not in latest_status:
+          continue
+        for dep in deps:
+          exp_dep = spec.expanded_stage_name(k, dep)
+          if exp_dep not in latest_status and exp_dep not in retroactive_stages:
+            retroactive_stages.append(exp_dep)
+    if retroactive_stages:
+      preview = ", ".join(retroactive_stages[:6])
+      if len(retroactive_stages) > 6:
+        preview += f", ... (+{len(retroactive_stages) - 6} more)"
+      raise cel_lite.EngineError(
+          f"Loop '{cur_loop_name}' cannot add new inner stage(s) ({preview})"
+          " to already-started or finished iteration(s). Restore the previous"
+          " loop body in the manifest to continue, or run 'start --force' to"
+          " restart."
+      )

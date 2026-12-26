@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Dry-run DAG simulation and Mermaid status diagram generation."""
+"""Dry-run DAG simulation for Lightflow manifests."""
 
 from __future__ import annotations
 
@@ -21,283 +21,30 @@ from collections.abc import Callable, Sequence
 import contextlib
 import copy
 import dataclasses
-import html
 import io
 import json
 import os
-import re
 from typing import Any, Literal, Mapping, Optional
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
   from . import engine
+  from . import mermaid
   from . import schema
   from . import state
   from . import subagent_dispatch
 except ImportError:
   from lightflow import engine  # pyrefly: ignore[missing-import]
+  from lightflow import mermaid  # pyrefly: ignore[missing-import]
   from lightflow import schema  # pyrefly: ignore[missing-import]
   from lightflow import state  # pyrefly: ignore[missing-import]
   from lightflow import subagent_dispatch  # pyrefly: ignore[missing-import]
 # pylint: enable=g-import-not-at-top,g-bad-import-order
-# pylint: disable=protected-access
 
 _DRY_RUN_COLLECTOR_OUTPUT_MAX_CHARS = 600
 
 
-def generate_status_mermaid(
-    workflow: schema.Lightflow,
-    passport: Optional[schema.Passport] = None,
-    *,
-    loop_metadata: Optional[engine.LoopMetadata] = None,
-    expand: bool = True,
-    redact_fn: Optional[Callable[[str], str]] = None,
-) -> str:
-  """Generates a color-coded Mermaid diagram representing the workflow DAG."""
-  if expand and any(
-      st.HasField("repeat_until") and st.repeat_until for st in workflow.stages
-  ):
-    workflow, loop_metadata = engine.expand_loops(workflow)
-
-  def _redact_m(text: str) -> str:
-    return redact_fn(text) if redact_fn is not None else text
-
-  stage_statuses = {}
-  stage_messages = {}
-  if passport is not None:
-    for stamp in passport.stamps:
-      if engine.is_program_changed_stamp(stamp):
-        continue
-      stage_statuses[stamp.stage_name] = state.effective_status_name(stamp)
-      stage_messages[stamp.stage_name] = stamp.message
-
-  node_ids: dict[str, str] = {}
-  used_ids: set[str] = set()
-  for stage in workflow.stages:
-    base_id = re.sub(r"[^a-zA-Z0-9_]", "_", stage.name) or "stage"
-    candidate = base_id
-    suffix_idx = 2
-    while candidate in used_ids:
-      candidate = f"{base_id}_{suffix_idx}"
-      suffix_idx += 1
-    used_ids.add(candidate)
-    node_ids[stage.name] = candidate
-
-  lines = ["```mermaid", "graph TD"]
-
-  def _render_stage_mermaid(
-      stage: schema.Stage, indent: str
-  ) -> tuple[str, str]:
-    name = stage.name
-    node_id = node_ids[name]
-    raw_desc = stage.description or name
-    if (
-        stage.description
-        and loop_metadata is not None
-        and loop_metadata.is_loop_internal(name)
-    ):
-      loop_nm, iter_idx, inner_nm = loop_metadata.stage_to_loop[name]
-      loop_spec = loop_metadata.get_collector(loop_nm)
-      if loop_spec is not None:
-        raw_desc = (
-            f"[{iter_idx}/{loop_spec.max_iterations}] {inner_nm}: {raw_desc}"
-        )
-    desc = html.escape(re.sub(r"[\r\n]+", " ", _redact_m(raw_desc))).replace(
-        '"', '\\"'
-    )
-    status = stage_statuses.get(name, "STATUS_UNSPECIFIED")
-    msg = stage_messages.get(name, "")
-    rollback_suffix = ""
-    if passport is not None and status in ("FAILED", "REJECTED"):
-      rb_outcome = state.rollback_outcome(msg)
-      if rb_outcome == "rolled_back":
-        rollback_suffix = " [rolled back]"
-      elif rb_outcome == "failed":
-        rollback_suffix = " [rollback failed]"
-      elif rb_outcome == "skipped":
-        rollback_suffix = " [rollback skipped]"
-
-    is_loop_node = (stage.HasField("repeat_until") and stage.repeat_until) or (
-        loop_metadata is not None and loop_metadata.is_collector(name)
-    )
-    if stage.HasField("python_action") and stage.python_action:
-      node_str = (
-          f'{indent}{node_id}["{desc} (python_action:'
-          f' {stage.python_action.action_id}){rollback_suffix}"]'
-      )
-    elif stage.HasField("operator_action"):
-      node_str = (
-          f'{indent}{node_id}{{"{desc} (operator_action){rollback_suffix}"}}'
-      )
-    elif stage.HasField("subagent_action") and stage.subagent_action:
-      toolset = engine.effective_subagent_toolset(stage.subagent_action)
-      node_str = (
-          f'{indent}{node_id}(["{desc} (subagent_action: {toolset})'
-          f'{rollback_suffix}"])'
-      )
-    elif is_loop_node:
-      node_str = (
-          f'{indent}{node_id}{{{{"{desc} (repeat_until){rollback_suffix}"}}}}'
-      )
-    else:
-      node_str = f'{indent}{node_id}["{desc}{rollback_suffix}"]'
-
-    if passport is None:
-      if stage.HasField("operator_action"):
-        style_str = (
-            f"  style {node_id} fill:#fff3cd,stroke:#ffc107,stroke-width:2px"
-        )
-      elif stage.HasField("subagent_action"):
-        style_str = (
-            f"  style {node_id} fill:#ede9fe,stroke:#6d28d9,stroke-width:2px"
-        )
-      elif is_loop_node:
-        style_str = (
-            f"  style {node_id} fill:#e0f2fe,stroke:#0284c7,stroke-width:2px"
-        )
-      else:
-        style_str = (
-            f"  style {node_id} fill:#e2f0d9,stroke:#385723,stroke-width:1px"
-        )
-      return node_str, style_str
-
-    if status == "COMPLETED":
-      style_str = (
-          f"  style {node_id} fill:#e2f0d9,stroke:#385723,stroke-width:2px"
-      )
-    elif status in ("SKIPPED", "BLOCKED"):
-      style_str = (
-          f"  style {node_id}"
-          " fill:#f2f2f2,stroke:#7f7f7f,stroke-width:1px,stroke-dasharray: 5 5"
-      )
-    elif status in ("FAILED", "REJECTED"):
-      style_str = (
-          f"  style {node_id} fill:#f8cbad,stroke:#c00000,stroke-width:2px"
-      )
-    elif status == "DISPATCHED":
-      style_str = (
-          f"  style {node_id} fill:#ede9fe,stroke:#7c3aed,stroke-width:2px"
-      )
-    elif status in ("PAUSED", "WAITING", "REPAIR"):
-      style_str = (
-          f"  style {node_id} fill:#fff3cd,stroke:#ffc107,stroke-width:2px"
-      )
-    else:
-      style_str = (
-          f"  style {node_id} fill:#ffffff,stroke:#bfbfbf,stroke-width:1px"
-      )
-    return node_str, style_str
-
-  if loop_metadata is not None and loop_metadata.has_loops:
-    stages_by_name = {st.name: st for st in workflow.stages}
-    emitted_loops: set[str] = set()
-    deferred_styles: list[str] = []
-    for stage in workflow.stages:
-      loop_info = loop_metadata.stage_to_loop.get(stage.name)
-      loop_name = (
-          loop_info[0]
-          if loop_info is not None
-          else (stage.name if loop_metadata.is_collector(stage.name) else None)
-      )
-      if loop_name is None:
-        node_str, style_str = _render_stage_mermaid(stage, "  ")
-        lines.append(node_str)
-        lines.append(style_str)
-        continue
-      if loop_name in emitted_loops:
-        continue
-      spec = loop_metadata.get_collector(loop_name)
-      if spec is None:
-        node_str, style_str = _render_stage_mermaid(stage, "  ")
-        lines.append(node_str)
-        lines.append(style_str)
-        continue
-      emitted_loops.add(loop_name)
-      sg_base = f"loop_{re.sub(r'[^a-zA-Z0-9_]', '_', loop_name) or 'block'}"
-      sg_id = sg_base
-      sg_idx = 2
-      while sg_id in used_ids:
-        sg_id = f"{sg_base}_{sg_idx}"
-        sg_idx += 1
-      used_ids.add(sg_id)
-      safe_loop_label = html.escape(_redact_m(loop_name)).replace('"', '\\"')
-      lines.append(
-          f'  subgraph {sg_id} ["repeat_until: {safe_loop_label}'
-          f' (max {spec.max_iterations})"]'
-      )
-      for _, iter_stages in spec.iteration_stage_names:
-        for exp_name in iter_stages:
-          exp_stage = stages_by_name.get(exp_name)
-          if exp_stage is None:
-            continue
-          node_str, style_str = _render_stage_mermaid(exp_stage, "    ")
-          lines.append(node_str)
-          deferred_styles.append(style_str)
-      collector_stage = stages_by_name.get(loop_name)
-      if collector_stage is not None:
-        node_str, style_str = _render_stage_mermaid(collector_stage, "    ")
-        lines.append(node_str)
-        deferred_styles.append(style_str)
-      lines.append("  end")
-      deferred_styles.append(
-          f"  style {sg_id} fill:#f8fafc,stroke:#0284c7,stroke-dasharray: 4 4"
-      )
-    lines.extend(deferred_styles)
-  else:
-    for stage in workflow.stages:
-      node_str, style_str = _render_stage_mermaid(stage, "  ")
-      lines.append(node_str)
-      lines.append(style_str)
-
-  for stage in workflow.stages:
-    node_id = node_ids[stage.name]
-    rule_label = ""
-    if stage.trigger_rule == schema.TriggerRule.ALL_DONE:
-      rule_label = "ALL_DONE"
-    elif stage.trigger_rule == schema.TriggerRule.NONE_FAILED:
-      rule_label = "NONE_FAILED"
-    display_cond, is_entry_compact, _ = (
-        loop_metadata.compact_run_if(stage.name, stage.run_if)
-        if loop_metadata is not None
-        else (stage.run_if, False, None)
-    )
-    compact_loop_info: Optional[tuple[str, int]] = None
-    if is_entry_compact and loop_metadata is not None:
-      cur_info = loop_metadata.stage_to_loop.get(stage.name)
-      if cur_info is not None:
-        compact_loop_info = (cur_info[0], cur_info[1])
-    for parent in stage.run_after:
-      parent_id = node_ids.get(parent, re.sub(r"[^a-zA-Z0-9_]", "_", parent))
-      edge_rule = rule_label
-      if (
-          compact_loop_info is not None
-          and edge_rule == "NONE_FAILED"
-          and loop_metadata is not None
-      ):
-        parent_info = loop_metadata.stage_to_loop.get(parent)
-        if (
-            parent_info is not None
-            and parent_info[0] == compact_loop_info[0]
-            and parent_info[1] < compact_loop_info[1]
-        ):
-          edge_rule = ""
-      if display_cond:
-        sanitized_cond = html.escape(
-            re.sub(r"[\r\n]+", " ", _redact_m(display_cond)), quote=False
-        ).replace('"', "'")
-        label = (
-            f"{edge_rule} | if: {sanitized_cond}"
-            if edge_rule
-            else f"if: {sanitized_cond}"
-        )
-        lines.append(f'  {parent_id} -. "{label}" .-> {node_id}')
-      elif edge_rule:
-        lines.append(f'  {parent_id} -. "{edge_rule}" .-> {node_id}')
-      else:
-        lines.append(f"  {parent_id} --> {node_id}")
-
-  lines.append("```")
-  return "\n".join(lines)
+generate_status_mermaid = mermaid.generate_status_mermaid
 
 
 def _synthesize_mock_schema_payload(json_schema: str) -> dict[str, Any]:
@@ -365,51 +112,7 @@ def _synthesize_mock_gate_payload(
   return mock_data
 
 
-def _format_declared_effects_lines(
-    runner: engine.LightflowEngine,
-    ordered_stages: list[str],
-    *,
-    include_kind: bool = True,
-) -> list[str]:
-  """Builds compact summary lines for stages declaring `effects`."""
-  lines: list[str] = []
-  raw_loop_meta = getattr(runner, "loop_metadata", None)
-  if isinstance(raw_loop_meta, engine.LoopMetadata) and raw_loop_meta.has_loops:
-    loop_meta = raw_loop_meta
-  else:
-    loop_meta = None
-  seen_loop_inner: set[tuple[str, str]] = set()
-  for stage_name in ordered_stages:
-    st = runner.get_stage(stage_name)
-    if not st or not st.effects:
-      continue
-    if include_kind:
-      if st.HasField("subagent_action") and st.subagent_action:
-        kind = " (subagent_action)"
-      elif st.HasField("operator_action") and st.operator_action:
-        kind = " (operator_action)"
-      elif st.HasField("polling_policy") and st.polling_policy:
-        kind = " (polling_policy)"
-      else:
-        kind = " (python_action)"
-    else:
-      kind = ""
-    if loop_meta is not None and stage_name in loop_meta.stage_to_loop:
-      loop_name, _, inner_name = loop_meta.stage_to_loop[stage_name]
-      if (loop_name, inner_name) in seen_loop_inner:
-        continue
-      seen_loop_inner.add((loop_name, inner_name))
-      spec = loop_meta.get_collector(loop_name)
-      max_iters = spec.reachable_iterations(inner_name) if spec else 1
-      if max_iters <= 0:
-        continue
-      lines.append(
-          f"  - {loop_name} → {inner_name}{kind} (×{max_iters} max):"
-          f" {', '.join(st.effects)}"
-      )
-      continue
-    lines.append(f"  - {stage_name}{kind}: {', '.join(st.effects)}")
-  return lines
+format_declared_effects_lines = state.format_declared_effects_lines
 
 
 def _extract_root_output_stage(
@@ -433,7 +136,7 @@ def _extract_root_output_stage(
       parent = cur.value
     else:
       return None
-    if key is not None and engine.cel_lite._is_payload_outputs_node(parent):
+    if key is not None and engine.cel_lite.is_payload_outputs_node(parent):
       return (key, prev_key) if depth >= 1 else None
     prev_key = key
     cur = parent
@@ -534,7 +237,7 @@ def _try_eval_guard(
       and not has_unbounded_top
   ):
     try:
-      return bool(evaluator._eval(node))
+      return bool(evaluator.evaluate_node(node))
     except Exception:  # pylint: disable=broad-exception-caught
       return None
   if isinstance(node, ast.UnaryOp) and isinstance(
@@ -634,7 +337,7 @@ def _has_missing_upstream_output_attr(
         return _walk(node.value)
       return False
     try:
-      strict_eval._eval(node)
+      strict_eval.evaluate_node(node)
     except engine.MissingFieldError:
       return True
     except Exception:  # pylint: disable=broad-exception-caught
@@ -749,7 +452,7 @@ def _print_stage_policies(
         + (f", {' / '.join(bound)}" if bound else "")
         + " (yields with exit 5 if the condition is not met in time)"
     )
-  rule_name = state._trigger_rule_name(stage_proto)
+  rule_name = state.trigger_rule_name(stage_proto)
   if rule_name != "ALL_SUCCESS":
     print(f"  Trigger: {rule_name}")
   if getattr(stage_proto, "post_condition", ""):
@@ -1950,7 +1653,7 @@ class _DryRunContext:
           else "Context Files"
       )
       print(f"    {label}: {', '.join(file_lines)}")
-    base_dir = self.runner._manifest_base_dir()
+    base_dir = self.runner.manifest_base_dir()
     for raw_p in concrete_paths:
       expanded = os.path.expanduser(raw_p.strip())
       resolved = (
@@ -2212,6 +1915,229 @@ class _DryRunContext:
     self.record_would_fail(stage_name)
     return False
 
+  def _trace_trigger_rule_skip(
+      self, stage_name: str, stage_proto: schema.Stage
+  ) -> bool:
+    """Checks `run_after` trigger rules; records skip/block and returns True."""
+    if not stage_proto.run_after:
+      return False
+    trigger_res = self.runner.evaluate_trigger_rule(
+        stage_proto, self.sim_passport
+    )
+    if not (
+        isinstance(trigger_res, tuple)
+        and len(trigger_res) == 3
+        and not trigger_res[0]
+    ):
+      return False
+    _, target_status, reason = trigger_res
+    print(f"  Trigger Rule: {reason}")
+    if (
+        target_status == schema.StampStatus.SKIPPED
+        and len(stage_proto.run_after) > 1
+    ):
+      sim_latest = {st.stage_name: st.status for st in self.sim_passport.stamps}
+      all_parents_skipped = all(
+          sim_latest.get(p) == schema.StampStatus.SKIPPED
+          for p in stage_proto.run_after
+      )
+      if not all_parents_skipped:
+        if self.loop_meta is not None and self.loop_meta.is_loop_internal(
+            stage_name
+        ):
+          target_label = self.loop_meta.stage_to_loop[stage_name][2]
+        else:
+          target_label = stage_name
+        print(
+            "  💡 If this stage is meant to converge after complementary"
+            " run_if branches, set `trigger_rule: NONE_FAILED` on"
+            f" '{target_label}' (ALL_SUCCESS skips it when any branch was"
+            " skipped; ALL_DONE would also run it after a failure)."
+        )
+    if target_status == schema.StampStatus.FAILED:
+      print("  Status: [BLOCKED]\n")
+      self.blocked_count += 1
+    else:
+      print("  Status: [SKIPPED]\n")
+      self.skipped_count += 1
+    sim_stamp = self.sim_passport.stamps.add()
+    sim_stamp.stage_name = stage_name
+    sim_stamp.status = target_status
+    return True
+
+  def _trace_run_if(
+      self,
+      stage_name: str,
+      stage_proto: schema.Stage,
+      stage_input: dict[str, Any],
+      until_guard_status: Literal["ok", "deferred", "failed"],
+  ) -> Literal["run", "skip", "fail"]:
+    """Evaluates `stage_proto.run_if` in dry-run mode."""
+    if not stage_proto.run_if:
+      return "run"
+    display_run_if, _, inner_run_if = (
+        self.loop_meta.compact_run_if(stage_name, stage_proto.run_if)
+        if self.loop_meta is not None
+        else (stage_proto.run_if, False, None)
+    )
+    should_run = True
+    would_fail = False
+    if until_guard_status == "deferred":
+      if inner_run_if:
+        inner_status, inner_val, _ = self._eval_mock_aware_expr(
+            stage_name,
+            inner_run_if,
+            stage_input,
+            label="Condition",
+            display_expr=self.redact(inner_run_if),
+            indent="  ",
+            fail_header="Condition evaluation failed",
+            mark_deferred_status=True,
+        )
+        if inner_status == "failed":
+          would_fail = True
+        elif inner_status == "deferred":
+          should_run = True
+        else:
+          should_run = bool(inner_val)
+          if should_run:
+            print(
+                f"  Condition '{self.redact(inner_run_if)}' -> True"
+                " (loop until deferred to runtime)"
+            )
+            self.deferred_stages.add(stage_name)
+            self.deferred_status_stages.add(stage_name)
+          else:
+            print(f"  Condition '{self.redact(inner_run_if)}' -> False")
+      else:
+        print(
+            f"  Condition '{self.redact(display_run_if)}' -> [DEFERRED TO"
+            " RUNTIME (loop until deferred)]"
+        )
+        self.deferred_stages.add(stage_name)
+        self.deferred_status_stages.add(stage_name)
+        should_run = True
+    else:
+      run_res = self.inspect_expr(stage_name, stage_proto.run_if, stage_input)
+      detail = run_res.detail
+      if detail and display_run_if and display_run_if != stage_proto.run_if:
+        shown_cond = self.redact(display_run_if)
+        detail = detail.replace(stage_proto.run_if, shown_cond).replace(
+            self.redact(stage_proto.run_if), shown_cond
+        )
+      if run_res.kind == "failed":
+        print(f"  Condition evaluation failed: {detail}")
+        would_fail = True
+      elif run_res.kind == "deferred":
+        if display_run_if:
+          print(
+              f"  Condition '{self.redact(display_run_if)}' -> [DEFERRED TO"
+              f" RUNTIME ({detail})]"
+          )
+        else:
+          print(f"  Condition -> [DEFERRED TO RUNTIME ({detail})]")
+        self.deferred_stages.add(stage_name)
+        self.deferred_status_stages.add(stage_name)
+        should_run = True
+      else:
+        should_run = bool(run_res.value)
+        if display_run_if:
+          print(f"  Condition '{self.redact(display_run_if)}' -> {should_run}")
+        elif not should_run:
+          print("  Condition 'upstream loop dependency skipped' -> False")
+
+    if would_fail:
+      # At runtime this stage is stamped FAILED, not SKIPPED: say so, and
+      # keep tracing so downstream collateral is visible too.
+      self.record_would_fail(stage_name)
+      return "fail"
+    if not should_run:
+      self.deferred_stages.discard(stage_name)
+      self.deferred_status_stages.discard(stage_name)
+      print("  Status: [SKIPPED]\n")
+      self.skipped_count += 1
+      sim_stamp = self.sim_passport.stamps.add()
+      sim_stamp.stage_name = stage_name
+      sim_stamp.status = schema.StampStatus.SKIPPED
+      return "skip"
+    return "run"
+
+  def _trace_protected_paths(
+      self, stage_name: str, stage_proto: schema.Stage
+  ) -> bool:
+    """Validates stage `protected_paths`, returning False on error."""
+    stage_protected = engine.effective_stage_protected_paths(
+        self.workflow_proto, stage_proto
+    )
+    for raw_prot in stage_protected:
+      try:
+        engine.integrity.resolve_protected_path(
+            raw_prot,
+            base_dir=self.base_dir,
+            forbidden_roots=self.forbidden_roots,
+        )
+      except engine.EngineError as pe:
+        print(f"  Protected path check failed: {self.redact(str(pe))}")
+        self.record_would_fail(stage_name, mark_unsimulated=True)
+        return False
+    return True
+
+  def _trace_stage_body(
+      self,
+      stage_name: str,
+      stage_proto: schema.Stage,
+      stage_input: dict[str, Any],
+      *,
+      is_polling: bool,
+  ) -> Optional[bool]:
+    """Traces the action body for `stage_proto`; returns `uses_mock` or None."""
+    uses_mock = False
+    if is_polling or (
+        stage_proto.HasField("python_action") and stage_proto.python_action
+    ):
+      if not self.trace_python_or_poll_stage(
+          stage_name, stage_proto, stage_input
+      ):
+        return None
+    elif (
+        stage_proto.HasField("operator_action") and stage_proto.operator_action
+    ):
+      if not self.trace_operator_stage(
+          stage_name, stage_proto.operator_action, stage_input
+      ):
+        return None
+      uses_mock = stage_name not in self.seeded_mock_stages
+      if uses_mock:
+        closed_keys = _closed_schema_self_keys(stage_proto)
+        if closed_keys is not None:
+          self.closed_schema_keys_by_stage[stage_name] = closed_keys
+    elif (
+        stage_proto.HasField("subagent_action") and stage_proto.subagent_action
+    ):
+      if not self.trace_subagent_stage(
+          stage_name, stage_proto.subagent_action, stage_input
+      ):
+        return None
+      uses_mock = stage_name not in self.seeded_mock_stages
+      if uses_mock:
+        closed_keys = _closed_schema_self_keys(stage_proto)
+        if closed_keys is not None:
+          self.closed_schema_keys_by_stage[stage_name] = closed_keys
+    elif isinstance(
+        self.runner.is_loop_collector(stage_name), bool
+    ) and self.runner.is_loop_collector(stage_name):
+      ok, uses_mock = self.trace_loop_collector_stage(stage_name)
+      if not ok:
+        return None
+      if uses_mock and self.loop_meta is not None:
+        col_spec = self.loop_meta.get_collector(stage_name)
+        if col_spec is not None:
+          col_keys = {"iterations_run", "max_iterations", "converged", "last"}
+          if col_spec.include_history:
+            col_keys.add("history")
+          self.closed_schema_keys_by_stage[stage_name] = frozenset(col_keys)
+    return uses_mock
+
   def trace_stage(self, stage_name: str, stage_proto: schema.Stage) -> None:
     """Traces a single compiled stage in topological dry-run order."""
     print(f"Stage: {stage_name}")
@@ -2232,51 +2158,8 @@ class _DryRunContext:
         stage_proto, self.workflow_proto, redact_fn=self.redact
     )
 
-    if stage_proto.run_after:
-      trigger_res = self.runner.evaluate_trigger_rule(
-          stage_proto, self.sim_passport
-      )
-      if (
-          isinstance(trigger_res, tuple)
-          and len(trigger_res) == 3
-          and not trigger_res[0]
-      ):
-        _, target_status, reason = trigger_res
-        print(f"  Trigger Rule: {reason}")
-        if (
-            target_status == schema.StampStatus.SKIPPED
-            and len(stage_proto.run_after) > 1
-        ):
-          sim_latest = {
-              st.stage_name: st.status for st in self.sim_passport.stamps
-          }
-          all_parents_skipped = all(
-              sim_latest.get(p) == schema.StampStatus.SKIPPED
-              for p in stage_proto.run_after
-          )
-          if not all_parents_skipped:
-            if self.loop_meta is not None and self.loop_meta.is_loop_internal(
-                stage_name
-            ):
-              target_label = self.loop_meta.stage_to_loop[stage_name][2]
-            else:
-              target_label = stage_name
-            print(
-                "  💡 If this stage is meant to converge after complementary"
-                " run_if branches, set `trigger_rule: NONE_FAILED` on"
-                f" '{target_label}' (ALL_SUCCESS skips it when any branch was"
-                " skipped; ALL_DONE would also run it after a failure)."
-            )
-        if target_status == schema.StampStatus.FAILED:
-          print("  Status: [BLOCKED]\n")
-          self.blocked_count += 1
-        else:
-          print("  Status: [SKIPPED]\n")
-          self.skipped_count += 1
-        sim_stamp = self.sim_passport.stamps.add()
-        sim_stamp.stage_name = stage_name
-        sim_stamp.status = target_status
-        return
+    if self._trace_trigger_rule_skip(stage_name, stage_proto):
+      return
 
     stage_input = self.runner.stage_payload_view(
         self.current_payload, stage_name
@@ -2284,122 +2167,23 @@ class _DryRunContext:
     until_guard_status = self.check_loop_until_guard(stage_name, stage_input)
     if until_guard_status == "failed":
       return
-    should_run = True
-    would_fail = False
-    if stage_proto.run_if:
-      display_run_if, _, inner_run_if = (
-          self.loop_meta.compact_run_if(stage_name, stage_proto.run_if)
-          if self.loop_meta is not None
-          else (stage_proto.run_if, False, None)
-      )
-      if until_guard_status == "deferred":
-        if inner_run_if:
-          inner_status, inner_val, _ = self._eval_mock_aware_expr(
-              stage_name,
-              inner_run_if,
-              stage_input,
-              label="Condition",
-              display_expr=self.redact(inner_run_if),
-              indent="  ",
-              fail_header="Condition evaluation failed",
-              mark_deferred_status=True,
-          )
-          if inner_status == "failed":
-            would_fail = True
-          elif inner_status == "deferred":
-            should_run = True
-          else:
-            should_run = bool(inner_val)
-            if should_run:
-              print(
-                  f"  Condition '{self.redact(inner_run_if)}' -> True"
-                  " (loop until deferred to runtime)"
-              )
-              self.deferred_stages.add(stage_name)
-              self.deferred_status_stages.add(stage_name)
-            else:
-              print(f"  Condition '{self.redact(inner_run_if)}' -> False")
-        else:
-          print(
-              f"  Condition '{self.redact(display_run_if)}' -> [DEFERRED TO"
-              " RUNTIME (loop until deferred)]"
-          )
-          self.deferred_stages.add(stage_name)
-          self.deferred_status_stages.add(stage_name)
-          should_run = True
-      else:
-        run_res = self.inspect_expr(stage_name, stage_proto.run_if, stage_input)
-        detail = run_res.detail
-        if detail and display_run_if and display_run_if != stage_proto.run_if:
-          shown_cond = self.redact(display_run_if)
-          detail = detail.replace(stage_proto.run_if, shown_cond).replace(
-              self.redact(stage_proto.run_if), shown_cond
-          )
-        if run_res.kind == "failed":
-          print(f"  Condition evaluation failed: {detail}")
-          would_fail = True
-        elif run_res.kind == "deferred":
-          if display_run_if:
-            print(
-                f"  Condition '{self.redact(display_run_if)}' -> [DEFERRED TO"
-                f" RUNTIME ({detail})]"
-            )
-          else:
-            print(f"  Condition -> [DEFERRED TO RUNTIME ({detail})]")
-          self.deferred_stages.add(stage_name)
-          self.deferred_status_stages.add(stage_name)
-          should_run = True
-        else:
-          should_run = bool(run_res.value)
-          if display_run_if:
-            print(
-                f"  Condition '{self.redact(display_run_if)}' -> {should_run}"
-            )
-          elif not should_run:
-            print("  Condition 'upstream loop dependency skipped' -> False")
-
-    if would_fail:
-      # At runtime this stage is stamped FAILED, not SKIPPED: say so, and
-      # keep tracing so downstream collateral is visible too.
-      self.record_would_fail(stage_name)
-      return
-
-    if not should_run:
-      self.deferred_stages.discard(stage_name)
-      self.deferred_status_stages.discard(stage_name)
-      print("  Status: [SKIPPED]\n")
-      self.skipped_count += 1
-      sim_stamp = self.sim_passport.stamps.add()
-      sim_stamp.stage_name = stage_name
-      sim_stamp.status = schema.StampStatus.SKIPPED
+    if (
+        self._trace_run_if(
+            stage_name, stage_proto, stage_input, until_guard_status
+        )
+        != "run"
+    ):
       return
 
     if (
         stage_proto.run_after
-        and state._trigger_rule_name(stage_proto) == "ALL_SUCCESS"
+        and state.trigger_rule_name(stage_proto) == "ALL_SUCCESS"
         and any(p in self.deferred_status_stages for p in stage_proto.run_after)
     ):
       self.deferred_status_stages.add(stage_name)
 
-    stage_protected = engine.effective_stage_protected_paths(
-        self.workflow_proto, stage_proto
-    )
-    if stage_protected:
-      prot_err = ""
-      for raw_prot in stage_protected:
-        try:
-          engine.integrity.resolve_protected_path(
-              raw_prot,
-              base_dir=self.base_dir,
-              forbidden_roots=self.forbidden_roots,
-          )
-        except engine.EngineError as pe:
-          prot_err = str(pe)
-          break
-      if prot_err:
-        print(f"  Protected path check failed: {self.redact(prot_err)}")
-        self.record_would_fail(stage_name, mark_unsimulated=True)
-        return
+    if not self._trace_protected_paths(stage_name, stage_proto):
+      return
 
     is_polling = stage_proto.HasField("polling_policy") and bool(
         stage_proto.polling_policy
@@ -2414,51 +2198,11 @@ class _DryRunContext:
         if stage_proto.post_condition and not is_polling
         else None
     )
-    uses_mock = False
-    if is_polling or (
-        stage_proto.HasField("python_action") and stage_proto.python_action
-    ):
-      if not self.trace_python_or_poll_stage(
-          stage_name, stage_proto, stage_input
-      ):
-        return
-    elif (
-        stage_proto.HasField("operator_action") and stage_proto.operator_action
-    ):
-      if not self.trace_operator_stage(
-          stage_name, stage_proto.operator_action, stage_input
-      ):
-        return
-      uses_mock = stage_name not in self.seeded_mock_stages
-      if uses_mock:
-        closed_keys = _closed_schema_self_keys(stage_proto)
-        if closed_keys is not None:
-          self.closed_schema_keys_by_stage[stage_name] = closed_keys
-    elif (
-        stage_proto.HasField("subagent_action") and stage_proto.subagent_action
-    ):
-      if not self.trace_subagent_stage(
-          stage_name, stage_proto.subagent_action, stage_input
-      ):
-        return
-      uses_mock = stage_name not in self.seeded_mock_stages
-      if uses_mock:
-        closed_keys = _closed_schema_self_keys(stage_proto)
-        if closed_keys is not None:
-          self.closed_schema_keys_by_stage[stage_name] = closed_keys
-    elif isinstance(
-        self.runner.is_loop_collector(stage_name), bool
-    ) and self.runner.is_loop_collector(stage_name):
-      ok, uses_mock = self.trace_loop_collector_stage(stage_name)
-      if not ok:
-        return
-      if uses_mock and self.loop_meta is not None:
-        col_spec = self.loop_meta.get_collector(stage_name)
-        if col_spec is not None:
-          col_keys = {"iterations_run", "max_iterations", "converged", "last"}
-          if col_spec.include_history:
-            col_keys.add("history")
-          self.closed_schema_keys_by_stage[stage_name] = frozenset(col_keys)
+    uses_mock = self._trace_stage_body(
+        stage_name, stage_proto, stage_input, is_polling=is_polling
+    )
+    if uses_mock is None:
+      return
     self.record_secrets(self.current_payload)
 
     if not self.trace_stage_post_condition(
@@ -2686,6 +2430,126 @@ def _collect_referenced_actions(
   return referenced_actions
 
 
+def _check_unscoped_top_level_protected_paths(
+    ctx: _DryRunContext,
+    *,
+    workflow_name: str,
+    log_id: str,
+    norm_state_dir: Optional[str],
+    ordered_stages: Sequence[str],
+    effect_lines: Sequence[str],
+    json_sink: Optional[dict[str, Any]],
+) -> None:
+  """Warns and validates top-level `protected_paths` when no subagents exist."""
+  if (
+      not ctx.workflow_proto.protected_paths
+      or ctx.runner.subagent_stage_names()
+  ):
+    return
+  print(
+      "⚠️ Warning: top-level protected_paths only applies to subagent_action"
+      " stages (this workflow has none); move them to stage-level"
+      " protected_paths to protect python_action/polling_policy stages.\n"
+  )
+  for raw_prot in ctx.workflow_proto.protected_paths:
+    try:
+      engine.integrity.resolve_protected_path(
+          raw_prot,
+          base_dir=ctx.base_dir,
+          forbidden_roots=ctx.forbidden_roots,
+      )
+    except engine.EngineError as pe:
+      shown_pe = ctx.redact(str(pe))
+      print(f"Protected path check failed: {shown_pe}\n")
+      err_msg = (
+          f"Dry run failed: top-level protected_paths invalid ({shown_pe})."
+      )
+      _populate_dry_run_json_sink(
+          json_sink,
+          workflow_name=workflow_name,
+          log_id=log_id,
+          state_dir=norm_state_dir,
+          ordered_stages=ordered_stages,
+          effect_lines=effect_lines,
+          loop_meta=ctx.loop_meta,
+          ctx=ctx,
+          error=err_msg,
+      )
+      raise state.LightflowRunFailedError(
+          err_msg,
+          already_reported=True,
+      ) from None
+
+
+def _trace_collapsed_middle_stage(
+    ctx: _DryRunContext,
+    stage_name: str,
+    stage_proto: schema.Stage,
+    col_loop_name: str,
+    col_iter_idx: int,
+    collapsed_loops: dict[str, dict[str, Any]],
+) -> None:
+  """Traces a collapsed middle loop iteration, printing only warnings/errors."""
+  pre_fail = len(ctx.would_fail_stages)
+  pre_skip = ctx.skipped_count
+  pre_blocked = ctx.blocked_count
+  pre_not_sim = ctx.not_simulated_count
+  buf = io.StringIO()
+  try:
+    with contextlib.redirect_stdout(buf):
+      ctx.trace_stage(stage_name, stage_proto)
+  except Exception:
+    captured = buf.getvalue()
+    if captured:
+      print(captured, end="")
+    raise
+  col_st = collapsed_loops.setdefault(
+      col_loop_name,
+      {
+          "iters": set(),
+          "stages": 0,
+          "ran": 0,
+          "skipped": 0,
+          "blocked": 0,
+          "deferred": 0,
+          "warnings": 0,
+          "failed": 0,
+          "flushed": False,
+      },
+  )
+  col_st["iters"].add(col_iter_idx)
+  col_st["stages"] += 1
+  captured = buf.getvalue()
+  sim_raised = ctx.not_simulated_count > pre_not_sim and bool(
+      getattr(ctx.runner, "last_dry_run_error", "")
+  )
+  has_diag_warning = (
+      "⚠️ Context file not found" in captured
+      or "⚠️ Overwrites top-level" in captured
+  )
+  if len(ctx.would_fail_stages) > pre_fail:
+    col_st["failed"] += 1
+    print(captured, end="")
+  elif sim_raised or has_diag_warning:
+    col_st["warnings"] += 1
+    print(captured, end="")
+    if not sim_raised:
+      if ctx.skipped_count > pre_skip:
+        col_st["skipped"] += 1
+      elif ctx.blocked_count > pre_blocked:
+        col_st["blocked"] += 1
+      else:
+        col_st["ran"] += 1
+  elif ctx.skipped_count > pre_skip:
+    col_st["skipped"] += 1
+  elif ctx.blocked_count > pre_blocked:
+    col_st["blocked"] += 1
+  else:
+    col_st["ran"] += 1
+  if stage_name in ctx.deferred_stages:
+    col_st["deferred"] += 1
+
+
 def run_dry_run(
     lightflow: str = "",
     payload: str | dict[str, Any] = "{}",
@@ -2735,25 +2599,25 @@ def run_dry_run(
     ValueError: The manifest path does not exist, the payload is invalid, or
       `max_concurrency` override is out of range.
   """
-  parsed_mc = state._parse_bounded_int_flag(
+  parsed_mc = state.parse_bounded_int_flag(
       "--max_concurrency",
       max_concurrency,
       min_value=1,
       max_value=engine.MAX_CONCURRENCY_LIMIT,
   )
   norm_state_dir = state.validate_log_id_with_state_dir(log_id, state_dir)
-  effective_payload = state._resolve_payload_input(payload, payload_file)
+  effective_payload = state.resolve_payload_input(payload, payload_file)
   resolved_lightflow = lightflow or workflow
   if not resolved_lightflow:
     raise ValueError("Missing required '--lightflow' manifest path.")
-  workflow_path = state._require_manifest(
+  workflow_path = state.require_manifest(
       resolved_lightflow, engine.resolve_lightflow_path
   )
   workflow_proto = engine.load_lightflow(workflow_path)
 
   # Unlike `start`, a dry run may seed `outputs.<stage>` to trace past a
   # stage that cannot be simulated (or a gate).
-  initial_payload = state._parse_payload_arg(
+  initial_payload = state.parse_payload_arg(
       effective_payload, context_label="--payload", allow_outputs=True
   )
   current_payload = engine.normalize_struct_numbers(dict(initial_payload))
@@ -2779,7 +2643,7 @@ def run_dry_run(
       extra_secret_values=static_secret_values,
   )
   print(f"Initial Payload: {json.dumps(shown, default=str)}\n")
-  current_payload.setdefault("operator", state._current_operator())
+  current_payload.setdefault("operator", state.current_operator())
 
   preview_log_id = str(log_id).strip() if log_id else "<log_id>"
   runner = engine.LightflowEngine(
@@ -2790,51 +2654,19 @@ def run_dry_run(
   runner.cli_state_dir = norm_state_dir
   # Populate state_dir (without creating any directory) so protected_paths
   # safety checks in dry_run match runtime state/dispatch overlap rules.
-  dry_state_dir = ""
-  if norm_state_dir is not None:
-    dry_state_dir = state.PassportManager(
-        str(log_id).strip()
-        if (log_id and str(log_id).strip())
-        else "dry_run_probe",
-        state_root=norm_state_dir,
-    ).resolved_path
-  else:
-    raw_id = str(log_id).strip() if log_id else ""
-    expanded_id = os.path.expanduser(raw_id) if raw_id else ""
-    is_explicit_path = bool(raw_id) and (
-        raw_id.startswith("/")
-        or raw_id.startswith("~")
-        or os.path.isabs(expanded_id)
-    )
-    if is_explicit_path:
-      dry_state_dir = state.PassportManager(raw_id).resolved_path
-    else:
-      default_root = state.default_state_root()
-      state._validate_state_root_safety(default_root)
-      if raw_id:
-        try:
-          dry_state_dir = state.PassportManager(raw_id).resolved_path
-        except ValueError as ve:
-          if not str(ve).startswith("Invalid workflow_id"):
-            raise
-          dry_state_dir = ""
-      if not dry_state_dir:
-        dry_state_dir = os.path.join(
-            default_root, "lightflow_state___dry_run__"
-        )
-  runner.state_dir = dry_state_dir
-  dry_forbidden_roots = runner._protected_forbidden_roots()
-  dry_base_dir = runner._manifest_base_dir()
+  runner.state_dir = state.resolve_dry_run_state_dir(log_id, norm_state_dir)
+  dry_forbidden_roots = runner.protected_forbidden_roots()
+  dry_base_dir = runner.manifest_base_dir()
   try:
     ordered_stages = runner.compile()
   except Exception as e:
     raise engine.EngineError(f"Compilation Error: {e}") from e
   active_workflow = (
-      runner.workflow
-      if isinstance(runner.workflow, schema.Lightflow)
+      runner.lightflow
+      if isinstance(runner.lightflow, schema.Lightflow)
       else workflow_proto
   )
-  raw_static = getattr(runner, "_static_secret_values", None)
+  raw_static = getattr(runner, "static_secret_values", None)
   if isinstance(raw_static, (list, tuple)):
     static_secret_values = list(raw_static)
   manifest_mc = engine.effective_max_concurrency(active_workflow)
@@ -2871,7 +2703,7 @@ def run_dry_run(
   ctx.record_secrets(initial_base)
   effect_lines = [
       ctx.redact(line)
-      for line in _format_declared_effects_lines(
+      for line in format_declared_effects_lines(
           runner, ordered_stages, include_kind=True
       )
   ]
@@ -2882,40 +2714,15 @@ def run_dry_run(
     print()
   print("Simulated Execution Trace:")
   referenced_actions = _collect_referenced_actions(active_workflow)
-  if active_workflow.protected_paths and not runner.subagent_stage_names():
-    print(
-        "⚠️ Warning: top-level protected_paths only applies to subagent_action"
-        " stages (this workflow has none); move them to stage-level"
-        " protected_paths to protect python_action/polling_policy stages.\n"
-    )
-    for raw_prot in active_workflow.protected_paths:
-      try:
-        engine.integrity.resolve_protected_path(
-            raw_prot,
-            base_dir=dry_base_dir,
-            forbidden_roots=dry_forbidden_roots,
-        )
-      except engine.EngineError as pe:
-        shown_pe = ctx.redact(str(pe))
-        print(f"Protected path check failed: {shown_pe}\n")
-        err_msg = (
-            f"Dry run failed: top-level protected_paths invalid ({shown_pe})."
-        )
-        _populate_dry_run_json_sink(
-            json_sink,
-            workflow_name=workflow_proto.name,
-            log_id=log_id,
-            state_dir=norm_state_dir,
-            ordered_stages=ordered_stages,
-            effect_lines=effect_lines,
-            loop_meta=loop_meta,
-            ctx=ctx,
-            error=err_msg,
-        )
-        raise state.LightflowRunFailedError(
-            err_msg,
-            already_reported=True,
-        ) from None
+  _check_unscoped_top_level_protected_paths(
+      ctx,
+      workflow_name=workflow_proto.name,
+      log_id=log_id,
+      norm_state_dir=norm_state_dir,
+      ordered_stages=ordered_stages,
+      effect_lines=effect_lines,
+      json_sink=json_sink,
+  )
 
   seen_loops: set[str] = set()
   collapsed_loops: dict[str, dict[str, Any]] = {}
@@ -2964,65 +2771,14 @@ def run_dry_run(
     )
     if is_collapsed_middle:
       assert loop_info is not None
-      col_loop_name, col_iter_idx, _ = loop_info
-      pre_fail = len(ctx.would_fail_stages)
-      pre_skip = ctx.skipped_count
-      pre_blocked = ctx.blocked_count
-      pre_not_sim = ctx.not_simulated_count
-      buf = io.StringIO()
-      try:
-        with contextlib.redirect_stdout(buf):
-          ctx.trace_stage(stage_name, stage_proto)
-      except Exception:
-        captured = buf.getvalue()
-        if captured:
-          print(captured, end="")
-        raise
-      col_st = collapsed_loops.setdefault(
-          col_loop_name,
-          {
-              "iters": set(),
-              "stages": 0,
-              "ran": 0,
-              "skipped": 0,
-              "blocked": 0,
-              "deferred": 0,
-              "warnings": 0,
-              "failed": 0,
-              "flushed": False,
-          },
+      _trace_collapsed_middle_stage(
+          ctx,
+          stage_name,
+          stage_proto,
+          loop_info[0],
+          loop_info[1],
+          collapsed_loops,
       )
-      col_st["iters"].add(col_iter_idx)
-      col_st["stages"] += 1
-      captured = buf.getvalue()
-      sim_raised = ctx.not_simulated_count > pre_not_sim and bool(
-          getattr(runner, "last_dry_run_error", "")
-      )
-      has_diag_warning = (
-          "⚠️ Context file not found" in captured
-          or "⚠️ Overwrites top-level" in captured
-      )
-      if len(ctx.would_fail_stages) > pre_fail:
-        col_st["failed"] += 1
-        print(captured, end="")
-      elif sim_raised or has_diag_warning:
-        col_st["warnings"] += 1
-        print(captured, end="")
-        if not sim_raised:
-          if ctx.skipped_count > pre_skip:
-            col_st["skipped"] += 1
-          elif ctx.blocked_count > pre_blocked:
-            col_st["blocked"] += 1
-          else:
-            col_st["ran"] += 1
-      elif ctx.skipped_count > pre_skip:
-        col_st["skipped"] += 1
-      elif ctx.blocked_count > pre_blocked:
-        col_st["blocked"] += 1
-      else:
-        col_st["ran"] += 1
-      if stage_name in ctx.deferred_stages:
-        col_st["deferred"] += 1
     else:
       ctx.trace_stage(stage_name, stage_proto)
 

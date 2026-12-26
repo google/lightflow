@@ -16,12 +16,9 @@
 
 from __future__ import annotations
 
-import copy
 import inspect
 import json
-import queue
 import threading
-import time
 import traceback
 from typing import Any, Callable, Collection, Mapping, Optional, Sequence, TYPE_CHECKING
 
@@ -55,7 +52,6 @@ summarise = notifications.summarise
 STAGE_OUTPUTS_KEY = payload_lib.STAGE_OUTPUTS_KEY
 add_stamp = payload_lib.add_stamp
 payload_to_dict = payload_lib.payload_to_dict
-set_payload = payload_lib.set_payload
 redact_payload = payload_lib.redact_payload
 redact_text_multi = payload_lib.redact_text_multi
 latest_stamps_by_stage = payload_lib.latest_stamps_by_stage
@@ -76,8 +72,8 @@ effective_stage_protected_paths = compiler_lib.effective_stage_protected_paths
 validate_json_schema = compiler_lib.validate_json_schema
 _RunCancelledError = executor_lib._RunCancelledError
 _raise_if_cancelled = executor_lib._raise_if_cancelled
-_join_or_cancel = executor_lib._join_or_cancel
-_is_subagent_stage = executor_lib._is_subagent_stage
+_run_callable_with_timeout = executor_lib._run_callable_with_timeout
+is_subagent_stage = executor_lib.is_subagent_stage
 _PrepKind = executor_lib._PrepKind
 _PreparedStage = executor_lib._PreparedStage
 _DeferredSubagentDispatch = executor_lib._DeferredSubagentDispatch
@@ -137,10 +133,10 @@ class SubagentLifecycleMixin:
 
   if TYPE_CHECKING:
     # pylint: disable=unused-argument,missing-function-docstring
-    workflow: schema.Lightflow
+    lightflow: schema.Lightflow
     lightflow_path: Optional[str]
     state_dir: Optional[str]
-    _strict_expressions: bool
+    strict_expressions: bool
     _static_secret_values: tuple[str, ...]
     _stages_by_name: dict[str, schema.Stage]
     _subagent_executor: Optional[
@@ -152,7 +148,7 @@ class SubagentLifecycleMixin:
     _deferred_subagent_dispatches: dict[str, _DeferredSubagentDispatch]
     _verified_repair_baselines: set[str]
 
-    def _manifest_base_dir(self) -> str:
+    def manifest_base_dir(self) -> str:
       ...
 
     def get_stage(self, stage_name: str) -> Optional[schema.Stage]:
@@ -227,34 +223,21 @@ class SubagentLifecycleMixin:
     ) -> _StageOutcome:
       ...
 
-    def scrub_passport_stamps(
+    def _commit_stage_payload(
         self,
         passport: schema.Passport,
-        payload_dict: dict[str, Any],
-    ) -> None:
-      ...
-
-    def apply_stage_result(
-        self,
         payload_dict: dict[str, Any],
         stage_name: str,
         stage_output: dict[str, Any],
         *,
-        replace: bool = False,
-        warn_collisions: bool = False,
+        replace: bool,
+        warn_collisions: bool = True,
         outputs_only: Optional[bool] = None,
-    ) -> list[tuple[str, str]]:
+        pre_payload: Optional[dict[str, Any]] = None,
+    ) -> None:
       ...
 
     def validate_stage_protected_paths(self, stage_name: str) -> None:
-      ...
-
-    def scrub_lost_secrets(
-        self,
-        passport: schema.Passport,
-        pre_payload: dict[str, Any],
-        post_payload: dict[str, Any],
-    ) -> None:
       ...
 
     def snapshot_stage_protected_paths(self, stage_name: str) -> dict[str, str]:
@@ -273,7 +256,17 @@ class SubagentLifecycleMixin:
     ) -> dict[str, str]:
       ...
 
-    def _verify_protected_baseline_error(
+    def _check_persisted_protected_baseline(
+        self,
+        stage_name: str,
+        passport: schema.Passport,
+        expected_protected: Sequence[str],
+        *,
+        stage_label: str = "subagent stage",
+    ) -> str:
+      ...
+
+    def verify_protected_baseline_error(
         self,
         stage_name: str,
         baseline: dict[str, str],
@@ -375,7 +368,7 @@ class SubagentLifecycleMixin:
           tentative_stage_output=tentative_stage_output,
       )
     if (
-        (self.workflow.secret_keys or self._static_secret_values)
+        (self.lightflow.secret_keys or self._static_secret_values)
         and failed_stamp.message
         and failed_stamp.message != err_msg
     ):
@@ -463,14 +456,6 @@ class SubagentLifecycleMixin:
         return _redact_err(str(e)), True
     return "", False
 
-  def subagent_stage_names(self) -> frozenset[str]:
-    """Returns names of all `subagent_action` stages (always outputs-only)."""
-    return frozenset(
-        name
-        for name, stage in self._stages_by_name.items()
-        if _is_subagent_stage(stage)
-    )
-
   def build_subagent_dispatch_request(
       self,
       stage_name: str,
@@ -485,11 +470,11 @@ class SubagentLifecycleMixin:
   ) -> subagent_dispatch.SubagentDispatchRequest:
     """Builds a scoped, secret-redacted dispatch request for `subagent_action`."""
     stage = self._stages_by_name.get(stage_name)
-    if not stage or not _is_subagent_stage(stage):
+    if not stage or not is_subagent_stage(stage):
       raise EngineError(f"Stage '{stage_name}' is not a subagent_action stage.")
     action = stage.subagent_action
     assert action is not None
-    secret_keys = self.workflow.secret_keys
+    secret_keys = self.lightflow.secret_keys
     merged_extra_secrets = (*self._static_secret_values, *extra_secret_values)
     redacted_full = redact_payload(
         payload_dict,
@@ -512,7 +497,7 @@ class SubagentLifecycleMixin:
     raw_prompt = evaluate_cel(
         prompt_expr,
         safe_view,
-        strict=self._strict_expressions,
+        strict=self.strict_expressions,
         stage_statuses=stage_statuses,
     )
     if not isinstance(raw_prompt, str):
@@ -560,13 +545,13 @@ class SubagentLifecycleMixin:
         evaluate_cel(
             expr,
             safe_view,
-            strict=self._strict_expressions,
+            strict=self.strict_expressions,
             stage_statuses=stage_statuses,
         )
         for expr in action.context_files
     ]
     if evaluated_files:
-      base_dir = self._manifest_base_dir()
+      base_dir = self.manifest_base_dir()
       forbidden = (self.state_dir,) if self.state_dir else ()
       context_files = subagent_dispatch.resolve_context_files(
           evaluated_files,
@@ -585,7 +570,7 @@ class SubagentLifecycleMixin:
       raw_role = evaluate_cel(
           role_expr,
           safe_view,
-          strict=self._strict_expressions,
+          strict=self.strict_expressions,
           stage_statuses=stage_statuses,
       )
       if not isinstance(raw_role, str) or not raw_role.strip():
@@ -646,7 +631,7 @@ class SubagentLifecycleMixin:
   ) -> bool:
     """Validates and commits an external `subagent_action` outcome onto `passport`."""
     stage = self.get_stage(stage_name)
-    if not stage or not _is_subagent_stage(stage):
+    if not stage or not is_subagent_stage(stage):
       raise EngineError(f"Stage '{stage_name}' is not a subagent_action stage.")
     action = stage.subagent_action
     assert action is not None
@@ -676,7 +661,7 @@ class SubagentLifecycleMixin:
       return False
 
     # Verify protected-path baseline first (never auto-repair tampered paths).
-    expected_protected = effective_stage_protected_paths(self.workflow, stage)
+    expected_protected = effective_stage_protected_paths(self.lightflow, stage)
     latest_stage_stamp = None
     for st in reversed(list(passport.stamps)):
       if st.stage_name == stage_name:
@@ -807,14 +792,11 @@ class SubagentLifecycleMixin:
     raw_outputs = payload_dict.get(STAGE_OUTPUTS_KEY)
     prev_stage_out = (
         raw_outputs.get(stage_name)
-        if self.workflow.secret_keys and isinstance(raw_outputs, dict)
+        if self.lightflow.secret_keys and isinstance(raw_outputs, dict)
         else None
     )
-    pre_payload = (
-        copy.deepcopy(payload_dict) if self.workflow.secret_keys else None
-    )
-    self.scrub_passport_stamps(passport, payload_dict)
-    self.apply_stage_result(
+    self._commit_stage_payload(
+        passport,
         payload_dict,
         stage_name,
         output,
@@ -822,9 +804,6 @@ class SubagentLifecycleMixin:
         warn_collisions=False,
         outputs_only=True,
     )
-    if pre_payload is not None:
-      self.scrub_lost_secrets(passport, pre_payload, payload_dict)
-    set_payload(passport.payload, payload_dict)
     details: list[str] = []
     if repairs_used > 0:
       details.append(f"repaired after {repairs_used} attempt(s)")
@@ -850,7 +829,7 @@ class SubagentLifecycleMixin:
     )
     preview = _format_subagent_output_preview(
         output,
-        self.workflow.secret_keys,
+        self.lightflow.secret_keys,
         payload_sources=sources,
         extra_secret_values=self._static_secret_values,
     )
@@ -870,66 +849,26 @@ class SubagentLifecycleMixin:
       cancel_event: Optional[threading.Event] = None,
   ) -> Any:
     """Runs `self._subagent_executor` with timeout, cancel, and SystemExit."""
-    _raise_if_cancelled(cancel_event)
     assert self._subagent_executor is not None
+    executor = self._subagent_executor
     timeout = request.timeout_seconds
-    has_timeout = bool(timeout and timeout > 0)
-    if not has_timeout:
-      try:
-        res = self._subagent_executor(request)
-      except SystemExit as exc:
-        raise EngineError(
-            f"Subagent executor called sys.exit({exc.code!r})."
-        ) from exc
-      except Exception:
-        if cancel_event is not None and cancel_event.is_set():
-          raise _RunCancelledError() from None
-        raise
-      _raise_if_cancelled(cancel_event)
-      return res
-
-    result_queue: queue.Queue[tuple[bool, Any]] = queue.Queue()
-
-    def _run_worker() -> None:
-      try:
-        assert self._subagent_executor is not None
-        res = self._subagent_executor(request)
-        result_queue.put((True, res))
-      except SystemExit as exc:
-        result_queue.put((
-            False,
-            EngineError(f"Subagent executor called sys.exit({exc.code!r})."),
-        ))
-      except BaseException as exc:  # pylint: disable=broad-exception-caught
-        result_queue.put((False, exc))
-
-    worker = threading.Thread(
-        target=_run_worker,
-        daemon=True,
-        name=f"lightflow-subagent-{stage_name}",
+    return _run_callable_with_timeout(
+        executor,
+        args=(request,),
+        timeout=timeout,
+        cancel_event=cancel_event,
+        thread_name=f"lightflow-subagent-{stage_name}",
+        timeout_message=(
+            f"Stage '{stage_name}' exceeded timeout_seconds={timeout}. ⚠️ Its"
+            " worker thread keeps running until the process exits; a rollback"
+            " is only attempted once it has finished."
+        ),
+        empty_message=(
+            f"Stage '{stage_name}' subagent executor finished without returning"
+            " a result."
+        ),
+        convert_system_exit=True,
     )
-    worker.start()
-    deadline = time.monotonic() + timeout
-    _join_or_cancel(worker, deadline, cancel_event)
-    if worker.is_alive():
-      err = StageTimeoutError(
-          f"Stage '{stage_name}' exceeded timeout_seconds={timeout}. ⚠️ Its"
-          " worker thread keeps running until the process exits; a rollback is"
-          " only attempted once it has finished."
-      )
-      err.worker = worker
-      raise err
-    try:
-      success, res = result_queue.get_nowait()
-    except queue.Empty as e:
-      raise EngineError(
-          f"Stage '{stage_name}' subagent executor finished without returning a"
-          " result."
-      ) from e
-    if not success:
-      raise res
-    _raise_if_cancelled(cancel_event)
-    return res
 
   def _run_subagent_worker(
       self,
@@ -949,17 +888,19 @@ class SubagentLifecycleMixin:
     assert stage.subagent_action is not None
     max_repairs = effective_subagent_max_repairs(stage.subagent_action)
     extra_secrets: set[str] = set(self._static_secret_values)
-    if self.workflow.secret_keys:
+    if self.lightflow.secret_keys:
       extra_secrets.update(
           v for v in secret_redaction_values if isinstance(v, str) and v
       )
       extra_secrets.update(
           payload_lib.extract_secret_values(
-              input_snapshot, self.workflow.secret_keys
+              input_snapshot, self.lightflow.secret_keys
           )
       )
     if initial_protected_baseline is not None:
-      expected_protected = effective_stage_protected_paths(self.workflow, stage)
+      expected_protected = effective_stage_protected_paths(
+          self.lightflow, stage
+      )
       missing_paths = [
           p for p in expected_protected if p not in initial_protected_baseline
       ]
@@ -995,7 +936,7 @@ class SubagentLifecycleMixin:
         )
 
     def _protected_failure_note() -> str:
-      clause, _ = self._verify_protected_baseline_error(
+      clause, _ = self.verify_protected_baseline_error(
           stage_name, protected_baseline, parenthesized=True
       )
       return clause or ""
@@ -1064,15 +1005,15 @@ class SubagentLifecycleMixin:
                 extra_secret_values=extra_secrets,
             )
         )
-      if self.workflow.secret_keys and isinstance(result, dict):
+      if self.lightflow.secret_keys and isinstance(result, dict):
         extra_secrets.update(
             payload_lib.extract_secret_values(
                 result,
-                self.workflow.secret_keys,
+                self.lightflow.secret_keys,
                 exempt_outputs_stage_names=False,
             )
         )
-      prot_msg, prot_err = self._verify_protected_baseline_error(
+      prot_msg, prot_err = self.verify_protected_baseline_error(
           stage_name, protected_baseline, stage_label="subagent stage"
       )
       if prot_msg:
@@ -1187,7 +1128,7 @@ class SubagentLifecycleMixin:
 
       preview = _format_subagent_output_preview(
           result,
-          self.workflow.secret_keys,
+          self.lightflow.secret_keys,
           payload_sources=(input_snapshot,),
           extra_secret_values=extra_secrets,
       )
@@ -1238,24 +1179,16 @@ class SubagentLifecycleMixin:
       if not is_subagent_repair_stamp(st):
         continue
       stage = self.get_stage(stage_name)
-      if stage is None or not _is_subagent_stage(stage):
+      if stage is None or not is_subagent_stage(stage):
         continue
-      expected_protected = effective_stage_protected_paths(self.workflow, stage)
+      expected_protected = effective_stage_protected_paths(
+          self.lightflow, stage
+      )
       if not expected_protected:
         continue
-      repair_base_err = ""
-      try:
-        persisted = self.validate_persisted_protected_baseline(
-            stage_name, passport, expected_protected
-        )
-      except EngineError as e:
-        repair_base_err = f"Protected path verification failed: {e}"
-      else:
-        prot_msg, _ = self._verify_protected_baseline_error(
-            stage_name, persisted, stage_label="subagent stage"
-        )
-        if prot_msg:
-          repair_base_err = prot_msg
+      repair_base_err = self._check_persisted_protected_baseline(
+          stage_name, passport, expected_protected
+      )
       if repair_base_err:
         failures.append((stage_name, stage, repair_base_err))
       else:
@@ -1298,25 +1231,15 @@ class SubagentLifecycleMixin:
         passport, stage_name
     )
     repair_max = effective_subagent_max_repairs(stage.subagent_action)
-    expected_protected = effective_stage_protected_paths(self.workflow, stage)
+    expected_protected = effective_stage_protected_paths(self.lightflow, stage)
     if (
         repair_attempt > 0
         and expected_protected
         and stage_name not in self._verified_repair_baselines
     ):
-      repair_base_err = ""
-      try:
-        persisted = self.validate_persisted_protected_baseline(
-            stage_name, passport, expected_protected
-        )
-      except EngineError as e:
-        repair_base_err = f"Protected path verification failed: {e}"
-      else:
-        prot_msg, _ = self._verify_protected_baseline_error(
-            stage_name, persisted, stage_label="subagent stage"
-        )
-        if prot_msg:
-          repair_base_err = prot_msg
+      repair_base_err = self._check_persisted_protected_baseline(
+          stage_name, passport, expected_protected
+      )
       if repair_base_err:
         self.record_subagent_failure(
             stage_name,
@@ -1387,7 +1310,7 @@ class SubagentLifecycleMixin:
     """Prepares an in-process `subagent_action` stage for worker execution."""
     assert stage.subagent_action is not None
     repair_max = effective_subagent_max_repairs(stage.subagent_action)
-    expected_protected = effective_stage_protected_paths(self.workflow, stage)
+    expected_protected = effective_stage_protected_paths(self.lightflow, stage)
     persisted_baseline: Optional[dict[str, str]] = None
     if expected_protected and (
         in_proc_repair_attempt > 0
@@ -1430,12 +1353,12 @@ class SubagentLifecycleMixin:
       )
       return _PrepKind.TERMINAL, None
     secret_redaction_values: tuple[str, ...] = ()
-    if self.workflow.secret_keys:
+    if self.lightflow.secret_keys:
       secret_redaction_values = tuple(
           sorted(
               set(
                   payload_lib.extract_secret_values(
-                      payload_dict, self.workflow.secret_keys
+                      payload_dict, self.lightflow.secret_keys
                   )
               )
           )
@@ -1489,7 +1412,9 @@ class SubagentLifecycleMixin:
       stage = self.get_stage(stage_name)
       if stage is None:
         continue
-      expected_protected = effective_stage_protected_paths(self.workflow, stage)
+      expected_protected = effective_stage_protected_paths(
+          self.lightflow, stage
+      )
       if not expected_protected:
         continue
       try:
@@ -1521,7 +1446,9 @@ class SubagentLifecycleMixin:
       stage = self.get_stage(stage_name)
       if stage is None:
         continue
-      expected_protected = effective_stage_protected_paths(self.workflow, stage)
+      expected_protected = effective_stage_protected_paths(
+          self.lightflow, stage
+      )
       if not expected_protected:
         continue
       cache_key = tuple(sorted({p.strip() for p in expected_protected}))

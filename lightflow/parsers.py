@@ -1151,7 +1151,34 @@ def _collect_json_schema_stdlib_errors(
         _collect_json_schema_stdlib_errors(item, items_schema, sub_path, errors)
 
 
-def _validate_json_schema_stdlib(
+def _raise_formatted_schema_errors(
+    formatted_items: list[str],
+    *,
+    total_count: int,
+    truncated: bool,
+    single_message: str,
+    cause: Optional[BaseException] = None,
+) -> None:
+  """Raises a formatted `ValueError` for one or more schema validation errors."""
+  if total_count == 1 and not truncated:
+    if cause is not None:
+      raise ValueError(single_message) from cause
+    raise ValueError(single_message)
+  formatted = [f"- {item}" for item in formatted_items]
+  if total_count > _MAX_DISPLAYED_SCHEMA_ERRORS or truncated:
+    extra = total_count - _MAX_DISPLAYED_SCHEMA_ERRORS
+    suffix = "+" if truncated else ""
+    formatted.append(f"- ... ({extra}{suffix} more error(s))")
+  count_label = f"{total_count}+" if truncated else str(total_count)
+  err_msg = f"{count_label} JSON schema validation errors:\n" + "\n".join(
+      formatted
+  )
+  if cause is not None:
+    raise ValueError(err_msg) from cause
+  raise ValueError(err_msg)
+
+
+def validate_json_schema_stdlib(
     instance: Any, schema_dict: dict[str, Any], path: str = ""
 ) -> None:
   """Stdlib fallback validator for JSON Schema when `jsonschema` is absent."""
@@ -1161,17 +1188,15 @@ def _validate_json_schema_stdlib(
     return
   truncated = len(raw_errors) > _MAX_COLLECTED_SCHEMA_ERRORS
   errors = raw_errors[:_MAX_COLLECTED_SCHEMA_ERRORS]
-  if len(errors) == 1 and not truncated:
-    raise ValueError(errors[0])
-  formatted = [f"- {msg}" for msg in errors[:_MAX_DISPLAYED_SCHEMA_ERRORS]]
-  if len(errors) > _MAX_DISPLAYED_SCHEMA_ERRORS or truncated:
-    extra = len(errors) - _MAX_DISPLAYED_SCHEMA_ERRORS
-    suffix = "+" if truncated else ""
-    formatted.append(f"- ... ({extra}{suffix} more error(s))")
-  count_label = f"{len(errors)}+" if truncated else str(len(errors))
-  raise ValueError(
-      f"{count_label} JSON schema validation errors:\n" + "\n".join(formatted)
+  _raise_formatted_schema_errors(
+      errors[:_MAX_DISPLAYED_SCHEMA_ERRORS],
+      total_count=len(errors),
+      truncated=truncated,
+      single_message=errors[0],
   )
+
+
+_validate_json_schema_stdlib = validate_json_schema_stdlib
 
 
 def _schema_error_sort_key(err: Any) -> tuple[Any, str]:
@@ -1182,19 +1207,24 @@ def _schema_error_sort_key(err: Any) -> tuple[Any, str]:
   return (path_key, err.message)
 
 
-def validate_json_schema(instance: Any, schema_dict: dict[str, Any]) -> None:
-  """Validates an instance against a JSON schema dictionary."""
+def iter_json_schema_errors(
+    instance: Any, schema_dict: dict[str, Any], max_errors: int
+) -> Optional[list[Any]]:
+  """Collects Draft7 errors or runs stdlib fallback when jsonschema is absent."""
   try:
     import jsonschema as _js  # pylint: disable=g-import-not-at-top
   except ImportError:
-    _validate_json_schema_stdlib(instance, schema_dict)
-    return
+    validate_json_schema_stdlib(instance, schema_dict)
+    return None
   _js.Draft7Validator.check_schema(schema_dict)
   validator = _js.Draft7Validator(schema_dict)
-  raw_errors = list(
-      itertools.islice(
-          validator.iter_errors(instance), _MAX_COLLECTED_SCHEMA_ERRORS + 1
-      )
+  return list(itertools.islice(validator.iter_errors(instance), max_errors))
+
+
+def validate_json_schema(instance: Any, schema_dict: dict[str, Any]) -> None:
+  """Validates an instance against a JSON schema dictionary."""
+  raw_errors = iter_json_schema_errors(
+      instance, schema_dict, _MAX_COLLECTED_SCHEMA_ERRORS + 1
   )
   if not raw_errors:
     return
@@ -1202,18 +1232,15 @@ def validate_json_schema(instance: Any, schema_dict: dict[str, Any]) -> None:
   errors = sorted(
       raw_errors[:_MAX_COLLECTED_SCHEMA_ERRORS], key=_schema_error_sort_key
   )
-  if len(errors) == 1 and not truncated:
-    raise ValueError(str(errors[0])) from errors[0]
-  formatted: list[str] = []
+  items: list[str] = []
   for err in errors[:_MAX_DISPLAYED_SCHEMA_ERRORS]:
     path = ".".join(str(p) for p in err.absolute_path)
     loc = f" at '{path}'" if path else ""
-    formatted.append(f"- {err.message}{loc}")
-  if len(errors) > _MAX_DISPLAYED_SCHEMA_ERRORS or truncated:
-    extra = len(errors) - _MAX_DISPLAYED_SCHEMA_ERRORS
-    suffix = "+" if truncated else ""
-    formatted.append(f"- ... ({extra}{suffix} more error(s))")
-  count_label = f"{len(errors)}+" if truncated else str(len(errors))
-  raise ValueError(
-      f"{count_label} JSON schema validation errors:\n" + "\n".join(formatted)
-  ) from errors[0]
+    items.append(f"{err.message}{loc}")
+  _raise_formatted_schema_errors(
+      items,
+      total_count=len(errors),
+      truncated=truncated,
+      single_message=str(errors[0]),
+      cause=errors[0],
+  )
