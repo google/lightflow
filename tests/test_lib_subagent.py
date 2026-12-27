@@ -55,6 +55,69 @@ act_step_1 = _cli_test_base.act_noop
 class SubagentCliTest(_cli_test_base.ParallelCliTestBase):
   """Tests for OSS subagent_action CLI dispatch, receipts, and repairs."""
 
+  def test_no_advance_saves_sibling_outputs_until_one_resume(self):
+    completed = []
+
+    def finish(payload):
+      outputs = payload["outputs"]
+      completed.append(outputs["left"]["v"] + outputs["right"]["v"])
+      return {}, "done"
+
+    self._patch_actions(finish=finish)
+    manifest = self._write_yaml_dag(
+        "work/batch.yaml",
+        "batch",
+        ("finish",),
+        """  - name: left
+    subagent_action:
+      prompt_template: "Left"
+      json_schema: '{"type":"object","required":["v"]}'
+  - name: right
+    subagent_action:
+      prompt_template: "Right"
+      json_schema: '{"type":"object","required":["v"]}'
+  - name: join
+    run_after: [left, right]
+    python_action:
+      action_id: finish""",
+    )
+    cli = lib.LightflowRunnerCLI()
+    with contextlib.redirect_stdout(io.StringIO()):
+      with self.assertRaises(lib.LightflowSubagentDispatchedError):
+        cli.start(lightflow=manifest, log_id="batch")
+      with mock.patch.object(sys, "stdin", io.StringIO('{"v": 3}')):
+        runner_mod._dispatch_argv(
+            runner_mod.CliWrapper(cli),
+            [
+                "resume",
+                "--log_id=batch",
+                "--stage=left",
+                "--payload=@-",
+                "--no-advance",
+            ],
+        )
+      self.assertEqual((cli.last_json_result or {})["state"], "DISPATCHED")
+      self.assertEqual(completed, [])
+      with self.assertRaisesRegex(ValueError, "--no-advance"):
+        cli.resume(log_id="batch", stage="left", payload={"v": 9}, advance=False)
+      with self.assertRaisesRegex(ValueError, "schema"):
+        cli.resume(log_id="batch", stage="right", payload={}, advance=False)
+      cli.resume(log_id="batch", stage="right", payload={"v": 4}, advance=False)
+      self.assertEqual((cli.last_json_result or {})["state"], "INCOMPLETE")
+      self.assertEqual(completed, [])
+      cli.resume(log_id="batch")
+      self.assertEqual(completed, [7])
+
+  def test_no_advance_requires_a_subagent_submission(self):
+    cli = lib.LightflowRunnerCLI()
+    for args in (
+        {"stage": "left"},
+        {"payload": {}},
+        {"stage": "left", "status": "FAILED"},
+    ):
+      with self.assertRaisesRegex(ValueError, "--no-advance"):
+        cli.resume(log_id="batch", advance=False, **args)
+
   def test_subagent_action_oss_handoff_manual_and_example_e2e(self):
     dispatch_root = os.path.join(self.temp_dir, "oss_dispatch")
     self._patch_actions(

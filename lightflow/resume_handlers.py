@@ -62,6 +62,7 @@ class _ResumeOptions:
   error: str
   comment: Optional[str]
   redispatch: bool = False
+  advance: bool = True
 
 
 @dataclasses.dataclass
@@ -128,11 +129,18 @@ def _parse_resume_options(
     status: Optional[str],
     error: Optional[str],
     redispatch: bool = False,
+    advance: bool = True,
     max_poll_wait_seconds: Optional[int | str],
     max_concurrency: Optional[int | str],
 ) -> _ResumeOptions:
   """Parses and validates `resume` flags before acquiring the run lock."""
   payload_explicit = (payload_file is not None) or (payload is not None)
+  if not isinstance(advance, bool):
+    raise ValueError("Invalid '--advance' value: expected true or false.")
+  if not advance and (not stage or not payload_explicit):
+    raise ValueError(
+        "'--no-advance' requires '--stage=<subagent>' and a manual payload."
+    )
   effective_payload = state_lib.resolve_payload_input(
       "{}" if payload is None else payload, payload_file
   )
@@ -232,6 +240,7 @@ def _parse_resume_options(
       error=norm_error,
       comment=comment,
       redispatch=redispatch,
+      advance=advance,
   )
 
 
@@ -561,6 +570,7 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
       status: Optional[str] = None,
       error: Optional[str] = None,
       redispatch: bool = False,
+      advance: bool = True,
       payload_file: Optional[str] = None,
       state_dir: Optional[str] = None,
       workflow: Optional[str] = None,
@@ -601,6 +611,9 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
         manually. Requires `--stage`.
       error: Optional error detail recorded when `--status=FAILED` is passed for
         a `subagent_action` stage.
+      advance: Use `--no-advance` to save one dispatched subagent's manual
+        output without ingesting sibling receipts or running more stages.
+        Submit each output separately, then resume once without `--stage`.
       redispatch: Ingest ready receipts (preserving sibling `COMPLETED`
         receipts) and re-dispatch a failed `subagent_action` stage in one step.
         Requires `--stage=<subagent>`.
@@ -640,6 +653,7 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
         status=status,
         error=error,
         redispatch=redispatch,
+        advance=advance,
         max_poll_wait_seconds=max_poll_wait_seconds,
         max_concurrency=max_concurrency,
     )
@@ -731,6 +745,10 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
               )
           )
       )
+      if not opts.advance and not (is_subagent_target and stage_is_dispatched):
+        raise ValueError(
+            "'--no-advance' applies only to a dispatched subagent stage."
+        )
       stage_is_failed_subagent = (
           is_subagent_target
           and stage is not None
@@ -1373,6 +1391,17 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
     ctx.pm.save_passport(ctx.passport)
     for title, msg in manual_notifs:
       engine.send_notification(title, msg)
+    if not ctx.opts.advance:
+      current = state_lib.run_state(ordered_stages, ctx.passport.stamps)
+      self._record_passport_json_result(
+          runner, ordered_stages, ctx.passport, ctx.pm, state=current
+      )
+      if not committed:
+        raise state_lib.LightflowRunFailedError(
+            f"Could not commit output for '{stage}'. Check the run status."
+        )
+      print(f"Saved output for '{stage}'. Run state: {current}.")
+      return
     self._ingest_subagent_dispatches(
         runner, ordered_stages, ctx.passport, ctx.pm
     )
