@@ -2268,6 +2268,12 @@ class _DryRunContext:
       )
     if self.seed_keys:
       seed = json.dumps({k: "<value>" for k in self.seed_keys})
+      if engine.cel_lite.is_windows_shell():
+        payload_flag = (
+            f"--payload=@payload.json (keys: {', '.join(self.seed_keys)})"
+        )
+      else:
+        payload_flag = f"--payload='{seed}'"
       needing: set[str] = set()
       for stages in self.seed_keys.values():
         needing.update(stages)
@@ -2275,12 +2281,12 @@ class _DryRunContext:
       if self.outputs_only:
         print(
             "💡 Seed these top-level --payload keys to trace the deferred"
-            f" branches: --payload='{seed}'  (needed by: {needed_by})"
+            f" branches: {payload_flag}  (needed by: {needed_by})"
         )
       else:
         print(
             "💡 Seed these keys to trace the deferred branches (skip any that"
-            f" an upstream stage sets at runtime): --payload='{seed}'  (needed"
+            f" an upstream stage sets at runtime): {payload_flag}  (needed"
             f" by: {needed_by})"
         )
     if self.deferred_stages and self.not_simulated_pairs:
@@ -2623,28 +2629,6 @@ def run_dry_run(
   current_payload = engine.normalize_struct_numbers(dict(initial_payload))
   initial_base = copy.deepcopy(current_payload)
 
-  secret_scan_wf = workflow_proto
-  if workflow_proto.secret_keys and any(
-      st.HasField("repeat_until") and st.repeat_until
-      for st in workflow_proto.stages
-  ):
-    try:
-      secret_scan_wf, _ = engine.expand_loops(workflow_proto)
-    except engine.EngineError:
-      secret_scan_wf = workflow_proto
-  static_secret_values = engine.collect_static_secret_values(
-      secret_scan_wf.stages, workflow_proto.secret_keys
-  )
-
-  print(f"=== DRY RUN: {workflow_proto.name} ===")
-  shown = engine.redact_payload(
-      current_payload,
-      workflow_proto.secret_keys,
-      extra_secret_values=static_secret_values,
-  )
-  print(f"Initial Payload: {json.dumps(shown, default=str)}\n")
-  current_payload.setdefault("operator", state.current_operator())
-
   preview_log_id = str(log_id).strip() if log_id else "<log_id>"
   runner = engine.LightflowEngine(
       workflow_proto,
@@ -2669,9 +2653,23 @@ def run_dry_run(
   raw_static = getattr(runner, "static_secret_values", None)
   if isinstance(raw_static, (list, tuple)):
     static_secret_values = list(raw_static)
+  else:
+    static_secret_values = engine.collect_static_secret_values(
+        active_workflow.stages, workflow_proto.secret_keys
+    )
+
   manifest_mc = engine.effective_max_concurrency(active_workflow)
   mc = engine.effective_max_concurrency(active_workflow, parsed_mc)
   outputs_only = manifest_mc > 1
+
+  print(f"=== DRY RUN: {workflow_proto.name} ===")
+  shown = engine.redact_payload(
+      current_payload,
+      workflow_proto.secret_keys,
+      extra_secret_values=static_secret_values,
+  )
+  print(f"Initial Payload: {json.dumps(shown, default=str)}\n")
+  current_payload.setdefault("operator", state.current_operator())
 
   if outputs_only:
     override_note = (

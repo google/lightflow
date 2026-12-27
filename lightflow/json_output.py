@@ -22,7 +22,6 @@ import json
 import math
 import os
 import re
-import shlex
 import sys
 from typing import Any, Optional
 
@@ -81,7 +80,10 @@ def resume_cmd_with_state_dir(cmd: str, cli_state_dir: Optional[str]) -> str:
       or engine.subagent_dispatch.has_state_dir_flag(cmd)
   ):
     return cmd
-  return f"{cmd} --state_dir={shlex.quote(cli_state_dir)}"
+  return (
+      f"{cmd}"
+      f" {engine.payload_lib.format_cli_flag('--state_dir', cli_state_dir)}"
+  )
 
 
 def extract_json_flag(argv: Sequence[str]) -> tuple[list[str], bool]:

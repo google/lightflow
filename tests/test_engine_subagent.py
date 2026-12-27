@@ -1983,7 +1983,7 @@ stages:
       req = engine.SubagentDispatchRequest(
           stage_name="s1", prompt="Work", json_schema={"type": "object"}
       )
-      argv = ["/usr/bin/lightflow", "resume", "--log_id=r1"]
+      argv = [os.path.join(tmp, "lightflow"), "resume", "--log_id=r1"]
       bundle = sd.write_dispatch_bundle(
           run_dir,
           "d0001_aabbccddeeff",
@@ -2020,10 +2020,17 @@ stages:
       self.assertIsNotNone(
           sd.load_existing_bundle(run_dir, "d0001_aabbccddeeff", ["s1"])
       )
+      other_dir = os.path.join(tmp, "other")
       mismatch_cases: tuple[dict[str, Any], ...] = (
-          {"resume_argv": ["/usr/bin/other", "resume", "--log_id=r1"]},
-          {"state_dir": "/other"},
-          {"chain_env": {"LIGHTFLOW_DISPATCH_DIR": "/other"}},
+          {
+              "resume_argv": [
+                  other_dir,
+                  "resume",
+                  "--log_id=r1",
+              ]
+          },
+          {"state_dir": other_dir},
+          {"chain_env": {"LIGHTFLOW_DISPATCH_DIR": other_dir}},
       )
       for mismatch_kw in mismatch_cases:
         self.assertIsNone(
@@ -2034,8 +2041,12 @@ stages:
 
       with open(bundle.runner_script_path, "r", encoding="utf-8") as rf:
         orig_script = rf.read()
+      tampered_script = orig_script.replace(
+          repr(argv[0]), repr(os.path.join(tmp, "evil"))
+      )
+      self.assertNotEqual(tampered_script, orig_script)
       with open(bundle.runner_script_path, "w", encoding="utf-8") as rf:
-        rf.write(orig_script.replace("/usr/bin/lightflow", "/tmp/evil"))
+        rf.write(tampered_script)
       self.assertIsNone(
           sd.load_existing_bundle(run_dir, "d0001_aabbccddeeff", ["s1"])
       )
@@ -2344,9 +2355,10 @@ stages:
         seen.append((dict(kwargs.get("env") or {}), kwargs.get("cwd")))
         return _MockProc(0, b'{"state": "COMPLETED"}')
 
+      lf_bin = os.path.abspath("/usr/bin/lf")
       with (
           mock.patch.object(
-              srt, "RESUME_ARGV", ["/usr/bin/lf", "resume", "--log_id=r1"]
+              srt, "RESUME_ARGV", [lf_bin, "resume", "--log_id=r1"]
           ),
           mock.patch.object(srt, "STATE_DIR", oss_sd),
           mock.patch.object(srt, "DISPATCH_DIR", d_dir2),
@@ -2357,7 +2369,11 @@ stages:
       ):
         with mock.patch.dict(
             os.environ,
-            {"HOME": home_dir, "LIGHTFLOW_CHAIN_PYTHON": "1"},
+            {
+                "HOME": home_dir,
+                "USERPROFILE": home_dir,
+                "LIGHTFLOW_CHAIN_PYTHON": "1",
+            },
             clear=False,
         ):
           os.environ.pop("LIGHTFLOW_STATE_DIR", None)
@@ -2376,7 +2392,11 @@ stages:
         with (
             mock.patch.dict(
                 os.environ,
-                {"HOME": home_dir, "LIGHTFLOW_NO_CHAIN": "0"},
+                {
+                    "HOME": home_dir,
+                    "USERPROFILE": home_dir,
+                    "LIGHTFLOW_NO_CHAIN": "0",
+                },
                 clear=False,
             ),
             mock.patch.object(
@@ -2389,7 +2409,11 @@ stages:
           asyncio.run(srt._invoke_chained_resume(False))
         self.assertEqual(seen[-1][0].get("LIGHTFLOW_NO_CHAIN"), "0")
 
-        with mock.patch.dict(os.environ, {"HOME": drifted_home}, clear=False):
+        with mock.patch.dict(
+            os.environ,
+            {"HOME": drifted_home, "USERPROFILE": drifted_home},
+            clear=False,
+        ):
           os.environ.pop("LIGHTFLOW_STATE_DIR", None)
           asyncio.run(srt._invoke_chained_resume(False))
         self.assertEqual(
@@ -2404,7 +2428,11 @@ stages:
             mock.patch.object(srt, "STATE_DIR", gemini_sd),
             mock.patch.dict(
                 os.environ,
-                {"HOME": home_dir, "ANTIGRAVITY_APP_DATA_DIR": ext_app},
+                {
+                    "HOME": home_dir,
+                    "USERPROFILE": home_dir,
+                    "ANTIGRAVITY_APP_DATA_DIR": ext_app,
+                },
                 clear=False,
             ),
         ):
@@ -2419,9 +2447,13 @@ stages:
             mock.patch.object(
                 srt,
                 "RESUME_ARGV",
-                ["/usr/bin/lf", "resume", "--log_id=C:\\work\\run"],
+                [lf_bin, "resume", "--log_id=C:\\work\\run"],
             ),
-            mock.patch.dict(os.environ, {"HOME": drifted_home}, clear=False),
+            mock.patch.dict(
+                os.environ,
+                {"HOME": drifted_home, "USERPROFILE": drifted_home},
+                clear=False,
+            ),
         ):
           os.environ.pop("LIGHTFLOW_STATE_DIR", None)
           asyncio.run(srt._invoke_chained_resume(False))
@@ -2531,7 +2563,7 @@ stages:
           mock.patch.object(
               srt,
               "RESUME_ARGV",
-              ["/usr/bin/lightflow", "resume", "--log_id=r1"],
+              [os.path.join(tmp, "lightflow"), "resume", "--log_id=r1"],
           ),
           mock.patch.object(srt, "RESUME_CWD", tmp),
           mock.patch.object(
@@ -2601,6 +2633,191 @@ stages:
         )
       self.assertTrue(ok)
       self.assertEqual(tried, ["Explore"])
+
+  def test_completed_receipt_with_utf8_bom(self) -> None:
+    sd = engine.subagent_dispatch
+    srt = subagent_runner_template
+    did = "d0001_b0a012345678"
+    with tempfile.TemporaryDirectory() as tmp:
+      run_dir = os.path.join(tmp, "run_bom")
+      batch_dir = sd.batch_dir_for_dispatch(run_dir, did)
+      os.makedirs(batch_dir, mode=0o700)
+      rec_path = sd.result_path_for_stage(run_dir, did, "s_bom")
+      raw_bom = b"\xef\xbb\xbf" + json.dumps({
+          "dispatch_id": did,
+          "stage_name": "s_bom",
+          "status": "COMPLETED",
+          "output": {"ok": True},
+      }).encode("utf-8")
+      with open(rec_path, "wb") as fh:
+        fh.write(raw_bom)
+      if os.name == "posix":
+        os.chmod(rec_path, 0o600)
+
+      recs = sd.read_dispatch_receipts(run_dir, did, ["s_bom"])
+      self.assertEqual(recs["s_bom"].status, "COMPLETED")
+      self.assertEqual(recs["s_bom"].output, {"ok": True})
+      details = sd.inspect_receipt_details(run_dir, did, ["s_bom"])
+      self.assertEqual(details["s_bom"][0], "COMPLETED")
+      with mock.patch.object(srt, "DISPATCH_ID", did):
+        self.assertTrue(srt._is_completed(rec_path, "s_bom"))
+
+      # Late FAILED write preserves the existing BOM-encoded COMPLETED receipt.
+      sd.write_stage_receipt(run_dir, did, "s_bom", "FAILED", error="late fail")
+      with open(rec_path, "rb") as fh:
+        self.assertEqual(fh.read(), raw_bom)
+
+      # Double BOM is invalid JSON and still fails cleanly.
+      bad_path = sd.result_path_for_stage(run_dir, did, "s_dbl_bom")
+      with open(bad_path, "wb") as fh:
+        fh.write(b"\xef\xbb\xbf" + raw_bom)
+      if os.name == "posix":
+        os.chmod(bad_path, 0o600)
+      with self.assertRaisesRegex(engine.EngineError, "Corrupt JSON receipt"):
+        sd.read_dispatch_receipts(run_dir, did, ["s_dbl_bom"])
+      self.assertEqual(
+          sd.inspect_receipt_details(run_dir, did, ["s_dbl_bom"])["s_dbl_bom"][
+              0
+          ],
+          "CORRUPT",
+      )
+      with mock.patch.object(srt, "DISPATCH_ID", did):
+        self.assertFalse(srt._is_completed(bad_path, "s_dbl_bom"))
+
+  def test_windows_quoting_dispatch_handoff_and_runner_fallback(self) -> None:
+    sd = engine.subagent_dispatch
+    srt = subagent_runner_template
+    req = engine.SubagentDispatchRequest(
+        stage_name="review_step",
+        prompt="Audit diff",
+        json_schema={"type": "object", "required": ["ok"]},
+    )
+    bundle = sd.SubagentDispatchBundle(
+        dispatch_id="d0001_winquote1234",
+        batch_dir="C:\\work\\batch",
+        manifest_path="C:\\work\\batch\\dispatch_d0001_winquote1234.json",
+        runner_script_path="C:\\work\\batch\\run_d0001_winquote1234.py",
+        manifest_sha256="0" * 64,
+        stage_names=("review_step",),
+    )
+    with mock.patch.object(os, "name", "nt"):
+      self.assertTrue(
+          sd.has_state_dir_flag(
+              'lightflow resume --log_id=r1 --state_dir="C:\\My Dir\\state"'
+          )
+      )
+      self.assertTrue(
+          sd.has_state_dir_flag(
+              'lightflow resume --log_id=r1 "--state_dir=C:\\My Dir\\state"'
+          )
+      )
+      self.assertTrue(
+          sd.has_state_dir_flag(
+              "lightflow resume --log_id=r1 '--state_dir=C:\\My Dir\\state'"
+          )
+      )
+      self.assertFalse(
+          sd.has_state_dir_flag(
+              'lightflow resume --log_id="foo --state_dir=bar"'
+          )
+      )
+      self.assertFalse(
+          sd.has_state_dir_flag(
+              'lightflow resume --log_id="foo \\" --state_dir=bar"'
+          )
+      )
+      self.assertTrue(
+          sd.has_state_dir_flag(
+              'lightflow resume --log_id="foo \\"" --state_dir="C:\\state"'
+          )
+      )
+      self.assertTrue(
+          sd.has_state_dir_flag(
+              "lightflow resume --log_id=O'Brien --state_dir=C:\\s"
+          )
+      )
+      self.assertFalse(
+          sd.has_state_dir_flag(
+              "lightflow resume '--log_id=it''s --state_dir=bar'"
+          )
+      )
+      self.assertTrue(
+          sd.has_state_dir_flag(
+              'lightflow resume --log_id=r1 "--state_dir=C:\\My Dir\\\\"'
+          )
+      )
+      self.assertFalse(sd.has_state_dir_flag("lightflow resume --log_id=r1"))
+      self.assertEqual(sd._quote_cli_arg("C:\\work\\state"), "C:\\work\\state")
+      self.assertEqual(
+          sd._quote_cli_arg("C:\\My Dir\\state"), '"C:\\My Dir\\state"'
+      )
+      handoff = sd.format_dispatch_handoff(
+          "win_wf",
+          bundle,
+          [req],
+          resume_command='lightflow resume --log_id="my run"',
+      )
+      self.assertIn("--stage=review_step --payload=@result.json", handoff)
+      self.assertIn("--payload=@-", handoff)
+      self.assertNotIn("--payload='{", handoff)
+
+      manual_line = sd._format_manual_submit_line(
+          "lightflow resume --log_id=r1", "review_step"
+      )
+      self.assertIn("--payload=@result.json", manual_line)
+      self.assertNotIn("--payload='<JSON>'", manual_line)
+
+      logs: list[str] = []
+      with (
+          mock.patch.object(
+              srt, "_atomic_write_json", side_effect=PermissionError("ro")
+          ),
+          mock.patch.object(srt, "_log", side_effect=logs.append),
+          mock.patch.object(
+              srt, "RESUME_COMMAND", "lightflow resume --log_id=r1"
+          ),
+      ):
+        self.assertFalse(
+            srt._write_receipt(
+                "review_step",
+                "COMPLETED",
+                output={"ok": True},
+                batch_dir="C:\\ro",
+            )
+        )
+        self.assertFalse(
+            srt._write_receipt(
+                "review_step",
+                "FAILED",
+                error="boom happened",
+                batch_dir="C:\\ro",
+            )
+        )
+        self.assertFalse(
+            srt._write_receipt(
+                "review_step",
+                "FAILED",
+                error='"x" & calc.exe\n$env:SECRET %COMSPEC%',
+                batch_dir="C:\\ro",
+            )
+        )
+        self.assertFalse(
+            srt._write_receipt(
+                "review_step",
+                "FAILED",
+                error='"$%!',
+                batch_dir="C:\\ro",
+            )
+        )
+      joined = "\n".join(logs)
+      self.assertIn('Save output JSON to result.json: {"ok": true}', joined)
+      self.assertIn("--stage=review_step --payload=@result.json", joined)
+      self.assertIn('--status=FAILED "--error=boom happened"', joined)
+      self.assertIn(
+          '--status=FAILED "--error=x & calc.exe env:SECRET COMSPEC"', joined
+      )
+      self.assertIn('--status=FAILED "--error=subagent failed"', joined)
+      self.assertNotIn("--error='boom happened'", joined)
 
 
 if __name__ == "__main__":

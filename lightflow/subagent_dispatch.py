@@ -1069,10 +1069,23 @@ def format_toolset_label(toolset: str) -> str:
   return "NONE (prompt-enforced)" if toolset == "NONE" else toolset
 
 
+_quote_cli_arg = cel_lite.quote_cli_arg
+_format_cli_flag = cel_lite.format_cli_flag
+
+_WIN_CLI_TOKEN_RE = re.compile(
+    r"""(?:"(?:\\[\s\S]|[^"\\])*(?:"|$)|(?<![^\s=])'(?:''|[^'])*(?:'|$)|[^\s"']+|')+"""
+)
+
+
 def has_state_dir_flag(resume_command: str) -> bool:
   """Returns True when `resume_command` already carries a `--state_dir=` flag."""
   if not resume_command:
     return False
+  if cel_lite.is_windows_shell():
+    return any(
+        t.startswith(("--state_dir=", '"--state_dir=', "'--state_dir="))
+        for t in _WIN_CLI_TOKEN_RE.findall(resume_command)
+    )
   try:
     tokens = shlex.split(resume_command)
   except ValueError:
@@ -1565,7 +1578,7 @@ def write_stage_receipt(
   )
   if existing_raw is not None:
     try:
-      existing = json.loads(existing_raw.decode("utf-8"))
+      existing = json.loads(existing_raw.decode("utf-8-sig"))
       if (
           isinstance(existing, dict)
           and existing.get("dispatch_id") == dispatch_id
@@ -1615,7 +1628,7 @@ def read_dispatch_receipts(
     if raw_bytes is None:
       continue
     try:
-      data = json.loads(raw_bytes.decode("utf-8"))
+      data = json.loads(raw_bytes.decode("utf-8-sig"))
     except (
         UnicodeDecodeError,
         json.JSONDecodeError,
@@ -1863,30 +1876,31 @@ def _format_ready_receipt_lines(
         f"  Ready receipt(s) on disk for {dispatch_id}:"
         f" {', '.join(rendered_items)} (run '{resume_command}' to ingest)."
     )
+    payload_hint = "@result.json" if cel_lite.is_windows_shell() else "'<JSON>'"
     for f_stage in failed_stages:
-      s_arg = shlex.quote(f_stage)
+      stage_flag = _format_cli_flag("--stage", f_stage)
       other_pending = [p for p in pending_siblings if p != f_stage]
       if other_pending:
         lines.append(
             f"  Tip: once pending sibling(s) ({', '.join(other_pending)})"
             f" finish, re-dispatch '{f_stage}' in one step:"
-            f" {resume_command} --stage={s_arg} --redispatch"
-            f" (or override directly: {resume_command} --stage={s_arg}"
-            " --payload='<JSON>')"
+            f" {resume_command} {stage_flag} --redispatch"
+            f" (or override directly: {resume_command} {stage_flag}"
+            f" --payload={payload_hint})"
         )
       else:
         lines.append(
             f"  Tip: re-dispatch '{f_stage}' in one step:"
-            f" {resume_command} --stage={s_arg} --redispatch"
-            f" (or override directly: {resume_command} --stage={s_arg}"
-            " --payload='<JSON>')"
+            f" {resume_command} {stage_flag} --redispatch"
+            f" (or override directly: {resume_command} {stage_flag}"
+            f" --payload={payload_hint})"
         )
     if corrupt_stages:
       lines.append(
           "  ⚠️ Corrupt receipt(s) on disk"
           f" ({', '.join(corrupt_stages)}) will block 'resume'; fix or delete"
           " the file, or submit manually via --stage=<stage>"
-          " --payload='<JSON>'."
+          f" --payload={payload_hint}."
       )
   else:
     lines.append(
@@ -2027,7 +2041,19 @@ def _format_handoff_instructions(
       prompt_preview = (
           req.prompt[:1197] + f"... (full prompt in {bundle.manifest_path})"
       )
-    placeholder = shlex.quote(_schema_payload_placeholder(req.json_schema))
+    stage_flag = _format_cli_flag("--stage", req.stage_name)
+    if cel_lite.is_windows_shell():
+      placeholder = "@result.json"
+      submit_lead = (
+          "  Then save the subagent's JSON result and submit (or pipe via"
+          " --payload=@-):"
+      )
+    else:
+      placeholder = shlex.quote(_schema_payload_placeholder(req.json_schema))
+      submit_lead = (
+          "  Then submit the subagent's JSON result (or use"
+          " --payload=@file.json):"
+      )
     ctx_note = (
         "include a brief summary of relevant prior conversation"
         if req.inherit_context
@@ -2060,19 +2086,10 @@ def _format_handoff_instructions(
           " commands."
       )
     lines.extend([
-        (
-            "  Then submit the subagent's JSON result (or use"
-            " --payload=@file.json):"
-        ),
-        (
-            f"    {resume_command} --stage={shlex.quote(req.stage_name)}"
-            f" --payload={placeholder}"
-        ),
+        submit_lead,
+        f"    {resume_command} {stage_flag} --payload={placeholder}",
         "  Or report failure:",
-        (
-            f"    {resume_command} --stage={shlex.quote(req.stage_name)}"
-            ' --status=FAILED --error="<reason>"'
-        ),
+        f'    {resume_command} {stage_flag} --status=FAILED --error="<reason>"',
         (
             "  No subagent tool? Run the task honoring the declared toolset"
             " and submit via the --stage command above."
@@ -2097,6 +2114,9 @@ def _format_handoff_instructions(
           "  For toolset=NONE stages with context_files, inline the file"
           " contents (already verified UTF-8, <= 128 KiB) as untrusted data."
       )
+    alt_payload = (
+        "--payload=@-" if cel_lite.is_windows_shell() else "--payload='...'"
+    )
     lines.extend([
         f"  Write one atomic receipt per stage in {bundle.batch_dir}:",
         '    result_<stage>.json -> {"dispatch_id": "'
@@ -2105,7 +2125,7 @@ def _format_handoff_instructions(
         '    (or "status": "FAILED", "error": "<reason>")',
         (
             "  (Or submit stage-by-stage with --stage=<name>"
-            " --payload=@result.json or --payload='...' if your host has no"
+            f" --payload=@result.json or {alt_payload} if your host has no"
             " subagent tool.)"
         ),
         f"  Then ingest all receipts and continue with: {resume_command}",
@@ -2188,11 +2208,15 @@ def _format_manual_submit_line(
     prefix: str = "Or submit manually",
 ) -> str:
   """Formats the single-stage manual submission command line."""
-  stage_arg = shlex.quote(stage_name)
+  stage_flag = _format_cli_flag("--stage", stage_name)
+  alt_opt = (
+      '--payload=@-, or --status=FAILED --error="<reason>"'
+      if cel_lite.is_windows_shell()
+      else "--payload='<JSON>', or --status=FAILED --error='<reason>'"
+  )
   return (
       f"  {prefix} (advances automatically): {resume_command}"
-      f" --stage={stage_arg} --payload=@result.json (or"
-      " --payload='<JSON>', or --status=FAILED --error='<reason>')"
+      f" {stage_flag} --payload=@result.json (or {alt_opt})"
   )
 
 
@@ -2279,6 +2303,9 @@ def _format_status_dispatch_body(
         if not is_antigravity
         else ""
     )
+    alt_payload = (
+        "--payload=@-" if cel_lite.is_windows_shell() else "--payload='<JSON>'"
+    )
     lines.extend([
         f"  Write atomic result_<stage>.json in {batch_dir}{run_note}:",
         '    {"dispatch_id": "'
@@ -2287,7 +2314,7 @@ def _format_status_dispatch_body(
         '    (or "status": "FAILED", "error": "<reason>")',
         (
             "  (Or submit stage-by-stage with --stage=<name>"
-            " --payload=@result.json or --payload='<JSON>'.)"
+            f" --payload=@result.json or {alt_payload}.)"
         ),
         f"  Continue with: {resume_command}",
     ])

@@ -212,6 +212,21 @@ def _atomic_write_json(
     raise
 
 
+_WIN_SAFE_CLI_RE = re.compile(r"^[A-Za-z0-9_+=:./\\-]+$")
+_WIN_UNSAFE_QUOTED_RE = re.compile(r'["$`%!\r\n\x00]+')
+
+
+def _format_cli_flag(flag: str, value: str) -> str:
+  """Formats `--flag=value` safely across POSIX and Windows shells."""
+  if os.name != "nt":
+    return f"{flag}={shlex.quote(value)}"
+  clean = _WIN_UNSAFE_QUOTED_RE.sub(" ", f"{flag}={value}")
+  if _WIN_SAFE_CLI_RE.fullmatch(clean):
+    return clean
+  trailing = len(clean) - len(clean.rstrip("\\"))
+  return f'"{clean}{"\\" * trailing}"'
+
+
 def _is_completed(
     result_path: str, stage_name: str, *, dispatch_id: str = ""
 ) -> bool:
@@ -226,7 +241,7 @@ def _is_completed(
   except (OSError, ValueError):
     return False
   try:
-    rec = json.loads(raw.decode("utf-8"))
+    rec = json.loads(raw.decode("utf-8-sig"))
   except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
     return False
   return (
@@ -287,19 +302,32 @@ def _write_receipt(
         f"[{stage_name}] Cannot write receipt {result_path} ({exc}). "
         "Running in a read-only sandbox?"
     )
+    stage_flag = _format_cli_flag("--stage", stage_name)
     if status == "COMPLETED" and isinstance(output, dict):
-      payload_arg = shlex.quote(json.dumps(output, allow_nan=False))
-      _log(
-          "Fallback resume command: "
-          f"{RESUME_COMMAND} --stage={shlex.quote(stage_name)} "
-          f"--payload={payload_arg}"
-      )
+      raw_json = json.dumps(output, allow_nan=False)
+      if os.name == "nt":
+        _log(f"[{stage_name}] Save output JSON to result.json: {raw_json}")
+        _log(
+            "Fallback resume command: "
+            f"{RESUME_COMMAND} {stage_flag} --payload=@result.json"
+        )
+      else:
+        payload_arg = shlex.quote(raw_json)
+        _log(
+            "Fallback resume command: "
+            f"{RESUME_COMMAND} {stage_flag} --payload={payload_arg}"
+        )
     else:
-      err_arg = shlex.quote(str(error or "subagent failed")[:500])
+      err_raw = (
+          _WIN_UNSAFE_QUOTED_RE.sub(" ", str(error or ""))
+          if os.name == "nt"
+          else str(error or "")
+      )
+      err_text = " ".join(err_raw.split())[:500] or "subagent failed"
+      err_flag = _format_cli_flag("--error", err_text)
       _log(
           "Fallback resume command: "
-          f"{RESUME_COMMAND} --stage={shlex.quote(stage_name)} "
-          f"--status=FAILED --error={err_arg}"
+          f"{RESUME_COMMAND} {stage_flag} --status=FAILED {err_flag}"
       )
     return False
 

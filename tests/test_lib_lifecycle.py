@@ -317,10 +317,14 @@ stages:
         " · 0 operator gate(s) · 1 deferred to runtime · 0 skipped",
         out,
     )
+    if os.name == "nt":
+      expected_env_seed = "--payload=@payload.json (keys: environment)"
+    else:
+      expected_env_seed = '--payload=\'{"environment": "<value>"}\''
     self.assertIn(
         "💡 Seed these keys to trace the deferred branches (skip any that an"
-        ' upstream stage sets at runtime): --payload=\'{"environment":'
-        ' "<value>"}\'  (needed by: prod_only)',
+        f" upstream stage sets at runtime): {expected_env_seed}  (needed by:"
+        " prod_only)",
         out,
     )
     seeded = io.StringIO()
@@ -819,7 +823,11 @@ stages:
         "[DEFERRED TO RUNTIME (awaits outputs of: scan; --payload keys: seed)]",
         out,
     )
-    self.assertIn('--payload=\'{"seed": "<value>"}\'', out)
+    if os.name == "nt":
+      expected_seed_hint = "--payload=@payload.json (keys: seed)"
+    else:
+      expected_seed_hint = '--payload=\'{"seed": "<value>"}\''
+    self.assertIn(expected_seed_hint, out)
     self.assertIn("💡 Not simulated: scan (action 'nosim')", out)
 
   def test_dry_run_does_not_claim_missing_dry_run_param_when_upstream_unsimulated(
@@ -882,11 +890,16 @@ stages:
     self.assertIn(
         "💡 Stage(s) failed on top-level payload key(s) release_label", out
     )
-    self.assertIn(
-        'lightflow resume --log_id=unseeded --payload=\'{"release_label":'
-        ' "<value>"}\'',
-        out,
-    )
+    if os.name == "nt":
+      expected_seed = (
+          "lightflow resume --log_id=unseeded --payload=@payload.json"
+      )
+    else:
+      expected_seed = (
+          'lightflow resume --log_id=unseeded --payload=\'{"release_label":'
+          ' "<value>"}\''
+      )
+    self.assertIn(expected_seed, out)
     # Following the suggestion renders the gate.
     with (
         contextlib.redirect_stdout(io.StringIO()),
@@ -1336,9 +1349,12 @@ stages:
       with self.assertRaises(engine.OperatorActionSuspended) as ctx:
         lib.LightflowRunnerCLI().start(lightflow=manifest, log_id="r1")
     cmd = "lightflow resume --log_id=r1 --stage=gate --resolution=APPROVE"
-    self.assertIn(
-        cmd + ' --payload=\'{"ticket": "<string>"}\'', str(ctx.exception)
+    expected_payload = (
+        " --payload=@payload.json"
+        if os.name == "nt"
+        else ' --payload=\'{"ticket": "<string>"}\''
     )
+    self.assertIn(cmd + expected_payload, str(ctx.exception))
     self.assertNotIn("--lightflow", str(ctx.exception).split("Resume with:")[1])
     # `status` from any cwd reprints the same command.
     sbuf = io.StringIO()
@@ -2028,13 +2044,16 @@ stages:
             resolution="REJECT",
             comment="wait",
         )
-    self.assertIn('--payload=\'{"ticket": "<string>"}\'', rej_buf.getvalue())
+    expected_payload = (
+        "--payload=@payload.json"
+        if os.name == "nt"
+        else '--payload=\'{"ticket": "<string>"}\''
+    )
+    self.assertIn(expected_payload, rej_buf.getvalue())
     with self.assertRaises(lib.LightflowRunFailedError) as status_cm:
       with contextlib.redirect_stdout(io.StringIO()):
         cli.status(log_id="rb_run")
-    self.assertIn(
-        '--payload=\'{"ticket": "<string>"}\'', str(status_cm.exception)
-    )
+    self.assertIn(expected_payload, str(status_cm.exception))
 
   def test_max_poll_wait_seconds_and_waiting_instructions_cli(self):
     manifest = self._write(
@@ -2112,6 +2131,100 @@ stages:
     self.assertIn("Confirm deployment ticket", out)
     self.assertIn("Resume with:", out)
     self.assertNotIn("LIGHTFLOW_DISPATCH_DIR", out)
+
+  def test_dry_run_does_not_print_preview_on_compile_error(self) -> None:
+    bad_manifest = self._write(
+        "work/bad_compile.yaml",
+        """
+name: bad_compile_oss
+stages:
+  - name: s1
+    python_action:
+      action_id: missing_action
+""",
+    )
+    buf = io.StringIO()
+    with (
+        contextlib.redirect_stdout(buf),
+        self.assertRaisesRegex(engine.EngineError, "unregistered action ID"),
+    ):
+      lib.LightflowRunnerCLI().dry_run(lightflow=bad_manifest)
+    self.assertEqual(buf.getvalue(), "")
+
+    good_manifest = self._write(
+        "work/good_compile.yaml",
+        """
+name: good_compile_oss
+stages:
+  - name: gate
+    operator_action:
+      instructions_template: "Confirm"
+""",
+    )
+    ok_buf = io.StringIO()
+    with contextlib.redirect_stdout(ok_buf):
+      lib.LightflowRunnerCLI().dry_run(lightflow=good_manifest)
+    self.assertTrue(
+        ok_buf.getvalue().startswith("=== DRY RUN: good_compile_oss")
+    )
+
+  def test_windows_resume_hints_and_state_dir_quoting(self) -> None:
+    manifest = self._write(
+        "work/win_missing_key.yaml",
+        f"""
+name: win_missing_key_oss
+strict_expressions: true
+actions:
+  - id: compute
+    python_import: {__name__}.act_emit_count_42
+stages:
+  - name: scan
+    python_action: {{"action_id": "compute"}}
+  - name: gate
+    run_after: [scan]
+    operator_action:
+      instructions: "'Release ' + payload.release_label"
+""",
+    )
+    with mock.patch.object(os, "name", "nt"):
+      runner = engine.LightflowEngine(
+          schema.load_lightflow(manifest),
+          lightflow_path="C:\\My Dir\\wf.yaml",
+          log_id="win run",
+      )
+      runner.cli_state_dir = "C:\\My State\\dir"
+      cont = lib.state_lib.continue_command(
+          runner, "win run", include_lightflow=True
+      )
+      self.assertEqual(
+          cont,
+          'lightflow resume "--lightflow=C:\\My Dir\\wf.yaml"'
+          ' "--log_id=win run" "--state_dir=C:\\My State\\dir"',
+      )
+      self.assertEqual(
+          lib.state_lib.resume_cmd_with_state_dir(
+              "lightflow resume --log_id=r1", "C:\\My State\\dir"
+          ),
+          'lightflow resume --log_id=r1 "--state_dir=C:\\My State\\dir"',
+      )
+      _, not_found = lib.state_lib.build_not_found_error(
+          lib.PassportManager("r1"), "r1", "C:\\My State\\dir", context="resume"
+      )
+      self.assertIn('"--state_dir=C:\\My State\\dir"', str(not_found))
+      self.assertNotIn("'C:\\My State\\dir'", str(not_found))
+
+      buf = io.StringIO()
+      with (
+          contextlib.redirect_stdout(buf),
+          mock.patch.object(engine, "send_notification"),
+          self.assertRaises(lib.LightflowRunFailedError),
+      ):
+        lib.LightflowRunnerCLI().start(lightflow=manifest, log_id="win_seed")
+      self.assertIn(
+          "lightflow resume --log_id=win_seed --payload=@payload.json",
+          buf.getvalue(),
+      )
+      self.assertNotIn("--payload='{", buf.getvalue())
 
 
 if __name__ == "__main__":

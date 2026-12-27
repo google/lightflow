@@ -540,7 +540,12 @@ class ReplayMixin(state_lib.CLIRunnerHost):
           f"Replay of '{norm_stage}' ({stage_kind}) on log ID"
           f" '{pm.workflow_id}': WOULD_SKIP ({skip_msg})"
       )
-      print("Tip: pass --payload='{...}' to test overridden inputs.")
+      payload_tip = (
+          "--payload=@payload.json"
+          if engine.cel_lite.is_windows_shell()
+          else "--payload='{...}'"
+      )
+      print(f"Tip: pass {payload_tip} to test overridden inputs.")
       print("Passport untouched (read-only replay).")
       self._last_json_result = _base_json("WOULD_SKIP", reason=skip_msg)
       return

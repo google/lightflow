@@ -338,7 +338,10 @@ class SubagentCliTest(_cli_test_base.ParallelCliTestBase):
         with self.assertRaises(lib.LightflowRunFailedError):
           cli.status(log_id="oss_status_polish")
       self.assertIn("Or submit output directly:", fail_buf.getvalue())
-      self.assertIn("--stage=sub_b --payload='<JSON>'", fail_buf.getvalue())
+      expected_payload = "@result.json" if os.name == "nt" else "'<JSON>'"
+      self.assertIn(
+          f"--stage=sub_b --payload={expected_payload}", fail_buf.getvalue()
+      )
       self.assertIn("Output Schema (sub_b):", fail_buf.getvalue())
 
       # Bare --payload without --stage while DISPATCHED fails cleanly.
@@ -416,9 +419,10 @@ class SubagentCliTest(_cli_test_base.ParallelCliTestBase):
         with self.assertRaises(lib.LightflowRunFailedError):
           cli.resume(log_id="oss_two_fail_status")
       res_fail_out = res_fail_buf.getvalue()
+      expected_payload = "@result.json" if os.name == "nt" else "'<JSON>'"
       self.assertIn("Output Schema (sub_a):", res_fail_out)
-      self.assertIn("--stage=sub_a --payload='<JSON>'", res_fail_out)
-      self.assertIn("--stage=sub_b --payload='<JSON>'", res_fail_out)
+      self.assertIn(f"--stage=sub_a --payload={expected_payload}", res_fail_out)
+      self.assertIn(f"--stage=sub_b --payload={expected_payload}", res_fail_out)
       self.assertIn("Note: preserve active", res_fail_out)
 
       st_buf = io.StringIO()
@@ -426,8 +430,8 @@ class SubagentCliTest(_cli_test_base.ParallelCliTestBase):
         with self.assertRaises(lib.LightflowRunFailedError):
           cli.status(log_id="oss_two_fail_status")
       out = st_buf.getvalue()
-      self.assertIn("--stage=sub_a --payload='<JSON>'", out)
-      self.assertIn("--stage=sub_b --payload='<JSON>'", out)
+      self.assertIn(f"--stage=sub_a --payload={expected_payload}", out)
+      self.assertIn(f"--stage=sub_b --payload={expected_payload}", out)
 
       with contextlib.redirect_stdout(io.StringIO()):
         with self.assertRaises(lib.LightflowRunFailedError):
@@ -2006,7 +2010,7 @@ stages:
                   "resume",
                   f"--lightflow={os.path.abspath('/tmp/wf.yaml')}",
                   "--log_id=r1",
-                  "--state_dir=/tmp/oss_sd",
+                  f"--state_dir={os.path.abspath('/tmp/oss_sd')}",
                   "--max_concurrency=2",
                   "--max_poll_wait_seconds=5",
               ],
@@ -2086,9 +2090,7 @@ stages:
         self.assertEqual(eng.resume_exec_argv(), ())
 
     # 4. continue_exec_argv bounds, empty/NUL rejection, and relative state_dir.
-    with mock.patch.object(
-        eng, "resume_exec_argv", return_value=("/usr/bin/lf",)
-    ):
+    with mock.patch.object(eng, "resume_exec_argv", return_value=(fake_py,)):
       for lf_path, sd_val, inc_lf, kw in (
           ("/tmp/ok.yaml", None, False, {"max_concurrency": 0}),
           (

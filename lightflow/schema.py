@@ -1529,5 +1529,5 @@ def load_lightflow(path: str) -> Lightflow:
   elif ext_lower in (".textproto", ".txtpb", ".pbtxt"):
     fmt = "textproto"
 
-  with open(expanded, "r", encoding="utf-8") as f:
+  with open(expanded, "r", encoding="utf-8-sig") as f:
     return parse_lightflow_text(f.read(), fmt=fmt)

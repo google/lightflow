@@ -347,9 +347,12 @@ stages:
         _with_main("src/lightflow/runner.py", None),
         f"{py_cmd} src/lightflow/runner.py",
     )
+    expected_script = engine.payload_lib.quote_cli_arg(
+        "my dir/lightflow/runner.py"
+    )
     self.assertEqual(
         _with_main("my dir/lightflow/runner.py", None),
-        f"{py_cmd} 'my dir/lightflow/runner.py'",
+        f"{py_cmd} {expected_script}",
     )
     # Installed console script.
     self.assertEqual(_with_main("/venv/bin/lightflow", None), "lightflow")

@@ -725,11 +725,16 @@ stages:
     assert op is not None
     # No --lightflow: the run records its manifest, so the command is valid
     # from any cwd and after the manifest moves.
+    expected_stage_flag = (
+        '"--stage=stage with space"'
+        if os.name == "nt"
+        else "--stage='stage with space'"
+    )
     self.assertEqual(
         eng.build_resume_command("stage with space", op),
         "lightflow resume"
         " --log_id=<log_id>"
-        " --stage='stage with space'"
+        f" {expected_stage_flag}"
         " --resolution=APPROVE",
     )
 
@@ -756,7 +761,15 @@ stages:
         _cmd('{"type": "object", "required": ["approved"]}'),
         "lightflow resume --log_id=r1 --stage=gate --resolution=APPROVE",
     )
-    # Extra required keys get typed, editable placeholders.
+    # Extra required keys get typed, editable placeholders on POSIX and
+    # PowerShell-safe @payload.json on Windows.
+    if os.name == "nt":
+      expected_extra = " --payload=@payload.json"
+    else:
+      expected_extra = (
+          ' --payload=\'{"ticket": "<string>", "count": <integer>,'
+          ' "tier": "<low|high>"}\''
+      )
     self.assertEqual(
         _cmd(
             '{"type": "object", "required": ["approved", "ticket", "count",'
@@ -765,11 +778,15 @@ stages:
             ' "tier": {"type": "string", "enum": ["low", "high"]}}}'
         ),
         "lightflow resume --log_id=r1 --stage=gate --resolution=APPROVE"
-        ' --payload=\'{"ticket": "<string>", "count": <integer>,'
-        ' "tier": "<low|high>"}\'',
+        + expected_extra,
     )
-    # A single legal value (`const`, or a one-item `enum`) is written out, so
-    # the command pastes as-is; non-string choices are not quoted.
+    # A single legal value (`const`, or a one-item `enum`) is written out on
+    # POSIX so the command pastes as-is; Windows uses @payload.json.
+    expected_const = (
+        " --payload=@payload.json"
+        if os.name == "nt"
+        else ' --payload=\'{"ack": true, "seen": true, "n": <1|2>}\''
+    )
     self.assertEqual(
         _cmd(
             '{"type": "object", "required": ["approved", "ack", "seen", "n"],'
@@ -778,12 +795,15 @@ stages:
             ' "n": {"type": "integer", "enum": [1, 2]}}}'
         ),
         "lightflow resume --log_id=r1 --stage=gate --resolution=APPROVE"
-        ' --payload=\'{"ack": true, "seen": true, "n": <1|2>}\'',
+        + expected_const,
     )
     # Unparseable schema falls back to the generic placeholder.
-    self.assertIn(
-        "--payload='<JSON matching the stage json_schema>'", _cmd("{not json")
+    expected_fallback = (
+        "--payload=@payload.json"
+        if os.name == "nt"
+        else "--payload='<JSON matching the stage json_schema>'"
     )
+    self.assertIn(expected_fallback, _cmd("{not json"))
     with self.assertRaisesRegex(
         engine.EngineError, "Keyword arguments are not supported"
     ):
@@ -1110,6 +1130,115 @@ class NoneFailedTriggerRuleTest(unittest.TestCase):
               f"static_kwargs cannot set reserved key '{key}'",
           ):
             engine.LightflowEngine(wf).compile()
+
+  def test_load_manifest_with_utf8_bom(self) -> None:
+    cases = (
+        (
+            "bom.yaml",
+            (
+                "name: bom_yaml\nstages:\n  - name: gate\n   "
+                " operator_action:\n      instructions: \"'Approve?'\"\n"
+            ),
+        ),
+        (
+            "bom.json",
+            (
+                '{"name": "bom_json", "stages": [{"name": "gate",'
+                ' "operator_action": {"instructions": "\'Approve?\'"}}]}\n'
+            ),
+        ),
+        (
+            "bom.textproto",
+            (
+                'name: "bom_tp"\nstages {\n  name: "gate"\n  operator_action'
+                " {\n    instructions: \"'Approve?'\"\n  }\n}\n"
+            ),
+        ),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+      for filename, body in cases:
+        with self.subTest(filename=filename):
+          path = os.path.join(tmp, filename)
+          with open(path, "w", encoding="utf-8-sig") as fh:
+            fh.write(body)
+          wf = schema.load_lightflow(path)
+          self.assertEqual(wf.stages[0].name, "gate")
+          self.assertEqual(engine.LightflowEngine(wf).compile(), ["gate"])
+
+  def test_windows_cli_quoting_and_payload_placeholder(self) -> None:
+    wf = schema.Lightflow(
+        name="win_wf",
+        stages=[
+            schema.Stage(
+                name="stage with space",
+                operator_action=schema.OperatorAction(
+                    instructions="'Approve?'",
+                    json_schema=(
+                        '{"type": "object", "required": ["approved", "ticket"]}'
+                    ),
+                ),
+            )
+        ],
+    )
+    with mock.patch.object(os, "name", "nt"):
+      self.assertEqual(engine.payload_lib.quote_cli_arg("<log_id>"), "<log_id>")
+      self.assertEqual(
+          engine.payload_lib.quote_cli_arg("C:\\work\\state"), "C:\\work\\state"
+      )
+      self.assertEqual(
+          engine.payload_lib.quote_cli_arg("C:\\Users\\Jane Doe\\state"),
+          '"C:\\Users\\Jane Doe\\state"',
+      )
+      self.assertEqual(engine.payload_lib.quote_cli_arg("a,b"), '"a,b"')
+      self.assertEqual(
+          engine.payload_lib.quote_cli_arg("@leading"), '"@leading"'
+      )
+      self.assertEqual(engine.payload_lib.quote_cli_arg('a"b'), '"a b"')
+      self.assertEqual(
+          engine.payload_lib.quote_cli_arg("bad $var `tick` %PATH% !X!"),
+          '"bad  var  tick   PATH   X "',
+      )
+      self.assertEqual(
+          engine.payload_lib.quote_cli_arg("C:\\Users\\O'Brien\\My & Dir\\"),
+          '"C:\\Users\\O\'Brien\\My & Dir\\\\"',
+      )
+      self.assertEqual(
+          engine.payload_lib.quote_cli_arg("line1\nline2\r\nline3"),
+          '"line1 line2 line3"',
+      )
+      self.assertEqual(engine.payload_lib.quote_cli_arg("a,b\\"), '"a,b\\\\"')
+      self.assertEqual(engine.payload_lib.quote_cli_arg(""), '""')
+      self.assertEqual(
+          engine.payload_lib.format_cli_flag("--error", '"x" & calc.exe'),
+          '"--error= x  & calc.exe"',
+      )
+      self.assertEqual(
+          engine.payload_lib.format_cli_flag("--log_id", "a,b\\"),
+          '"--log_id=a,b\\\\"',
+      )
+      eng = engine.LightflowEngine(
+          wf,
+          lightflow_path="C:\\My Dir\\lf.yaml",
+          log_id="my run",
+      )
+      eng.cli_state_dir = "C:\\My State\\dir"
+      op = wf.stages[0].operator_action
+      assert op is not None
+      self.assertEqual(
+          eng.build_resume_command("stage with space", op),
+          'lightflow resume "--log_id=my run"'
+          ' "--state_dir=C:\\My State\\dir"'
+          ' "--stage=stage with space"'
+          " --resolution=APPROVE --payload=@payload.json",
+      )
+      op_approved_only = schema.OperatorAction(
+          instructions="'Approve?'",
+          json_schema='{"type": "object", "required": ["approved"]}',
+      )
+      self.assertNotIn(
+          "--payload",
+          eng.build_resume_command("stage with space", op_approved_only),
+      )
 
 
 if __name__ == "__main__":

@@ -334,6 +334,8 @@ class FootprintRunner:
     os.environ.update(_PINNED_ENV)
     for key in _SCRUBBED_ENV:
       os.environ.pop(key, None)
+    saved_win_shell = engine.cel_lite.is_windows_shell
+    engine.cel_lite.is_windows_shell = lambda: False
     try:
       with (
           contextlib.redirect_stdout(sink),
@@ -350,6 +352,7 @@ class FootprintRunner:
           return _exit_code(e)
       return 0
     finally:
+      engine.cel_lite.is_windows_shell = saved_win_shell
       sys.argv = saved_argv
       os.chdir(saved_cwd)
       for key, value in saved_env.items():

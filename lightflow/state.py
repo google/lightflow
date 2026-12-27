@@ -26,7 +26,6 @@ import inspect
 import json
 import os
 import re
-import shlex
 import shutil
 import sys
 import tempfile
@@ -207,7 +206,7 @@ EXIT_STOPPED_BEFORE_PYTHON = 7
 
 # Re-export JSON CLI output helpers from `json_output` for backwards compat.
 JSON_SCHEMA_VERSION = json_output.JSON_SCHEMA_VERSION
-LIGHTFLOW_VERSION = "0.9.8"
+LIGHTFLOW_VERSION = "0.9.9"
 LAST_PROGRESS_RE = json_output.LAST_PROGRESS_RE
 resume_cmd_with_state_dir = json_output.resume_cmd_with_state_dir
 extract_json_flag = json_output.extract_json_flag
@@ -1036,12 +1035,17 @@ def build_not_found_error(
       if os.path.isdir(state_root)
       else f"under {state_root} (that directory does not exist)"
   )
+  sd_flag = (
+      engine.payload_lib.format_cli_flag("--state_dir", norm_state_dir)
+      if norm_state_dir
+      else ""
+  )
   if context == "resume":
-    if norm_state_dir:
+    if sd_flag:
       msg = (
           f"No execution state found for log ID '{log_id}' {where}. Nothing"
           " to resume; check --state_dir, use 'start' to begin a new run, or"
-          f" run 'list --state_dir={shlex.quote(norm_state_dir)}'."
+          f" run 'list {sd_flag}'."
       )
     else:
       msg = (
@@ -1050,11 +1054,10 @@ def build_not_found_error(
           " right log ID."
       )
   elif context == "rewind":
-    if norm_state_dir:
+    if sd_flag:
       msg = (
           f"No execution state found for log ID '{log_id}' {where}. Nothing"
-          " to rewind; check --state_dir, or run"
-          f" 'list --state_dir={shlex.quote(norm_state_dir)}'."
+          f" to rewind; check --state_dir, or run 'list {sd_flag}'."
       )
     else:
       msg = (
@@ -1062,11 +1065,10 @@ def build_not_found_error(
           " to rewind; check LIGHTFLOW_STATE_DIR, or run 'list'."
       )
   elif context == "replay":
-    if norm_state_dir:
+    if sd_flag:
       msg = (
           f"No execution state found for log ID '{log_id}' {where}. Nothing"
-          " to replay; check --state_dir, or run"
-          f" 'list --state_dir={shlex.quote(norm_state_dir)}'."
+          f" to replay; check --state_dir, or run 'list {sd_flag}'."
       )
     else:
       msg = (
@@ -1074,11 +1076,10 @@ def build_not_found_error(
           " to replay; check LIGHTFLOW_STATE_DIR, or run 'list'."
       )
   elif context == "status":
-    if norm_state_dir:
+    if sd_flag:
       msg = (
           f"No execution state found for log ID '{log_id}' {where}. Check"
-          " --state_dir, or run"
-          f" 'list --state_dir={shlex.quote(norm_state_dir)}'."
+          f" --state_dir, or run 'list {sd_flag}'."
       )
     else:
       msg = (
@@ -1289,11 +1290,13 @@ def continue_command(
   args = [prefix, "resume"]
   manifest = getattr(runner, "lightflow_path", "")
   if include_lightflow and isinstance(manifest, str) and manifest:
-    args.append(f"--lightflow={shlex.quote(manifest)}")
-  args.append(f"--log_id={shlex.quote(log_id)}")
+    args.append(engine.payload_lib.format_cli_flag("--lightflow", manifest))
+  args.append(engine.payload_lib.format_cli_flag("--log_id", log_id))
   cli_state_dir = getattr(runner, "cli_state_dir", None)
   if isinstance(cli_state_dir, str) and cli_state_dir:
-    args.append(f"--state_dir={shlex.quote(cli_state_dir)}")
+    args.append(
+        engine.payload_lib.format_cli_flag("--state_dir", cli_state_dir)
+    )
   return " ".join(args)
 
 

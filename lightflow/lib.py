@@ -1236,8 +1236,11 @@ class LightflowRunnerCLI(
         roots,
     )
     if missing_seed_keys:
-      seed = json.dumps({k: "<value>" for k in missing_seed_keys})
-      resume_cmd += f" --payload='{seed}'"
+      if engine.cel_lite.is_windows_shell():
+        resume_cmd += " --payload=@payload.json"
+      else:
+        seed = json.dumps({k: "<value>" for k in missing_seed_keys})
+        resume_cmd += f" --payload='{seed}'"
       print(
           "\n💡 Stage(s) failed on top-level payload key(s)"
           f" {', '.join(missing_seed_keys)} that were never provided."

@@ -21,7 +21,6 @@ from __future__ import annotations
 import copy
 import json
 import re
-import shlex
 from typing import Any, Collection, Mapping, Optional, Sequence, Union
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
@@ -34,11 +33,8 @@ except ImportError:
 # pylint: enable=g-import-not-at-top,g-bad-import-order
 
 
-def _quote_cli_arg(value: str) -> str:
-  """Shell-quotes a CLI flag value while preserving dry-run placeholders."""
-  if value == "<log_id>":
-    return value
-  return shlex.quote(value)
+quote_cli_arg = cel_lite.quote_cli_arg
+format_cli_flag = cel_lite.format_cli_flag
 
 
 def get_timestamp() -> schema.TimestampValue:

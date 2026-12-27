@@ -1159,7 +1159,7 @@ class LightflowEngine(
     if normalized.endswith(("lightflow/__main__.py", "lightflow/runner.py")):
       # Direct script invocation from a source checkout: echo the path the
       # user typed so the hint is copy-pasteable from their cwd.
-      return f"{py_cmd} {payload_lib._quote_cli_arg(argv0)}"
+      return f"{py_cmd} {payload_lib.quote_cli_arg(argv0)}"
     if normalized.rsplit("/", 1)[-1].lower() in ("lightflow", "lightflow.exe"):
       # Installed console script
       # (``pip install "git+https://github.com/google/lightflow.git"``).
@@ -1296,14 +1296,14 @@ class LightflowEngine(
     # works from any cwd and survives a `resume --lightflow=<moved>`.
     args = [
         "resume",
-        f"--log_id={payload_lib._quote_cli_arg(self.log_id)}",
+        payload_lib.format_cli_flag("--log_id", self.log_id),
     ]
     if self.cli_state_dir:
       args.append(
-          f"--state_dir={payload_lib._quote_cli_arg(self.cli_state_dir)}"
+          payload_lib.format_cli_flag("--state_dir", self.cli_state_dir)
       )
     args.extend([
-        f"--stage={payload_lib._quote_cli_arg(stage_name)}",
+        payload_lib.format_cli_flag("--stage", stage_name),
         "--resolution=APPROVE",
     ])
     placeholder = compiler_lib._payload_placeholder(operator_action.json_schema)

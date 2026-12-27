@@ -462,10 +462,14 @@ def _payload_placeholder(json_schema: Any) -> str:
     return ""
   schema_obj = _parse_schema_dict(json_schema)
   if schema_obj is None:
+    if cel_lite.is_windows_shell():
+      return "--payload=@payload.json"
     return "--payload='<JSON matching the stage json_schema>'"
   required = [k for k in schema_obj.get("required") or [] if k != "approved"]
   if not required:
     return ""
+  if cel_lite.is_windows_shell():
+    return "--payload=@payload.json"
   props = schema_obj.get("properties") or {}
   parts = []
   for key in required:

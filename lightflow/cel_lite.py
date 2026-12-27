@@ -23,7 +23,9 @@ import functools
 import json
 import math
 import operator
+import os
 import re
+import shlex
 import threading
 import types
 from typing import Any, Collection, Mapping, Optional
@@ -1874,6 +1876,39 @@ class SafeCelEvaluator:
     if handler is None:
       raise TypeError(f"Unsupported AST node type: {type(node).__name__}")
     return handler(self, node)
+
+
+_WIN_SAFE_CLI_RE = re.compile(r"^[A-Za-z0-9_+=:./\\-]+$")
+_WIN_UNSAFE_QUOTED_RE = re.compile(r'["$`%!\r\n\x00]+')
+
+
+def is_windows_shell() -> bool:
+  """Returns True when CLI hints should use Windows shell syntax."""
+  return os.name == "nt"
+
+
+def quote_cli_arg(value: str) -> str:
+  """Shell-quotes a standalone CLI argument across POSIX and Windows shells."""
+  if value == "<log_id>":
+    return value
+  if not is_windows_shell():
+    return shlex.quote(value)
+  clean = _WIN_UNSAFE_QUOTED_RE.sub(" ", value)
+  if clean and _WIN_SAFE_CLI_RE.fullmatch(clean):
+    return clean
+  trailing = len(clean) - len(clean.rstrip("\\"))
+  return f'"{clean}{"\\" * trailing}"'
+
+
+def format_cli_flag(flag: str, value: str) -> str:
+  """Formats `--flag=value` safely across POSIX and Windows shells."""
+  if not is_windows_shell():
+    return f"{flag}={quote_cli_arg(value)}"
+  return (
+      f"{flag}={value}"
+      if value == "<log_id>"
+      else quote_cli_arg(f"{flag}={value}")
+  )
 
 
 def evaluate_cel(

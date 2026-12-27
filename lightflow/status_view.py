@@ -20,7 +20,6 @@ from collections.abc import Callable, Mapping, Sequence
 import json
 import os
 import re
-import shlex
 import sys
 from typing import Any, Optional
 
@@ -491,14 +490,20 @@ def print_failed_subagents_status(
       if protected_failed
       else ""
   )
+  payload_hint = (
+      "@result.json" if engine.cel_lite.is_windows_shell() else "'<JSON>'"
+  )
   if len(submittable) == 1:
+    stage_flag = engine.payload_lib.format_cli_flag("--stage", submittable[0])
     submit_block = (
         "\n  Or submit output directly:"
-        f" {resume_cmd} --stage={submittable[0]} --payload='<JSON>'"
+        f" {resume_cmd} {stage_flag} --payload={payload_hint}"
     )
   elif submittable:
     submit_lines = [
-        f"    {resume_cmd} --stage={s_name} --payload='<JSON>'"
+        f"    {resume_cmd}"
+        f" {engine.payload_lib.format_cli_flag('--stage', s_name)}"
+        f" --payload={payload_hint}"
         for s_name in submittable
     ]
     submit_block = "\n  Or submit output directly:\n" + "\n".join(submit_lines)
@@ -1149,11 +1154,12 @@ class StatusViewMixin(state_lib.CLIRunnerHost):
           f"  {manifest}"
       )
     norm_list_state_dir = state_lib.normalize_state_dir(state_dir)
-    sd_hint = (
-        f" --state_dir={shlex.quote(norm_list_state_dir)}"
-        if norm_list_state_dir
-        else ""
-    )
+    if norm_list_state_dir:
+      sd_hint = " " + engine.payload_lib.format_cli_flag(
+          "--state_dir", norm_list_state_dir
+      )
+    else:
+      sd_hint = ""
     for log_id in orphan_locks:
       print(
           f"  ⚠️ orphan lock for '{log_id}' (no state directory);"
