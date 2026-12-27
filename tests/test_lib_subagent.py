@@ -2015,12 +2015,24 @@ stages:
                   "--max_poll_wait_seconds=5",
               ],
           )
+    fake_checkout_dir = os.path.join(self.temp_dir, "checkout", "lightflow")
+    os.makedirs(fake_checkout_dir, exist_ok=True)
+    fake_checkout_runner = os.path.abspath(
+        os.path.join(fake_checkout_dir, "runner.py")
+    )
+    with open(fake_checkout_runner, "w", encoding="utf-8") as rf:
+      rf.write("# fake\n")
+    fake_checkout_eng = os.path.join(fake_checkout_dir, "engine.py")
     fake_main = types.SimpleNamespace(
         __spec__=types.SimpleNamespace(name="lightflow.__main__")
     )
-    for py_path in (None, "/tmp/checkout"):
+    for py_path, eng_file, expected_runner in (
+        (None, fake_checkout_eng, fake_checkout_runner),
+        ("/tmp/checkout", engine.__file__, runner_py),
+    ):
       with (
           mock.patch.object(sys, "executable", fake_py),
+          mock.patch.object(engine, "__file__", eng_file),
           mock.patch.dict(sys.modules, {"__main__": fake_main}),
           mock.patch.object(sys, "argv", ["lightflow/__main__.py", "start"]),
           mock.patch.dict(os.environ, {}, clear=False),
@@ -2029,7 +2041,7 @@ stages:
           os.environ.pop("PYTHONPATH", None)
         else:
           os.environ["PYTHONPATH"] = py_path
-        self.assertEqual(eng.resume_exec_argv(), (fake_py, runner_py))
+        self.assertEqual(eng.resume_exec_argv(), (fake_py, expected_runner))
 
     # 2. Direct script invocation (including spoofed directory rejection).
     plain_main = types.SimpleNamespace(__spec__=None)

@@ -1879,7 +1879,7 @@ class SafeCelEvaluator:
 
 
 _WIN_SAFE_CLI_RE = re.compile(r"^[A-Za-z0-9_+=:./\\-]+$")
-_WIN_UNSAFE_QUOTED_RE = re.compile(r'["$`%!\r\n\x00]+')
+_WIN_UNSAFE_QUOTED_RE = re.compile('["\u201c\u201d\u201e\u201f$`%!\r\n\x00]+')
 
 
 def is_windows_shell() -> bool:
@@ -1897,7 +1897,7 @@ def quote_cli_arg(value: str) -> str:
   if clean and _WIN_SAFE_CLI_RE.fullmatch(clean):
     return clean
   trailing = len(clean) - len(clean.rstrip("\\"))
-  return f'"{clean}{"\\" * trailing}"'
+  return '"' + clean + ("\\" * trailing) + '"'
 
 
 def format_cli_flag(flag: str, value: str) -> str:

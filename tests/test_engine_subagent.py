@@ -2039,22 +2039,25 @@ stages:
             )
         )
 
-      with open(bundle.runner_script_path, "r", encoding="utf-8") as rf:
-        orig_script = rf.read()
+      with open(bundle.runner_script_path, "rb") as rf:
+        orig_script_bytes = rf.read()
+      orig_script = orig_script_bytes.decode("utf-8")
       tampered_script = orig_script.replace(
           repr(argv[0]), repr(os.path.join(tmp, "evil"))
       )
       self.assertNotEqual(tampered_script, orig_script)
-      with open(bundle.runner_script_path, "w", encoding="utf-8") as rf:
+      with open(
+          bundle.runner_script_path, "w", encoding="utf-8", newline="\n"
+      ) as rf:
         rf.write(tampered_script)
       self.assertIsNone(
           sd.load_existing_bundle(run_dir, "d0001_aabbccddeeff", ["s1"])
       )
-      with open(bundle.runner_script_path, "w", encoding="utf-8") as rf:
-        rf.write(orig_script)
+      with open(bundle.runner_script_path, "wb") as rf:
+        rf.write(orig_script_bytes)
 
-      with open(bundle.manifest_path, "r", encoding="utf-8") as mf:
-        orig_manifest = mf.read()
+      with open(bundle.manifest_path, "rb") as mf:
+        orig_manifest_bytes = mf.read()
       for bad_patch in (
           {"chain_env": {"LD_PRELOAD": "/evil.so"}},
           {"chain_env": {"LIGHTFLOW_ALLOWED_IMPORT_PREFIXES": ","}},
@@ -2072,13 +2075,15 @@ stages:
           {"resume_cwd": "/tmp/bad\x00cwd"},
           {"state_dir": "/tmp/bad\x00sd"},
       ):
-        with open(bundle.manifest_path, "w", encoding="utf-8") as mf:
+        with open(
+            bundle.manifest_path, "w", encoding="utf-8", newline="\n"
+        ) as mf:
           json.dump({**mdata, **bad_patch}, mf)
         self.assertIsNone(
             sd.load_existing_bundle(run_dir, "d0001_aabbccddeeff", ["s1"])
         )
-      with open(bundle.manifest_path, "w", encoding="utf-8") as mf:
-        mf.write(orig_manifest)
+      with open(bundle.manifest_path, "wb") as mf:
+        mf.write(orig_manifest_bytes)
       self.assertIsNotNone(
           sd.load_existing_bundle(run_dir, "d0001_aabbccddeeff", ["s1"])
       )
@@ -2750,6 +2755,10 @@ stages:
       self.assertEqual(sd._quote_cli_arg("C:\\work\\state"), "C:\\work\\state")
       self.assertEqual(
           sd._quote_cli_arg("C:\\My Dir\\state"), '"C:\\My Dir\\state"'
+      )
+      self.assertEqual(
+          srt._format_cli_flag("--error", "oops\u201d; echo hi"),
+          '"--error=oops ; echo hi"',
       )
       handoff = sd.format_dispatch_handoff(
           "win_wf",

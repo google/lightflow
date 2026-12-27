@@ -1195,6 +1195,10 @@ class NoneFailedTriggerRuleTest(unittest.TestCase):
       )
       self.assertEqual(engine.payload_lib.quote_cli_arg('a"b'), '"a b"')
       self.assertEqual(
+          engine.payload_lib.quote_cli_arg("a\u201cb\u201dc\u201ed\u201fe"),
+          '"a b c d e"',
+      )
+      self.assertEqual(
           engine.payload_lib.quote_cli_arg("bad $var `tick` %PATH% !X!"),
           '"bad  var  tick   PATH   X "',
       )

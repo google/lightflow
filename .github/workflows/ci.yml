@@ -188,6 +188,20 @@ jobs:
                     1,
                 )
                 tl.write_text(src, encoding="utf-8")
+            # v0.9.8 and v0.9.9's tests/test_lib_subagent.py asserted
+            # resume_exec_argv() returned runner.py with PYTHONPATH unset
+            # without mocking engine.__file__ outside site-packages (fixed in
+            # v0.9.10).
+            if prev_tag in ("v0.9.8", "v0.9.9"):
+              tls = prev_dir / "tests" / "test_lib_subagent.py"
+              if tls.is_file():
+                src = tls.read_text(encoding="utf-8")
+                src = src.replace(
+                    '    for py_path in (None, "/tmp/checkout"):\n',
+                    '    for py_path in ("/tmp/checkout",):\n',
+                    1,
+                )
+                tls.write_text(src, encoding="utf-8")
             env = os.environ.copy()
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["PYTHONPATH"] = str(prev_dir)
