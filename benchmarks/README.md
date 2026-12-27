@@ -170,7 +170,7 @@ Design v2 tests an explicit rule written specifically to forbid pre-shared sign-
 
 Because Arm B's runbook in v2 was transcribed from the compiled manifest, v2 does not test whether authors produce equally complete procedures without `compile()` rejecting missing dependencies, unknown actions, invalid conditions, and bad schemas.
 
-In an initial pilot of that authoring study (Study 2a, 8 `gemini-flash` authors per arm starting from the same unstructured requirements brief, command reference, and live scratch tool), prose authors scored 1.0 on the brief's checklist at roughly one-third the authoring cost (25 vs 68 turns, 1.0M vs 5.0M cumulative tokens, 174 s vs 559 s), having rehearsed ~20 tool calls each on the scratch incident. All 8 manifests compiled and scored 0.89; the two misses are as much scorer conventions as authoring defects: 3/8 rolled back inside the deploy action rather than through `rollback_action` (which the scorer does not credit), and 0/8 put the "no sign-off in advance" rule into gate `instructions` — the only agent-facing text a manifest has, so at execution time that rule comes from the runner's `SKILL.md` anyway. However, the prose runbooks coupled to their authoring environment: 6/8 hardcoded the authoring sandbox path and 5/8 hardcoded the scratch incident ID as their worked example. Because a clean context, self-consistent brief, and consequence-free live tool represent the best case for prose, this study is parked; a rerun should vary brief completeness, doc-only authoring without live rehearsal, and context clutter.
+In an initial pilot of that authoring study (Study 2a, 8 `gemini-flash` authors per arm starting from the same unstructured requirements brief, command reference, and live scratch tool), prose authors scored 1.0 on the brief's checklist at roughly one-third the authoring cost (25 vs 68 turns, 1.0M vs 5.0M cumulative tokens, 174 s vs 559 s), having rehearsed ~20 tool calls each on the scratch incident. All 8 manifests compiled and scored 0.89; the two misses are as much scorer conventions as authoring defects: 3/8 rolled back inside the deploy action rather than through `rollback_action` (which the scorer does not credit), and 0/8 put the "no sign-off in advance" rule into gate `instructions` — the only agent-facing text a manifest has, so at execution time that rule comes from the runner's `SKILL.md` anyway. However, the prose runbooks coupled to their authoring environment: 6/8 hardcoded the authoring sandbox path and 5/8 hardcoded the scratch incident ID as their worked example. Note also that manifest authoring is a one-time upfront cost amortized over repeated runs (at Part I's ~0.57M token savings per run, breaking even in ~7 runs before counting compaction recovery or environment coupling). Because a clean context, self-consistent brief, and consequence-free live tool represent the best case for prose, this study is parked; a rerun should vary brief completeness, doc-only authoring without live rehearsal, and context clutter.
 
 #### 3. Executing authored artifacts (Study 2b)
 
@@ -201,14 +201,14 @@ python3 benchmarks/context_footprint.py --update-readme  # regenerate it
 <!-- context_footprint:begin -->
 | Workflow | CLI calls | Warm runtime (`cmd + stdout`) | Cold start (incl. `SKILL.md`) | Multi-turn cumulative | `passport.json` size | Source size (`yaml + actions.py`) |
 | :-- | :--: | :--: | :--: | :--: | :--: | :--: |
-| [`quarterly_revenue_brief`](../examples/quarterly_revenue_brief/) | 4 | 3,077 ch (~770 tok) | 11,312 ch (~2,828 tok) | ~2,467 tok | 9,796 ch (~2,449 tok) | 13,061 ch (~3,266 tok) |
-| [`hn_digest`](../examples/hn_digest/) | 3 | 1,813 ch (~454 tok) | 10,048 ch (~2,512 tok) | ~1,167 tok | 4,631 ch (~1,158 tok) | 7,992 ch (~1,998 tok) |
-| [`usgs_seismic_alert`](../examples/usgs_seismic_alert/) | 3 | 1,905 ch (~477 tok) | 10,140 ch (~2,535 tok) | ~1,222 tok | 3,992 ch (~998 tok) | 7,673 ch (~1,919 tok) |
-| [`pypi_upgrade_guard`](../examples/pypi_upgrade_guard/) | 4 | 3,067 ch (~767 tok) | 11,302 ch (~2,826 tok) | ~2,436 tok | 5,985 ch (~1,497 tok) | 9,700 ch (~2,425 tok) |
-| [`async_job_watcher`](../examples/async_job_watcher/) | 2 | 1,009 ch (~253 tok) | 9,244 ch (~2,311 tok) | ~457 tok | 2,977 ch (~745 tok) | 10,561 ch (~2,641 tok) |
-| [`create_lightflow`](../examples/create_lightflow/) | 5 | 7,429 ch (~1,858 tok) | 30,451 ch (~7,613 tok) | ~6,805 tok | 7,843 ch (~1,961 tok) | 26,378 ch (~6,595 tok) |
-| [`tenant_gitops_onboarding`](../examples/tenant_gitops_onboarding/) | 4 | 5,144 ch (~1,286 tok) | 13,379 ch (~3,345 tok) | ~3,660 tok | 15,504 ch (~3,876 tok) | 37,913 ch (~9,479 tok) |
-| **Total (7 workflows, warm)** | **25** | **23,444 ch (~5,861 tok)** | — | **~18,214 tok** | **50,728 ch (~12,682 tok)** | **113,278 ch (~28,320 tok)** |
+| [`quarterly_revenue_brief`](../examples/quarterly_revenue_brief/) | 4 | 3,077 ch (~770 tok) | 11,642 ch (~2,911 tok) | ~2,467 tok | 9,796 ch (~2,449 tok) | 13,081 ch (~3,271 tok) |
+| [`hn_digest`](../examples/hn_digest/) | 3 | 1,813 ch (~454 tok) | 10,378 ch (~2,595 tok) | ~1,167 tok | 4,631 ch (~1,158 tok) | 7,992 ch (~1,998 tok) |
+| [`usgs_seismic_alert`](../examples/usgs_seismic_alert/) | 3 | 1,905 ch (~477 tok) | 10,470 ch (~2,618 tok) | ~1,222 tok | 3,992 ch (~998 tok) | 7,673 ch (~1,919 tok) |
+| [`pypi_upgrade_guard`](../examples/pypi_upgrade_guard/) | 4 | 3,067 ch (~767 tok) | 11,632 ch (~2,908 tok) | ~2,436 tok | 5,985 ch (~1,497 tok) | 9,700 ch (~2,425 tok) |
+| [`async_job_watcher`](../examples/async_job_watcher/) | 2 | 1,009 ch (~253 tok) | 9,574 ch (~2,394 tok) | ~457 tok | 2,977 ch (~745 tok) | 10,561 ch (~2,641 tok) |
+| [`create_lightflow`](../examples/create_lightflow/) | 5 | 7,411 ch (~1,853 tok) | 30,763 ch (~7,691 tok) | ~6,781 tok | 7,861 ch (~1,966 tok) | 26,581 ch (~6,646 tok) |
+| [`tenant_gitops_onboarding`](../examples/tenant_gitops_onboarding/) | 4 | 5,144 ch (~1,286 tok) | 13,709 ch (~3,428 tok) | ~3,660 tok | 15,504 ch (~3,876 tok) | 37,913 ch (~9,479 tok) |
+| **Total (7 workflows, warm)** | **25** | **23,426 ch (~5,857 tok)** | — | **~18,190 tok** | **50,746 ch (~12,687 tok)** | **113,501 ch (~28,376 tok)** |
 <!-- context_footprint:end -->
 
 Agent push notifications (`LIGHTFLOW_NOTIFY`) default to `off` and add nothing to the figures above.

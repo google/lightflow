@@ -2081,6 +2081,38 @@ stages:
     )
     self.assertIn("Instructions: Check ticket BUG-42", status_buf.getvalue())
 
+  def test_start_on_paused_run_prints_gate_instructions_without_dispatch_note(
+      self,
+  ) -> None:
+    manifest = self._write(
+        "work/paused_repeat.yaml",
+        """
+name: paused_repeat_oss
+stages:
+  - name: gate
+    operator_action:
+      instructions_template: "Confirm deployment ticket"
+""",
+    )
+    cli = lib.LightflowRunnerCLI()
+    disp_root = os.path.join(self.temp_dir, "unused_disp")
+    with mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": disp_root}):
+      with (
+          contextlib.redirect_stdout(io.StringIO()),
+          self.assertRaises(engine.OperatorActionSuspended),
+      ):
+        cli.start(lightflow=manifest, log_id="paused_twice")
+      buf = io.StringIO()
+      with (
+          contextlib.redirect_stdout(buf),
+          self.assertRaises(lib.LightflowAlreadyPausedError),
+      ):
+        cli.start(lightflow=manifest, log_id="paused_twice")
+    out = buf.getvalue()
+    self.assertIn("Confirm deployment ticket", out)
+    self.assertIn("Resume with:", out)
+    self.assertNotIn("LIGHTFLOW_DISPATCH_DIR", out)
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -92,8 +92,8 @@ Listing key names in top-level `secret_keys` (e.g., `secret_keys: [api_token, db
 | `toolset` | Meaning | `context_files` Delivery | Antigravity (`run_workflow`) | Claude Code (`Agent`) | Codex (`spawn_agent`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `READ_WRITE` *(default)* | Full edit/shell tools | Resolved absolute file paths | `type_name="self"` | Full tools | Default agent |
-| `READ_ONLY` | Read-only tools (no edits/shell) | Resolved absolute file paths | `type_name="research"` (never downgrades to `"self"`) | `Explore` / read-only tools | `explorer` / read-only |
-| `NONE` | Pure reasoning (prompt-enforced no tools) | UTF-8 pre-validated & inlined (<= 128 KiB total) | Read-only subagent (`"research"`) with explicit no-tool prompt constraint | No tool calls (inline `context_files`) | No tool calls (inline `context_files`) |
+| `READ_ONLY` | Read-only tools (no edits/shell) | Resolved absolute file paths | `type_name="research"` (override via `LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE`; never downgrades to `"self"`) | `Explore` / read-only tools | `explorer` / read-only |
+| `NONE` | Pure reasoning (prompt-enforced no tools) | UTF-8 pre-validated & inlined (<= 128 KiB total) | Read-only subagent (`"research"` or `LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE`) with explicit no-tool prompt constraint | No tool calls (inline `context_files`) | No tool calls (inline `context_files`) |
 
 - **Trust model**: "Isolated" means a **fresh LLM conversation context, not an OS sandbox**. `toolset` is a contract requested of the host agent, `context_files` accepts readable paths outside the Lightflow state directory, and receipts inside the `0700` batch directory are trusted from the same OS user once `dispatch_id`, `stage_name`, and `json_schema` validate.
 - **JSON Schema validation (`json_schema`)**: Enforces full Draft 7 when `jsonschema` is installed; in stdlib-fallback mode, enforces `type` (string or union list), `const`, `enum`, `minimum`, `maximum`, `minLength`, `maxLength`, `required`, `properties` (nested), `additionalProperties` (bool or schema), `items`, `minItems`, and `maxItems`. Multiple violations aggregate into one deterministic bulleted error (up to 10 + overflow count) so `max_repairs` fixes all defects in one turn. On completion, `resume` prints a compact redacted `Output:` preview (capped at 600 chars) to `stdout`.
@@ -113,6 +113,7 @@ Listing key names in top-level `secret_keys` (e.g., `secret_keys: [api_token, db
   ```
 
   Set `"status": "FAILED"` with non-empty `"error"` to report failure (runs `rollback_action` if configured). `status` reports per-stage receipt status (`[COMPLETED]`, `[FAILED: ...]`, `[CORRUPT: ...]`) without letting one corrupt receipt hide siblings. Re-dispatch a failed receipt in one call via `resume --log_id=<id> --stage=<name> --redispatch` (ingests sibling `COMPLETED` receipts; does not reset `max_repairs`; aborts on missing/corrupt receipts, `protected_paths` tamper, failed rollback, or exhausted repairs), or override via `--stage=<name> --payload=...` (logs an audit note while still enforcing `protected_paths`).
+- **Auto-chaining in `run_<id>.py` (`--stop_before_python`, `exit 7`)**: When `run_<id>.py` runs inside `run_workflow` with writable state/dispatch dirs and a pinned CLI executable, it automatically invokes `resume --json` after each batch to chain consecutive `subagent_action` batches (including `max_repairs` retries and multi-pass `repeat_until` loops, capped at 64 hops, cryptographically verifying `manifest_sha256` and `0700` dirs on every hop while preserving `LIGHTFLOW_ALLOWED_IMPORT_PREFIXES`). In offline or unknown sandboxes it passes `--stop_before_python` (`exit 7`) so Python/polling stages and Python rollbacks stay on the host shell. Set `LIGHTFLOW_NO_CHAIN=1` or `LIGHTFLOW_CHAIN_PYTHON=1|0` either at `start`/`resume` time (baked into the bundle) or in the `run_workflow` environment to override.
 - **In-process Python `subagent_executor`**: Pass `(SubagentDispatchRequest) -> dict[str, Any]` to `LightflowRunnerCLI(subagent_executor=fn)` or `LightflowEngine(..., subagent_executor=fn)`. Custom executors receive raw `SubagentDispatchRequest` and handle reading/inlining `context_files` and honoring `toolset`/`model`/`inherit_context`; Lightflow validates `json_schema` and enforces `timeout_seconds`. See [`examples/subagent_review_pipeline/`](../examples/subagent_review_pipeline/README.md).
 
 ### Bounded Loops (`repeat_until`)
@@ -207,7 +208,7 @@ lightflow resume --log_id=<id> --stage=<gate> --resolution=APPROVE [--payload='{
 lightflow resume --log_id=<id> --stage=<gate> --resolution=REJECT [--comment="..."] [--max_concurrency=<1..64>]
 
 # Subagent handoff (manual submit, fail, one-step --redispatch, or bare resume to auto-ingest receipts / retry / re-probe)
-lightflow resume --log_id=<id> [--state_dir=<dir>] [--payload='{...}'] [--max_poll_wait_seconds=<N>] [--max_concurrency=<1..64>]
+lightflow resume --log_id=<id> [--state_dir=<dir>] [--payload='{...}'] [--max_poll_wait_seconds=<N>] [--max_concurrency=<1..64>] [--stop_before_python]
 lightflow resume --log_id=<id> --stage=<subagent_stage> --payload='{...}'
 lightflow resume --log_id=<id> --stage=<subagent_stage> --status=FAILED --error='reason'
 lightflow resume --log_id=<id> --stage=<subagent_stage> --redispatch
@@ -216,8 +217,8 @@ lightflow resume --log_id=<id> --stage=<subagent_stage> --redispatch
 # (in sequential mode, re-supply any overwritten initial --payload key on resume, or use max_concurrency > 1)
 lightflow rewind --log_id=<id> --from_stage=<stage> [--comment="..."] [--operator=<user>] [--state_dir=<dir>]
 
-# Read-only single-stage sandbox against cached upstream outputs (never writes passport.json or dispatch files;
-# runs python_action once (side effects still execute; no retries/rollback) or 1 polling tick, renders subagent_action/operator_action;
+# Single-stage replay against cached upstream outputs (never writes passport.json or dispatch files;
+# runs python_action once — external side effects still execute, no retries/rollback — or 1 polling tick, renders subagent_action/operator_action;
 # merges --payload outputs.<ancestor> overrides plus pre-tick outputs.<self> on polling_policy; refuses repeat_until collectors)
 lightflow replay --log_id=<id> --stage=<stage> [--payload='{...}'] [--state_dir=<dir>]
 
@@ -237,8 +238,8 @@ lightflow status --log_id=<id> [--state_dir=<dir>] [--verbose] --json
 
 Append `--json` (or `--json=true`; disable with `--json=false`/`--no-json`) to any CLI command:
 - **Stream isolation**: Both `sys.stdout` and OS fd `1` redirect to `stderr`, so banners and action `print()` calls never corrupt `stdout`.
-- **Single strict JSON envelope**: Every exit (`0`–`6` and `130`; malformed `--json=<invalid>` prints to `stderr` and exits `1`) emits one RFC 8259 JSON object (`allow_nan=False`, non-finite floats -> `null`) with `schema_version` (`1`), `command`, `exit_code`, `state`, and `error` (`null` on exits `0`, `2`, `5`, `6`, and `status --json` on a live `RUNNING` run with exit `4`), plus redacted command fields (`stages`, `failed_reasons`, `outputs`, `paused_gates`, `dispatched` with `receipts` and optional `dispatch_root_mismatch`/`stale_bundle_stages`, `waiting_stages`, `resume_command`, `env_note`, `payload`/`stamps` incl. `reason` under `status --verbose`, `rewound_stages`/`cleared_outputs`/`restored_top_level_keys`/`removed_top_level_keys`/`already_rewound` under `rewind`, `stage`/`stage_kind`/`passport_mutated`/`output`/`rendered`/`condition_met`/`post_condition_passed`/`protected_paths_verified`/`reason` (`WOULD_SKIP`) under `replay`, `summary` (incl. `blocked`)/`would_fail_stages`/`effects`/`loops` (full redacted collector `output`; human `dry_run` caps at 600 chars) under `dry_run`, `runs`/`orphan_locks` under `list`, `mermaid` under `render`, `output_path`/`html` under `visualize`, and `cleaned_state`/`cleaned_dispatch` under `cleanup`).
-- **Exit code preservation**: Process exit codes (`0`–`6`, `130`) are unchanged; `--help`/`-h`/`help` disables `--json`.
+- **Single strict JSON envelope**: Every exit (`0`–`7` and `130`; malformed `--json=<invalid>` prints to `stderr` and exits `1`) emits one RFC 8259 JSON object (`allow_nan=False`, non-finite floats -> `null`) with `schema_version` (`1`), `command`, `exit_code`, `state`, and `error` (`null` on exits `0`, `2`, `5`, `6`, `7`, and `status --json` on a live `RUNNING` run with exit `4`), plus redacted command fields (`stages`, `failed_reasons`, `outputs`, `paused_gates`, `dispatched` with `manifest_sha256`, `receipts`, and optional `dispatch_root_mismatch`/`stale_bundle_stages`, `next_python_stages` on exit `7`, `waiting_stages`, `resume_command`, `env_note`, `payload`/`stamps` incl. `reason` under `status --verbose`, `rewound_stages`/`cleared_outputs`/`restored_top_level_keys`/`removed_top_level_keys`/`already_rewound` under `rewind`, `stage`/`stage_kind`/`passport_mutated`/`output`/`rendered`/`condition_met`/`post_condition_passed`/`protected_paths_verified`/`reason` (`WOULD_SKIP`) under `replay`, `summary` (incl. `blocked`)/`would_fail_stages`/`effects`/`loops` (list of per-loop objects with full redacted collector `output`; human `dry_run` caps at 600 chars) under `dry_run`, `runs`/`orphan_locks` under `list`, `mermaid` under `render`, `output_path`/`html` under `visualize`, and `cleaned_state`/`cleaned_dispatch` under `cleanup`).
+- **Exit code preservation**: Process exit codes (`0`–`7`, `130`) are unchanged; `--help`/`-h`/`help` disables `--json`.
 
 ### Process Exit Codes
 
@@ -252,7 +253,8 @@ Both `start`/`resume` and `status` exit with the code corresponding to the run's
 | `3` | No saved state found for `--log_id` (`status`, `resume`, `rewind`, `replay`). | Check `lightflow list` or run `lightflow start`. |
 | `4` | Another process holds the run's advisory lock. | Wait for it to finish, then check `lightflow status`. |
 | `5` | Waiting: a `polling_policy` stage yielded (timeout, `--max_poll_wait_seconds`, or `max_attempts`) before its condition held. | Surface printed `Instructions:` and run `resume` once ready (`--max_poll_wait_seconds=0` probes once). |
-| `6` | Dispatched: `subagent_action` stage(s) handed off (`dispatch_<id>.json` + `run_<id>.py`). Precedence: `1 > 6 > 2 > 5`. | Execute `run_workflow` / spawn subagents + write `result_<stage>.json` (or `--stage=<name> --payload=...` / `--status=FAILED`), then run `lightflow resume`. |
+| `6` | Dispatched: `subagent_action` stage(s) handed off (`dispatch_<id>.json` + `run_<id>.py`). Precedence: `1 > 6 > 7 > 2 > 5`. | Execute `run_workflow` (auto-chains consecutive subagent batches) or spawn subagents + write `result_<stage>.json` (or `--stage=<name> --payload=...` / `--status=FAILED`), then run `lightflow resume` if not yet completed. |
+| `7` | Stopped before Python/polling stage or Python rollback (`resume --stop_before_python`). | Run the printed `lightflow resume` command in the host shell. |
 
 ### Actionable `dry_run` Diagnostics
 

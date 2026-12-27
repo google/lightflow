@@ -54,11 +54,16 @@ def parse_positive_int(raw: str) -> int:
 def parse_positive_int(raw: str, *, max_digits: int = 18) -> int:
   if not isinstance(raw, str):
     raise TypeError("raw must be a string")
+  if isinstance(max_digits, bool) or not isinstance(max_digits, int) or max_digits < 1:
+    raise ValueError("max_digits must be a positive integer")
   stripped = raw.strip()
   if not stripped or len(stripped) > max_digits:
-    raise ValueError(f"invalid positive integer length: {raw!r}")
+    raise ValueError(
+        f"invalid positive integer length (expected 1..{max_digits} digits,"
+        f" got {len(stripped)})"
+    )
   if not stripped.isascii() or not stripped.isdigit():
-    raise ValueError(f"invalid positive integer: {raw!r}")
+    raise ValueError("invalid positive integer: expected ASCII digits")
   value = int(stripped)
   if value <= 0:
     raise ValueError("must be positive")

@@ -72,6 +72,17 @@ class SubagentDispatchSuspended(Exception):
   """Raised when the workflow dispatches subagent_action stage(s) (exit 6)."""
 
 
+class RollbackDeferredError(Exception):
+  """Raised when `stop_before_python` defers a stage's `rollback_action`."""
+
+  def __init__(self, stage_name: str):
+    super().__init__(
+        f"Stage '{stage_name}' requires rollback_action execution (deferred by"
+        " --stop_before_python)."
+    )
+    self.stage_name = stage_name
+
+
 # pylint: enable=g-bad-exception-name
 
 
@@ -624,7 +635,7 @@ def _extract_dict_key_refs(
       _record(node.args[0].value)
     elif include_optional and isinstance(node, ast.Compare):
       left_node: ast.AST = node.left
-      if len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+      if isinstance(node.ops[0], (ast.In, ast.NotIn)):
         while isinstance(left_node, ast.UnaryOp) and isinstance(
             left_node.op, ast.Invert
         ):
@@ -1117,8 +1128,7 @@ def unparse_cel(node: ast.AST) -> str:
       # Preserve `(not x) in container` without triggering `SafeCelEvaluator`'s
       # leading-`ast.Invert` membership negation (`!x in container`).
       if (
-          len(sub.ops) == 1
-          and isinstance(sub.ops[0], (ast.In, ast.NotIn))
+          isinstance(sub.ops[0], (ast.In, ast.NotIn))
           and isinstance(sub.left, ast.UnaryOp)
           and isinstance(sub.left.op, ast.Not)
       ):
@@ -1165,11 +1175,7 @@ def unparse_cel(node: ast.AST) -> str:
 
 def _safe_mul(left: Any, right: Any) -> Any:
   """Multiplies values while capping sequence repetition to prevent OOM DoS."""
-  if isinstance(left, bool) or isinstance(right, bool):
-    raise TypeError(
-        "Operator '*' is not supported for boolean operands, got"
-        f" {type(left).__name__} and {type(right).__name__}."
-    )
+  _reject_bool_numeric("*", left, right)
   if isinstance(left, (str, bytes, list, tuple)) and isinstance(right, int):
     if len(left) * max(right, 0) > _MAX_SEQUENCE_REPEAT:
       raise ValueError(
@@ -1185,12 +1191,36 @@ def _safe_mul(left: Any, right: Any) -> Any:
   return _cap_result(operator.mul(left, right))
 
 
+def _reject_bool_numeric(op_sym: str, left: Any, right: Any) -> None:
+  """Rejects Python's `bool`-is-`int` coercion in arithmetic ops."""
+  if isinstance(left, bool) or isinstance(right, bool):
+    raise TypeError(
+        f"Operator '{op_sym}' does not support bool operands, got"
+        f" {type(left).__name__} and {type(right).__name__}."
+    )
+
+
+def _safe_unary_num(op_sym: str, op_fn: Any) -> Any:
+  """Builds a unary numeric operator rejecting `bool`-as-`int` coercion."""
+
+  def _apply(val: Any) -> Any:
+    if isinstance(val, bool):
+      raise TypeError(
+          f"Unary operator '{op_sym}' does not support bool operand."
+      )
+    return op_fn(val)
+
+  return _apply
+
+
 def _safe_add(left: Any, right: Any) -> Any:
   """Adds two values, coercing numeric/boolean primitives onto a str."""
   if isinstance(left, str) and isinstance(right, (int, float, bool)):
     right = _cel_str(right)
   elif isinstance(right, str) and isinstance(left, (int, float, bool)):
     left = _cel_str(left)
+  else:
+    _reject_bool_numeric("+", left, right)
   if isinstance(left, (str, bytes, list, tuple)) and isinstance(
       right, (str, bytes, list, tuple)
   ):
@@ -1199,6 +1229,46 @@ def _safe_add(left: Any, right: Any) -> Any:
           f"Expression result exceeds maximum length ({_MAX_RESULT_CHARS})."
       )
   return _cap_result(operator.add(left, right))
+
+
+def _safe_sub(left: Any, right: Any) -> Any:
+  """Subtracts two numeric values without `bool`-as-`int` coercion."""
+  _reject_bool_numeric("-", left, right)
+  return operator.sub(left, right)
+
+
+def _safe_div(left: Any, right: Any) -> Any:
+  """Divides two numeric values without `bool`-as-`int` coercion."""
+  _reject_bool_numeric("/", left, right)
+  return operator.truediv(left, right)
+
+
+def _safe_eq(left: Any, right: Any) -> bool:
+  """Checks equality without treating Python `bool` as equal to `int`/`float`."""
+  if isinstance(left, bool) != isinstance(right, bool):
+    return False
+  return bool(operator.eq(left, right))
+
+
+def _safe_ne(left: Any, right: Any) -> bool:
+  """Checks inequality without treating Python `bool` as equal to `int`/`float`."""
+  return not _safe_eq(left, right)
+
+
+def _safe_ord_cmp(op_sym: str, op_fn: Any) -> Any:
+  """Builds an ordering comparator that rejects mixed `bool`/number pairs."""
+
+  def _cmp(a: Any, b: Any) -> bool:
+    if a is None or b is None:
+      return False
+    if isinstance(a, bool) != isinstance(b, bool):
+      raise TypeError(
+          f"Operator '{op_sym}' cannot compare {type(a).__name__} and"
+          f" {type(b).__name__}."
+      )
+    return bool(op_fn(a, b))
+
+  return _cmp
 
 
 def _safe_replace(obj: str, args: list[Any]) -> str:
@@ -1299,24 +1369,16 @@ class SafeCelEvaluator:
   # pylint: disable=g-long-ternary
   OPERATOR_MAP = {
       ast.Add: _safe_add,
-      ast.Sub: operator.sub,
+      ast.Sub: _safe_sub,
       ast.Mult: _safe_mul,
-      ast.Div: operator.truediv,
+      ast.Div: _safe_div,
       ast.Mod: _safe_mod,
-      ast.Eq: operator.eq,
-      ast.NotEq: operator.ne,
-      ast.Lt: (
-          lambda a, b: False if a is None or b is None else operator.lt(a, b)
-      ),
-      ast.LtE: (
-          lambda a, b: False if a is None or b is None else operator.le(a, b)
-      ),
-      ast.Gt: (
-          lambda a, b: False if a is None or b is None else operator.gt(a, b)
-      ),
-      ast.GtE: (
-          lambda a, b: False if a is None or b is None else operator.ge(a, b)
-      ),
+      ast.Eq: _safe_eq,
+      ast.NotEq: _safe_ne,
+      ast.Lt: _safe_ord_cmp("<", operator.lt),
+      ast.LtE: _safe_ord_cmp("<=", operator.le),
+      ast.Gt: _safe_ord_cmp(">", operator.gt),
+      ast.GtE: _safe_ord_cmp(">=", operator.ge),
       ast.In: lambda a, b: a in b if b is not None else False,
       ast.NotIn: lambda a, b: a not in b if b is not None else True,
   }
@@ -1325,8 +1387,8 @@ class SafeCelEvaluator:
   UNARY_OP_MAP = {
       ast.Not: operator.not_,
       ast.Invert: operator.not_,
-      ast.USub: operator.neg,
-      ast.UAdd: operator.pos,
+      ast.USub: _safe_unary_num("-", operator.neg),
+      ast.UAdd: _safe_unary_num("+", operator.pos),
   }
 
   def __init__(
@@ -1588,7 +1650,7 @@ class SafeCelEvaluator:
     """Evaluates chained comparisons and negated `in`/`not in` checks."""
     negate_membership = False
     left_node = node.left
-    if len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+    if isinstance(node.ops[0], (ast.In, ast.NotIn)):
       while isinstance(left_node, ast.UnaryOp) and isinstance(
           left_node.op, ast.Invert
       ):

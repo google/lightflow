@@ -38,6 +38,7 @@ MissingFieldError = engine.MissingFieldError
 StageTimeoutError = engine.StageTimeoutError
 OperatorActionSuspended = engine.OperatorActionSuspended
 SubagentDispatchSuspended = engine.SubagentDispatchSuspended
+RollbackDeferredError = engine.RollbackDeferredError
 SubagentDispatchRequest = engine.SubagentDispatchRequest
 SubagentDispatchReceipt = engine.SubagentDispatchReceipt
 SubagentDispatchBundle = engine.SubagentDispatchBundle
@@ -64,12 +65,14 @@ LightflowStateNotFoundError = lib.LightflowStateNotFoundError
 LightflowRunningError = lib.LightflowRunningError
 LightflowWaitingError = lib.LightflowWaitingError
 LightflowSubagentDispatchedError = lib.LightflowSubagentDispatchedError
+LightflowStoppedBeforePythonError = lib.LightflowStoppedBeforePythonError
 EXIT_FAILED = lib.EXIT_FAILED
 EXIT_SUSPENDED = lib.EXIT_SUSPENDED
 EXIT_NO_STATE = lib.EXIT_NO_STATE
 EXIT_RUNNING = lib.EXIT_RUNNING
 EXIT_WAITING = lib.EXIT_WAITING
 EXIT_DISPATCHED = lib.EXIT_DISPATCHED
+EXIT_STOPPED_BEFORE_PYTHON = lib.EXIT_STOPPED_BEFORE_PYTHON
 
 Lightflow = schema.Lightflow
 Stage = schema.Stage
@@ -101,6 +104,7 @@ __all__ = [
     "EXIT_FAILED",
     "EXIT_NO_STATE",
     "EXIT_RUNNING",
+    "EXIT_STOPPED_BEFORE_PYTHON",
     "EXIT_SUSPENDED",
     "EXIT_WAITING",
     "EngineError",
@@ -112,6 +116,7 @@ __all__ = [
     "LightflowRunnerCLI",
     "LightflowRunningError",
     "LightflowStateNotFoundError",
+    "LightflowStoppedBeforePythonError",
     "LightflowSubagentDispatchedError",
     "LightflowWaitingError",
     "LoopCollectorSpec",
@@ -127,6 +132,7 @@ __all__ = [
     "RepeatUntilBlock",
     "Resolution",
     "RetryPolicy",
+    "RollbackDeferredError",
     "SafeCelEvaluator",
     "Stage",
     "StageTimeoutError",

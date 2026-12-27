@@ -106,11 +106,26 @@ def generate_status_mermaid(
     is_loop_node = (stage.HasField("repeat_until") and stage.repeat_until) or (
         loop_metadata is not None and loop_metadata.is_collector(name)
     )
+    poll_policy = (
+        stage.polling_policy if stage.HasField("polling_policy") else None
+    )
     if stage.HasField("python_action") and stage.python_action:
+      poll_tag = ", polling_policy" if poll_policy is not None else ""
       node_str = (
           f'{indent}{node_id}["{desc} (python_action:'
-          f' {stage.python_action.action_id}){rollback_suffix}"]'
+          f' {stage.python_action.action_id}{poll_tag}){rollback_suffix}"]'
       )
+    elif poll_policy is not None:
+      tick_action = (
+          poll_policy.poll_tick_action
+          if poll_policy.HasField("poll_tick_action")
+          else None
+      )
+      tick_act = tick_action.action_id if tick_action is not None else ""
+      poll_label = (
+          f"polling_policy: {tick_act}" if tick_act else "polling_policy"
+      )
+      node_str = f'{indent}{node_id}["{desc} ({poll_label}){rollback_suffix}"]'
     elif stage.HasField("operator_action"):
       node_str = (
           f'{indent}{node_id}{{"{desc} (operator_action){rollback_suffix}"}}'

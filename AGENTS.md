@@ -39,7 +39,8 @@ lightflow resume --log_id=my_run --stage=<subagent_stage> --status=FAILED --erro
 lightflow resume --log_id=my_run --stage=<subagent_stage> --redispatch
 
 # 6. Pipeline R&D iteration without discarding upstream work:
-#    `replay` tests one stage read-only against cached Passport outputs (never writes passport.json or dispatch files);
+#    `replay` runs/renders one stage against cached Passport outputs without modifying passport.json or dispatch files
+#    (note: `python_action` still executes external side effects);
 #    `rewind` invalidates a stage (including `<loop>__<i>__<inner>` or an outer `repeat_until` loop) + downstream dependents so `resume` re-runs only from there
 lightflow replay --log_id=my_run --stage=<stage> [--payload='{...}']
 lightflow rewind --log_id=my_run --from_stage=<stage> [--comment="..."]
@@ -64,8 +65,10 @@ lightflow rewind --log_id=my_run --from_stage=<stage> [--comment="..."]
     approval. Follow the printed handoff:
     -   In **Antigravity (`agy`) / `run_workflow` hosts**: invoke
         `run_workflow(ScriptPath=".../run_<id>.py", ...)` directly (never run
-        `run_<id>.py` with `python3`), wait for it to finish, then run bare
-        `lightflow resume --log_id=<id>`.
+        `run_<id>.py` with `python3`). It auto-chains consecutive subagent
+        batches; check its `Logs` when it finishes — if completed you are done,
+        otherwise follow the printed next step (surface any `exit 2` gate, fix
+        any `exit 1` failure, or run the printed `resume` command).
     -   In **Claude Code (`Agent`) / Codex (`spawn_agent`) / other subagent
         hosts**: read `dispatch_<id>.json`, spawn an isolated subagent per stage
         honoring `toolset` (`READ_WRITE` default; `READ_ONLY` -> `Explore` /
@@ -95,8 +98,9 @@ lightflow rewind --log_id=my_run --from_stage=<stage> [--comment="..."]
     **out of `protected_paths`** (reserve `protected_paths` for immutable
     rubrics/fixtures that `READ_WRITE` subagents must not touch, and use
     isolated worktrees / `workspace: branch` for concurrent runs), test single
-    stages read-only with `lightflow replay --log_id=<id> --stage=<stage>`, and
-    invalidate from an edited stage onward with
+    stages without modifying `passport.json` using
+    `lightflow replay --log_id=<id> --stage=<stage>` (Python side effects still
+    run), and invalidate from an edited stage onward with
     `lightflow rewind --log_id=<id> --from_stage=<stage>` followed by `resume`.
     For bounded `repeat_until` loops (expanded to `<loop>__<i>__<inner>` stages
     plus collector `<loop>`), if a loop exhausts `max_iterations` under

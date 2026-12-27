@@ -140,6 +140,16 @@ if TYPE_CHECKING:
     ) -> None:
       ...
 
+    def record_stopped_before_python_stage(
+        self, stage_name: str, *, is_rollback: bool = False
+    ) -> None:
+      ...
+
+    def _discard_in_flight_pending_stamp(
+        self, passport: schema.Passport, stage_name: str
+    ) -> None:
+      ...
+
     def _flush_notifications(
         self, pending_notifications: list[tuple[str, str]]
     ) -> None:
@@ -288,6 +298,17 @@ class _ParallelRun:
         except SubagentDispatchSuspended:
           # Deferred until wave-end atomic snapshot + SUBAGENT_DISPATCH commit.
           suspended = True
+        except cel_lite.RollbackDeferredError as rb_err:
+          pending_notifications.clear()
+          self._engine._discard_in_flight_pending_stamp(
+              self._passport, stage_name
+          )
+          if self._save_callback:
+            self._save_callback(self._passport)
+          self._engine.record_stopped_before_python_stage(
+              rb_err.stage_name, is_rollback=True
+          )
+          suspended = True
         except (StageTimeoutError, EngineError) as err:
           self._engine._ensure_failed_stamp(self._passport, stage_name, err)
           if self._save_callback:
@@ -372,6 +393,16 @@ class _ParallelRun:
       if worker is not None:
         worker.join(timeout=1.0)
       if exc is not None:
+        if isinstance(exc, cel_lite.RollbackDeferredError):
+          with self._state_lock:
+            self._engine._discard_in_flight_pending_stamp(
+                self._passport, stage_name
+            )
+            self._engine.record_stopped_before_python_stage(
+                exc.stage_name, is_rollback=True
+            )
+            _try_save()
+          continue
         if isinstance(exc, (StageTimeoutError, EngineError)):
           with self._state_lock:
             self._engine._ensure_failed_stamp(self._passport, stage_name, exc)

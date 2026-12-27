@@ -332,13 +332,16 @@ class RewindMixin(state_lib.CLIRunnerHost):
         except engine.EngineError as e:
           raise engine.EngineError(f"Compilation Error: {e}") from e
 
-        engine.check_shrunk_loop_orphans(runner.loop_metadata, passport)
-
         rewind_roots = _resolve_rewind_roots(runner, ordered_stages, norm_from)
         rewind_roots_set = set(rewind_roots)
         rewind_all_set = set(rewind_roots)
         for root in rewind_roots:
           rewind_all_set.update(runner.get_downstream_dependents(root))
+        engine.check_shrunk_loop_orphans(
+            runner.loop_metadata,
+            passport,
+            disallowed_completed_loops=rewind_all_set,
+        )
         rewind_all_ordered = [s for s in ordered_stages if s in rewind_all_set]
 
         latest_stamp = engine.latest_stamps_by_stage(passport.stamps)
@@ -435,7 +438,10 @@ class RewindMixin(state_lib.CLIRunnerHost):
             include_lightflow=not passport.lightflow_path,
         )
         env_note = status_view_lib.env_preservation_note(
-            explicit_state_dir=bool(norm_state_dir)
+            explicit_state_dir=bool(norm_state_dir),
+            include_dispatch_dir=status_view_lib.workflow_has_subagent_stages(
+                runner.lightflow
+            ),
         )
         _print_rewind_summary(
             workflow_name=workflow_proto.name,

@@ -31,7 +31,7 @@ import shutil
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Literal, NamedTuple, Optional, TYPE_CHECKING
+from typing import Any, Callable, Literal, NamedTuple, NoReturn, Optional, TYPE_CHECKING
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 fcntl: Any = None
@@ -154,6 +154,32 @@ class LightflowSubagentDispatchedError(Exception):
     self.bundle = bundle
 
 
+class LightflowStoppedBeforePythonError(Exception):
+  """Raised when `--stop_before_python` halts before a Python/polling stage.
+
+  Not a failure (exit 7): an offline or sandboxed runner reached a stage (or
+  deferred rollback) that needs user Python execution in the host shell.
+
+  Attributes:
+    already_reported: True when the raiser already printed a full footer.
+    next_python_stages: Tuple of stage names awaiting host-shell execution.
+    env_note: Optional trailing reminder to preserve custom environment vars.
+  """
+
+  def __init__(
+      self,
+      message: str,
+      *,
+      already_reported: bool = False,
+      next_python_stages: Sequence[str] = (),
+      env_note: str = "",
+  ):
+    super().__init__(message)
+    self.already_reported = already_reported
+    self.next_python_stages = tuple(next_python_stages)
+    self.env_note = env_note
+
+
 # Process exit code for a failed run, compile error, or other error.
 EXIT_FAILED = 1
 
@@ -175,9 +201,13 @@ EXIT_WAITING = 5
 # to an external subagent runner.
 EXIT_DISPATCHED = 6
 
+# Process exit code when `resume --stop_before_python` paused cleanly before a
+# Python action, polling stage, or rollback action.
+EXIT_STOPPED_BEFORE_PYTHON = 7
+
 # Re-export JSON CLI output helpers from `json_output` for backwards compat.
 JSON_SCHEMA_VERSION = json_output.JSON_SCHEMA_VERSION
-LIGHTFLOW_VERSION = "0.9.7"
+LIGHTFLOW_VERSION = "0.9.8"
 LAST_PROGRESS_RE = json_output.LAST_PROGRESS_RE
 resume_cmd_with_state_dir = json_output.resume_cmd_with_state_dir
 extract_json_flag = json_output.extract_json_flag
@@ -1192,17 +1222,23 @@ def runnable_pending_stages(
     stamps: Any,
     *,
     blocked_stages: Collection[str] = (),
+    include_unstarted: bool = False,
 ) -> list[str]:
-  """Lists unblocked stages with a runnable PENDING stamp (in-flight, REARMED, POLL_RESUME)."""
+  """Lists unblocked runnable PENDING (and optionally unstarted) stages."""
   blocked = set(blocked_stages)
   latest = engine.latest_stamps_by_stage(stamps)
   return [
       stage_name
       for stage_name in ordered_stages
       if stage_name not in blocked
-      and (stamp := latest.get(stage_name)) is not None
-      and effective_status_name(stamp) == "PENDING"
-      and not engine.is_subagent_dispatch_stamp(stamp)
+      and (
+          (include_unstarted and stage_name not in latest)
+          or (
+              (stamp := latest.get(stage_name)) is not None
+              and effective_status_name(stamp) == "PENDING"
+              and not engine.is_subagent_dispatch_stamp(stamp)
+          )
+      )
   ]
 
 
@@ -1259,6 +1295,65 @@ def continue_command(
   if isinstance(cli_state_dir, str) and cli_state_dir:
     args.append(f"--state_dir={shlex.quote(cli_state_dir)}")
   return " ".join(args)
+
+
+def _abs_cli_path(raw: Any) -> Optional[str]:
+  """Returns normalized absolute path for non-empty NUL-free `raw`, or None."""
+  if not isinstance(raw, str) or not raw or "\x00" in raw:
+    return None
+  return os.path.abspath(os.path.expanduser(raw))
+
+
+def continue_exec_argv(
+    runner: Any,
+    log_id: str,
+    *,
+    include_lightflow: bool,
+    max_concurrency: Optional[int] = None,
+    max_poll_wait_seconds: Optional[int] = None,
+) -> list[str]:
+  """Builds direct executable argv for headless `resume` chaining, or `[]`."""
+  if not isinstance(log_id, str) or not log_id:
+    return []
+  try:
+    raw_prefix = runner.resume_exec_argv()
+  except Exception:  # pylint: disable=broad-exception-caught
+    return []
+  if (
+      not isinstance(raw_prefix, (list, tuple))
+      or not raw_prefix
+      or not all(isinstance(tok, str) and tok for tok in raw_prefix)
+      or not os.path.isabs(raw_prefix[0])
+  ):
+    return []
+  args = list(raw_prefix) + ["resume"]
+  if include_lightflow:
+    manifest_abs = _abs_cli_path(getattr(runner, "lightflow_path", ""))
+    if manifest_abs is None:
+      return []
+    args.append(f"--lightflow={manifest_abs}")
+  args.append(f"--log_id={log_id}")
+  cli_state_dir = getattr(runner, "cli_state_dir", None)
+  if isinstance(cli_state_dir, str) and cli_state_dir:
+    state_abs = _abs_cli_path(cli_state_dir)
+    if state_abs is None:
+      return []
+    args.append(f"--state_dir={state_abs}")
+  for flag, val, lo, hi in (
+      ("--max_concurrency", max_concurrency, 1, engine.MAX_CONCURRENCY_LIMIT),
+      ("--max_poll_wait_seconds", max_poll_wait_seconds, 0, None),
+  ):
+    if val is None:
+      continue
+    if (
+        not isinstance(val, int)
+        or isinstance(val, bool)
+        or val < lo
+        or (hi is not None and val > hi)
+    ):
+      return []
+    args.append(f"{flag}={val}")
+  return [] if any("\x00" in tok for tok in args) else args
 
 
 def format_declared_effects_lines(
@@ -1927,7 +2022,10 @@ def _summarise_run(
   states = {effective_status_name(st) for st in latest.values()}
   state = _precedence_run_state(states, running=running)
   if state is None:
-    if "BLOCKED" in states:
+    if "BLOCKED" in states or (
+        "PENDING" in states
+        and any(engine.is_rearmed_stamp(st) for st in latest.values())
+    ):
       state = "INCOMPLETE"
     elif "PENDING" in states or not states:
       state = "STARTED"
@@ -2065,6 +2163,15 @@ def run_cli_harness(
       exit_code = EXIT_DISPATCHED
       should_exit = True
       default_state = "DISPATCHED"
+    except LightflowStoppedBeforePythonError as e:
+      if not json_mode and not e.already_reported:
+        print(f"\n{e}")
+        if getattr(e, "env_note", ""):
+          print(e.env_note)
+      exit_code = EXIT_STOPPED_BEFORE_PYTHON
+      should_exit = True
+      default_state = "STOPPED_BEFORE_PYTHON"
+      default_env_note = getattr(e, "env_note", "") or ""
     except LightflowAlreadyCompletedError as e:
       if not json_mode:
         print(f"\n{e}")
@@ -2191,6 +2298,7 @@ class CLIRunnerHost:
         env_note: str = "",
         bundle: Any = None,
         resume_command: Optional[str] = None,
+        next_python_stages: Sequence[str] = (),
     ) -> None:
       ...
 
@@ -2202,7 +2310,22 @@ class CLIRunnerHost:
         pm: PassportManager,
         *,
         on_before_ingest: Optional[Callable[[], None]] = None,
+        deferred_rollback_out: Optional[list[str]] = None,
+        deferred_sibling_out: Optional[list[str]] = None,
     ) -> list[str]:
+      ...
+
+    def _handle_stopped_before_python_outcome(
+        self,
+        runner: engine.LightflowEngine,
+        ordered_stages: list[str],
+        passport: schema.Passport,
+        pm: PassportManager,
+        *,
+        next_python_stages: Sequence[str],
+        paused: Sequence[str] = (),
+        yielded: Sequence[str] = (),
+    ) -> NoReturn:
       ...
 
     def _execute_engine_loop(
@@ -2214,6 +2337,7 @@ class CLIRunnerHost:
         *,
         max_poll_wait_seconds: Optional[int] = None,
         max_concurrency: Optional[int] = None,
+        deferred_rollbacks: Sequence[str] = (),
     ) -> None:
       ...
 

@@ -681,6 +681,9 @@ class RepeatUntilCliTest(_cli_test_base.ParallelCliTestBase):
     manifest = os.path.join(
         oss_root, "examples", "adversarial_code_hardening", "lightflow.yaml"
     )
+    expected_rubric = os.path.realpath(
+        os.path.join(os.path.dirname(manifest), "rubric.md")
+    )
     cli_state = os.path.join(self.temp_dir, "cl4_hero_state")
     work_dir = os.path.join(self.temp_dir, "cl4_hero_work")
     os.makedirs(cli_state, exist_ok=True)
@@ -690,6 +693,8 @@ class RepeatUntilCliTest(_cli_test_base.ParallelCliTestBase):
     def _reviewer(req: Any) -> dict[str, Any]:
       calls.append(req.stage_name)
       self.assertEqual(req.toolset, "READ_ONLY")
+      self.assertEqual(len(req.context_files), 2)
+      self.assertIn(expected_rubric, req.context_files)
       if req.stage_name == "harden__1__review":
         self.assertIn("Pass 1/4 (correctness)", req.role)
         self.assertIn("none (initial pass)", req.prompt)
@@ -763,7 +768,7 @@ class RepeatUntilCliTest(_cli_test_base.ParallelCliTestBase):
     with open(manifest, "r", encoding="utf-8") as f:
       base_yaml = f.read()
     # Keep protected_paths valid in temp copy.
-    for fn in ("actions.py",):
+    for fn in ("actions.py", "rubric.md"):
       src_fn = os.path.join(os.path.dirname(manifest), fn)
       with open(src_fn, "r", encoding="utf-8") as sf:
         with open(os.path.join(bump_dir, fn), "w", encoding="utf-8") as df:
@@ -1087,6 +1092,104 @@ stages:
       html = f.read()
     self.assertIn("refine__1__step", html)
     self.assertIn("loop_metadata", html)
+
+  def test_status_probe_keeps_path_shrunk_completed_loop_and_blocked_collapse(
+      self,
+  ) -> None:
+    sd_root = os.path.join(self.temp_dir, "loop_ux_sd")
+    good_yaml = """
+name: loop_ux
+stages:
+  - name: refine
+    repeat_until:
+      max_iterations: 4
+      until: "payload.outputs.step.done == true"
+      stages:
+        - name: step
+          subagent_action:
+            prompt_template: "Pass ${loop.index}"
+"""
+    m_good = self._write("loop_ux/good.yaml", good_yaml)
+    m_bad = self._write(
+        "loop_ux/bad.yaml",
+        """
+name: loop_ux
+stages:
+  - name: bad
+    run_after: [missing]
+    subagent_action:
+      prompt_template: "x"
+""",
+    )
+    cli = lib.LightflowRunnerCLI(subagent_executor=lambda _: {"done": True})
+    with contextlib.redirect_stdout(io.StringIO()):
+      cli.start(lightflow=m_good, log_id="lp_ux", state_dir=sd_root)
+
+    m_incompat = self._write(
+        "loop_ux/incompat.yaml",
+        good_yaml.replace("step", "renamed_step"),
+    )
+    for probe_m in (m_bad, m_incompat):
+      with (
+          contextlib.redirect_stdout(io.StringIO()),
+          contextlib.redirect_stderr(io.StringIO()),
+          self.assertRaises(lib.LightflowRunFailedError),
+      ):
+        cli.status(log_id="lp_ux", lightflow=probe_m, state_dir=sd_root)
+      pp = lib.PassportManager("lp_ux", state_root=sd_root).load_passport()
+      self.assertIsNotNone(pp)
+      assert pp is not None
+      self.assertEqual(pp.lightflow_path, os.path.abspath(m_good))
+
+    with open(m_good, "w", encoding="utf-8") as f:
+      f.write(good_yaml.replace("max_iterations: 4", "max_iterations: 2"))
+    st_buf = io.StringIO()
+    st_err = io.StringIO()
+    with (
+        contextlib.redirect_stdout(st_buf),
+        contextlib.redirect_stderr(st_err),
+    ):
+      cli.status(log_id="lp_ux", state_dir=sd_root)
+    self.assertEqual(st_err.getvalue(), "")
+    self.assertIsNotNone(cli._last_json_result)
+    assert cli._last_json_result is not None
+    self.assertEqual(cli._last_json_result["state"], "COMPLETED")
+
+    m_blk = self._write(
+        "loop_ux/blk.yaml",
+        """
+name: loop_blk
+stages:
+  - name: prep
+    post_condition: "false"
+    subagent_action:
+      prompt_template: "Prep"
+  - name: lp
+    run_after: [prep]
+    repeat_until:
+      max_iterations: 3
+      until: "payload.outputs.step.done == true"
+      stages:
+        - name: step
+          subagent_action:
+            prompt_template: "S"
+""",
+    )
+    with (
+        contextlib.redirect_stdout(io.StringIO()),
+        self.assertRaises(lib.LightflowRunFailedError),
+    ):
+      cli.start(lightflow=m_blk, log_id="lp_blk", state_dir=sd_root)
+    blk_buf = io.StringIO()
+    with (
+        contextlib.redirect_stdout(blk_buf),
+        self.assertRaises(lib.LightflowRunFailedError),
+    ):
+      cli.status(log_id="lp_blk", state_dir=sd_root)
+    self.assertIn(
+        "⛔ lp: iterations 1..3 blocked (3 iterations, 3 stages)",
+        blk_buf.getvalue(),
+    )
 
 
 if __name__ == "__main__":

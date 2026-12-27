@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import json
 import os
 import sys
@@ -58,12 +58,14 @@ LightflowStateNotFoundError = state_lib.LightflowStateNotFoundError
 LightflowRunningError = state_lib.LightflowRunningError
 LightflowWaitingError = state_lib.LightflowWaitingError
 LightflowSubagentDispatchedError = state_lib.LightflowSubagentDispatchedError
+LightflowStoppedBeforePythonError = state_lib.LightflowStoppedBeforePythonError
 EXIT_FAILED = state_lib.EXIT_FAILED
 EXIT_SUSPENDED = state_lib.EXIT_SUSPENDED
 EXIT_NO_STATE = state_lib.EXIT_NO_STATE
 EXIT_RUNNING = state_lib.EXIT_RUNNING
 EXIT_WAITING = state_lib.EXIT_WAITING
 EXIT_DISPATCHED = state_lib.EXIT_DISPATCHED
+EXIT_STOPPED_BEFORE_PYTHON = state_lib.EXIT_STOPPED_BEFORE_PYTHON
 PassportManager = state_lib.PassportManager
 resolve_lightflow_path = state_lib.resolve_lightflow_path
 effective_status_name = state_lib.effective_status_name
@@ -109,6 +111,10 @@ class LightflowRunnerCLI(
       * Exit 6 (DISPATCHED): One or more `subagent_action` stages were
         dispatched for isolated subagent execution. Follow the printed handoff
         instructions, then run `resume` to auto-ingest results and continue.
+      * Exit 7 (STOPPED_BEFORE_PYTHON): Returned by `resume
+        --stop_before_python` when the next runnable stage is a `python_action`,
+        `polling_policy`, or `rollback_action`. Run `resume` without
+        `--stop_before_python` in the host shell to continue.
       * Exit 1 (FAILED / REPAIR): A stage failed, a gate was rejected, or a
         `subagent_action` stage is queued for repair (`REPAIR`). Fix any root
         cause and run `resume` (never `start --force`, which wipes the Passport
@@ -117,6 +123,7 @@ class LightflowRunnerCLI(
     - resume [--lightflow=<path>] --log_id=<id> [--state_dir=<dir>]
       [--stage=<gate_or_subagent> --resolution=APPROVE|REJECT
       --status=COMPLETED|FAILED --error=<msg> --redispatch
+      --stop_before_python
       --payload='{...}' | --payload=@file.json | --payload_file=<file.json>]
       [--max_concurrency=<1..64>] [--max_poll_wait_seconds=<N>]
       [--cascade=false]:
@@ -171,7 +178,8 @@ class LightflowRunnerCLI(
   Global Flag:
     - `--json`: Supported on every subcommand. Routes human progress logs to
       stderr and emits a single versioned JSON envelope (`schema_version: 1`)
-      on stdout while preserving the exact exit-code contract (0/1/2/3/4/5/6).
+      on stdout while preserving the exact exit-code contract
+      (0/1/2/3/4/5/6/7).
   """
 
   def __init__(
@@ -205,6 +213,7 @@ class LightflowRunnerCLI(
       env_note: str = "",
       bundle: Any = None,
       resume_command: Optional[str] = None,
+      next_python_stages: Sequence[str] = (),
   ) -> None:
     """Captures redacted structured run output for `--json` CLI mode."""
     latest = engine.latest_stamps_by_stage(passport.stamps)
@@ -243,7 +252,10 @@ class LightflowRunnerCLI(
       eff_env_note = env_note
     elif state != "COMPLETED":
       eff_env_note = status_view_lib.env_preservation_note(
-          explicit_state_dir=bool(cli_sd)
+          explicit_state_dir=bool(cli_sd),
+          include_dispatch_dir=status_view_lib.workflow_has_subagent_stages(
+              runner.lightflow
+          ),
       )
     else:
       eff_env_note = ""
@@ -271,6 +283,7 @@ class LightflowRunnerCLI(
         rejected=rejected,
         waiting=waiting,
         repairing=repairing,
+        next_python_stages=next_python_stages,
         error=error,
     )
 
@@ -376,6 +389,7 @@ class LightflowRunnerCLI(
             ordered_stages,
             passport.stamps,
             blocked_stages=blocked_by_waiters,
+            include_unstarted=True,
         )
     ):
       ordered_set = set(ordered_stages)
@@ -390,9 +404,32 @@ class LightflowRunnerCLI(
           and stage_name not in ordered_set
       )
       if paused_stages:
-        self._record_passport_json_result(
-            runner, ordered_stages, passport, pm, state="PAUSED"
+        env_line = status_view_lib.env_preservation_note(
+            explicit_state_dir=bool(getattr(runner, "cli_state_dir", None)),
+            include_dispatch_dir=status_view_lib.workflow_has_subagent_stages(
+                runner.lightflow
+            ),
         )
+        self._record_passport_json_result(
+            runner,
+            ordered_stages,
+            passport,
+            pm,
+            state="PAUSED",
+            env_note=env_line,
+        )
+        stages_by_name = {s.name: s for s in runner.lightflow.stages}
+        status_view_lib.print_paused_gates_status(
+            runner,
+            stages_by_name,
+            latest_stamp_by_stage,
+            paused_stages,
+            engine.payload_to_dict(passport.payload),
+            norm_state_dir=getattr(runner, "cli_state_dir", None),
+            loop_compat_error=None,
+        )
+        if env_line:
+          print(f"\n{env_line}")
         if len(paused_stages) == 1:
           raise LightflowAlreadyPausedError(
               "Lightflow is paused at operator action"
@@ -909,7 +946,10 @@ class LightflowRunnerCLI(
           f" {', '.join(yielded)} (re-polled on resume)."
       )
     env_line = status_view_lib.env_preservation_note(
-        explicit_state_dir=bool(getattr(runner, "cli_state_dir", None))
+        explicit_state_dir=bool(getattr(runner, "cli_state_dir", None)),
+        include_dispatch_dir=status_view_lib.workflow_has_subagent_stages(
+            runner.lightflow
+        ),
     )
     env_suffix = f"\n\n{env_line}" if env_line else ""
     self._record_passport_json_result(
@@ -1249,6 +1289,64 @@ class LightflowRunnerCLI(
     )
     raise LightflowRunFailedError(err_msg, already_reported=True)
 
+  def _handle_stopped_before_python_outcome(
+      self,
+      runner: engine.LightflowEngine,
+      ordered_stages: list[str],
+      passport: schema.Passport,
+      pm: PassportManager,
+      *,
+      next_python_stages: Sequence[str],
+      paused: Sequence[str] = (),
+      yielded: Sequence[str] = (),
+  ) -> NoReturn:
+    """Reports `--stop_before_python` pause, records JSON, and raises exit 7."""
+    if status_view_lib.record_program_digests(runner, passport):
+      pm.save_passport(passport)
+    resume_cmd = state_lib.continue_command(
+        runner,
+        pm.workflow_id,
+        include_lightflow=not passport.lightflow_path,
+    )
+    env_line = status_view_lib.env_preservation_note(
+        explicit_state_dir=bool(getattr(runner, "cli_state_dir", None)),
+        include_dispatch_dir=status_view_lib.workflow_has_subagent_stages(
+            runner.lightflow
+        ),
+    )
+    stage_list = ", ".join(next_python_stages)
+    headline = (
+        f"Paused before Python/polling/rollback stage(s): {stage_list}"
+        " (--stop_before_python)."
+    )
+    print(f"\n⏸️ {headline}")
+    if paused:
+      print(
+          f"  ⏸️ Also paused at operator gate(s): {', '.join(paused)}"
+          " (resolve after continuing in host shell)."
+      )
+    if yielded:
+      print(f"  ⏳ Also waiting on polling stage(s): {', '.join(yielded)}.")
+    print(f"  Continue in host shell with: {resume_cmd}")
+    if env_line:
+      print(f"  {env_line}")
+    self._record_passport_json_result(
+        runner,
+        ordered_stages,
+        passport,
+        pm,
+        state="STOPPED_BEFORE_PYTHON",
+        env_note=env_line,
+        resume_command=resume_cmd,
+        next_python_stages=next_python_stages,
+    )
+    raise LightflowStoppedBeforePythonError(
+        headline,
+        already_reported=True,
+        next_python_stages=next_python_stages,
+        env_note=env_line,
+    )
+
   def _execute_engine_loop(
       self,
       runner: engine.LightflowEngine,
@@ -1258,6 +1356,7 @@ class LightflowRunnerCLI(
       *,
       max_poll_wait_seconds: Optional[int] = None,
       max_concurrency: Optional[int] = None,
+      deferred_rollbacks: Sequence[str] = (),
   ) -> None:
     """Runs the DAG through `runner.execute` and surfaces the final outcome.
 
@@ -1273,6 +1372,9 @@ class LightflowRunnerCLI(
       max_poll_wait_seconds: Optional per-stage polling wait cap in seconds.
       max_concurrency: Optional concurrency override; defaults to the manifest's
         `max_concurrency` (1).
+      deferred_rollbacks: Pre-loop rollback-bearing stage names deferred under
+        `runner.stop_before_python`, seeded into `runner.execute` so sibling
+        snapshots and bundle materialization wait for the host shell.
 
     Raises:
       engine.OperatorActionSuspended: A gate paused the run (exit 2).
@@ -1286,12 +1388,14 @@ class LightflowRunnerCLI(
           save_callback=pm.save_passport,
           max_concurrency=max_concurrency,
           max_poll_wait_seconds=max_poll_wait_seconds,
+          deferred_rollbacks=deferred_rollbacks,
       )
     except Exception as e:
       self._handle_unexpected_failure(runner, passport, e)
       raise
 
-    # Precedence: FAILED/REJECTED (1) > DISPATCHED (6) > PAUSED (2) > WAITING.
+    # Precedence: FAILED/REJECTED (1) > DISPATCHED (6) > STOPPED_BEFORE_PYTHON
+    # (7) > PAUSED (2) > WAITING (5).
     latest_stamp_by_stage = engine.latest_stamps_by_stage(passport.stamps)
     part = state_lib.partition_stages_by_status(
         ordered_stages, latest_stamp_by_stage
@@ -1317,13 +1421,16 @@ class LightflowRunnerCLI(
             int,
         ]
     ] = None
-    if dispatched:
+    if dispatched and not (
+        runner.stop_before_python and runner.deferred_rollback_stages
+    ):
       materialized = self._materialize_dispatched_bundle(
           runner,
           passport,
           pm,
           dispatched,
           max_concurrency=max_concurrency,
+          max_poll_wait_seconds=max_poll_wait_seconds,
           fail_immediately=not (roots or rejected),
       )
       latest_stamp_by_stage = engine.latest_stamps_by_stage(passport.stamps)
@@ -1362,6 +1469,18 @@ class LightflowRunnerCLI(
           eff_mc=eff_mc,
       )
 
+    stopped_python = list(runner.stopped_before_python_stages)
+    if stopped_python and not (roots or rejected):
+      self._handle_stopped_before_python_outcome(
+          runner,
+          ordered_stages,
+          passport,
+          pm,
+          next_python_stages=stopped_python,
+          paused=paused,
+          yielded=yielded,
+      )
+
     if paused and not (roots or rejected):
       self._handle_paused_outcome(
           runner,
@@ -1376,7 +1495,10 @@ class LightflowRunnerCLI(
 
     if has_failed_stages:
       env_line = status_view_lib.env_preservation_note(
-          explicit_state_dir=bool(getattr(runner, "cli_state_dir", None))
+          explicit_state_dir=bool(getattr(runner, "cli_state_dir", None)),
+          include_dispatch_dir=status_view_lib.workflow_has_subagent_stages(
+              runner.lightflow
+          ),
       )
       resume_cmd = state_lib.continue_command(
           runner,

@@ -18,11 +18,14 @@ import asyncio
 from collections.abc import Sequence
 import errno
 import hashlib
+import hmac
 import json
 import os
+import re
 import secrets
 import shlex
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -38,6 +41,11 @@ MAX_CONCURRENCY: int = 1
 RESUME_COMMAND: str = ""
 ENV_NOTE: str = ""
 READ_ONLY_FALLBACK_TYPES: dict[str, str] = {}
+DISPATCH_DIR: str = ""
+RESUME_ARGV: list[str] = []
+RESUME_CWD: str = ""
+STATE_DIR: str = ""
+CHAIN_ENV: dict[str, str] = {}
 # __LIGHTFLOW_CONFIG_END__
 
 _MAX_MANIFEST_BYTES = 2 * 1024 * 1024
@@ -45,6 +53,28 @@ _MAX_RECEIPT_BYTES = 4 * 1024 * 1024
 _MAX_INLINE_CONTEXT_BYTES = 128 * 1024
 _MAX_TRAJECTORY_STEPS = 12
 _MAX_TRAJECTORY_CHARS = 8000
+_MAX_CHAIN_HOPS = 64
+_STOP_BEFORE_PYTHON_TIMEOUT_SECONDS = 120.0
+_MAX_LOG_SUMMARY_CHARS = 2400
+_DISPATCH_ID_RE = re.compile(r"^d([0-9]{1,12})(?:_[0-9a-f]{8,32})?\Z")
+_STAGE_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*\Z")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_CHAIN_PATH_ENV_KEYS = ("LIGHTFLOW_STATE_DIR", "LIGHTFLOW_DISPATCH_DIR")
+_CHAIN_CONTROL_ENV_KEYS = frozenset({
+    "LIGHTFLOW_NO_CHAIN",
+    "LIGHTFLOW_CHAIN_PYTHON",
+    "LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE",
+    "PYTHONDONTWRITEBYTECODE",
+})
+_ALLOWED_CHAIN_ENV_KEYS = frozenset({
+    "LIGHTFLOW_STATE_DIR",
+    "LIGHTFLOW_DISPATCH_DIR",
+    "LIGHTFLOW_ALLOWED_IMPORT_PREFIXES",
+    "LIGHTFLOW_NO_CHAIN",
+    "LIGHTFLOW_CHAIN_PYTHON",
+    "LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE",
+    "PYTHONDONTWRITEBYTECODE",
+})
 
 
 def _host_global(name: str) -> Any:
@@ -70,7 +100,7 @@ def _phase(name: str) -> None:
 
 def _verify_private_batch_dir(path: str) -> bool:
   """Returns True when `path` is a non-symlink, same-UID, owner-only dir."""
-  norm = path.rstrip(os.sep) or path
+  norm = path.rstrip(os.sep + (os.altsep or "")) or path
   try:
     st = os.lstat(norm)
   except OSError:
@@ -122,29 +152,36 @@ def _read_private_bytes(
       os.close(fd)
 
 
-def _load_verified_manifest() -> dict[str, Any]:
-  """Loads `MANIFEST_PATH` after verifying its SHA-256 digest."""
-  raw = _read_private_bytes(MANIFEST_PATH, _MAX_MANIFEST_BYTES)
+def _load_verified_manifest(
+    manifest_path: str = "", manifest_sha256: str = ""
+) -> dict[str, Any]:
+  """Loads a dispatch manifest after verifying its SHA-256 digest."""
+  target_path = manifest_path or MANIFEST_PATH
+  expected_sha = manifest_sha256 or MANIFEST_SHA256
+  raw = _read_private_bytes(target_path, _MAX_MANIFEST_BYTES)
   digest = hashlib.sha256(raw).hexdigest()
-  if digest != MANIFEST_SHA256:
+  if not hmac.compare_digest(digest, expected_sha):
     raise RuntimeError(
-        f"Dispatch manifest integrity check failed for {MANIFEST_PATH!r}: "
-        f"expected {MANIFEST_SHA256}, got {digest}."
+        f"Dispatch manifest integrity check failed for {target_path!r}: "
+        f"expected {expected_sha}, got {digest}."
     )
   return json.loads(raw.decode("utf-8"))
 
 
-def _atomic_write_json(path: str, data: dict[str, Any]) -> None:
+def _atomic_write_json(
+    path: str, data: dict[str, Any], *, batch_dir: str = ""
+) -> None:
   """Atomically writes strict RFC-8259 JSON with mode 0600 and fsync."""
-  if not _verify_private_batch_dir(BATCH_DIR):
+  target_dir = batch_dir or BATCH_DIR
+  if not _verify_private_batch_dir(target_dir):
     raise PermissionError(
-        f"Refusing to write receipt in unsafe batch directory {BATCH_DIR!r}."
+        f"Refusing to write receipt in unsafe batch directory {target_dir!r}."
     )
   payload_text = (
       json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n"
   )
   fd, tmp_path = tempfile.mkstemp(
-      dir=BATCH_DIR, prefix=".tmp_receipt_", suffix=".tmp"
+      dir=target_dir, prefix=".tmp_receipt_", suffix=".tmp"
   )
   try:
     if hasattr(os, "fchmod"):
@@ -175,8 +212,11 @@ def _atomic_write_json(path: str, data: dict[str, Any]) -> None:
     raise
 
 
-def _is_completed(result_path: str, stage_name: str) -> bool:
+def _is_completed(
+    result_path: str, stage_name: str, *, dispatch_id: str = ""
+) -> bool:
   """Returns True if `result_path` already records COMPLETED for this batch."""
+  expected_did = dispatch_id or DISPATCH_ID
   if not _verify_private_batch_dir(os.path.dirname(result_path)):
     return False
   try:
@@ -191,7 +231,7 @@ def _is_completed(result_path: str, stage_name: str) -> bool:
     return False
   return (
       isinstance(rec, dict)
-      and rec.get("dispatch_id") == DISPATCH_ID
+      and rec.get("dispatch_id") == expected_did
       and rec.get("stage_name") == stage_name
       and str(rec.get("status", "")).upper() == "COMPLETED"
   )
@@ -206,6 +246,11 @@ def _is_readonly_fs_error(exc: OSError) -> bool:
   )
 
 
+def _resolved_dispatch_dir() -> str:
+  """Returns the pinned dispatch root directory for this run."""
+  return DISPATCH_DIR or os.path.dirname(os.path.normpath(BATCH_DIR))
+
+
 def _write_receipt(
     stage_name: str,
     status: str,
@@ -214,13 +259,17 @@ def _write_receipt(
     error: str = "",
     conversation_ids: Sequence[str] = (),
     elapsed_seconds: Optional[float] = None,
+    batch_dir: str = "",
+    dispatch_id: str = "",
 ) -> bool:
   """Writes one atomic receipt, or logs a fallback resume command if RO."""
-  result_path = os.path.join(BATCH_DIR, f"result_{stage_name}.json")
-  if _is_completed(result_path, stage_name):
+  target_dir = batch_dir or BATCH_DIR
+  target_did = dispatch_id or DISPATCH_ID
+  result_path = os.path.join(target_dir, f"result_{stage_name}.json")
+  if _is_completed(result_path, stage_name, dispatch_id=target_did):
     return True
   record = {
-      "dispatch_id": DISPATCH_ID,
+      "dispatch_id": target_did,
       "stage_name": stage_name,
       "status": status,
       "output": output,
@@ -229,7 +278,7 @@ def _write_receipt(
       "elapsed_seconds": elapsed_seconds,
   }
   try:
-    _atomic_write_json(result_path, record)
+    _atomic_write_json(result_path, record, batch_dir=target_dir)
     return True
   except OSError as exc:
     if not _is_readonly_fs_error(exc):
@@ -409,18 +458,558 @@ async def _fetch_parent_context(stages: Sequence[dict[str, Any]]) -> str:
   return "\n".join(lines)
 
 
-async def _run_batch() -> None:
-  """Executes all stages in the dispatch batch with bounded concurrency."""
-  agent_fn = _host_global("agent")
-  if not callable(agent_fn):
-    raise RuntimeError(
-        "Lightflow subagent runner requires the `run_workflow` host tool"
-        " (do not run with python3)."
+def _chain_setting(key: str) -> str:
+  """Reads a chaining control var from runtime env, then pinned `CHAIN_ENV`."""
+  val = os.environ.get(key, "").strip()
+  if val:
+    return val
+  if isinstance(CHAIN_ENV, dict):
+    baked = CHAIN_ENV.get(key, "")
+    if isinstance(baked, str):
+      return baked.strip()
+  return ""
+
+
+def _parse_import_prefixes(raw: str) -> list[str]:
+  """Parses comma-separated import prefixes, stripping trailing dots."""
+  return [
+      p.strip().rstrip(".") for p in raw.split(",") if p.strip().rstrip(".")
+  ]
+
+
+def _intersect_import_prefixes(
+    runtime_raw: str, baked_raw: str
+) -> Optional[str]:
+  """Returns monotonic intersection of runtime and baked import allowlists."""
+  if "\x00" in runtime_raw or "\x00" in baked_raw:
+    return None
+  rt_set = bool(runtime_raw.strip())
+  bk_set = bool(baked_raw.strip())
+  rt_tokens = _parse_import_prefixes(runtime_raw) if rt_set else []
+  bk_tokens = _parse_import_prefixes(baked_raw) if bk_set else []
+  if (rt_set and not rt_tokens) or (bk_set and not bk_tokens):
+    return None
+  if not rt_set:
+    return ",".join(bk_tokens) if bk_tokens else ""
+  if not bk_set:
+    return ",".join(rt_tokens)
+  effective = sorted(
+      {
+          r
+          for r in rt_tokens
+          if any(r == b or r.startswith(b + ".") for b in bk_tokens)
+      }
+      | {
+          b
+          for b in bk_tokens
+          if any(b == r or b.startswith(r + ".") for r in rt_tokens)
+      }
+  )
+  return ",".join(effective) if effective else None
+
+
+def _is_offline_sandbox() -> bool:
+  """Returns True when running in an offline or unknown sandbox (<1ms)."""
+  if not sys.platform.startswith("linux") or os.path.exists("/.sandbox"):
+    return True
+  if "antigravity-ro-sandbox-" in os.environ.get("TMPDIR", ""):
+    return True
+  for path, skip, iface_col, flags_col in (
+      ("/proc/self/net/route", 1, 0, 3),
+      ("/proc/self/net/ipv6_route", 0, 9, 8),
+  ):
+    try:
+      with open(path, "r", encoding="utf-8") as fh:
+        for line in fh.readlines()[skip:]:
+          cols = line.split()
+          if len(cols) > max(iface_col, flags_col) and cols[iface_col] != "lo":
+            flags = int(cols[flags_col], 16)
+            if (flags & 1) and not (flags & 0x0200):
+              return False
+    except (OSError, ValueError):
+      pass
+  return True
+
+
+def _should_stop_before_python() -> bool:
+  """Returns True when chained resume should pass `--stop_before_python`."""
+  override = _chain_setting("LIGHTFLOW_CHAIN_PYTHON").lower()
+  if override in ("1", "true", "yes", "on"):
+    return False
+  if override in ("0", "false", "no", "off"):
+    return True
+  return _is_offline_sandbox()
+
+
+def _same_path(path_a: str, path_b: str) -> bool:
+  """Returns True when two paths resolve to the same canonical location."""
+  if (
+      not isinstance(path_a, str)
+      or not isinstance(path_b, str)
+      or "\x00" in path_a
+      or "\x00" in path_b
+  ):
+    return False
+  try:
+    return os.path.normcase(os.path.realpath(path_a)) == os.path.normcase(
+        os.path.realpath(path_b)
     )
-  manifest = _load_verified_manifest()
-  stages = manifest["stages"]
-  sem = asyncio.Semaphore(max(1, int(MAX_CONCURRENCY)))
-  parent_context = await _fetch_parent_context(stages)
+  except (OSError, ValueError):
+    return False
+
+
+def _can_chain(all_receipts_written: bool) -> tuple[bool, str]:
+  """Pre-flight check deciding whether to auto-chain `lightflow resume`."""
+  if _chain_setting("LIGHTFLOW_NO_CHAIN").lower() in (
+      "1",
+      "true",
+      "yes",
+      "on",
+  ):
+    return False, "LIGHTFLOW_NO_CHAIN is set"
+  if not all_receipts_written:
+    return False, "receipts could not be written"
+  if (
+      not RESUME_ARGV
+      or not isinstance(RESUME_ARGV, list)
+      or not all(isinstance(tok, str) and tok for tok in RESUME_ARGV)
+  ):
+    return False, ""
+  exe = RESUME_ARGV[0]
+  if not os.path.isabs(exe) or not os.path.isfile(exe):
+    return False, f"runner executable unavailable ({exe})"
+  if os.name != "nt" and not os.access(exe, os.X_OK):
+    return False, f"runner executable not executable ({exe})"
+  if not STATE_DIR:
+    return False, ""
+  norm_state_dir = STATE_DIR.rstrip(os.sep + (os.altsep or "")) or STATE_DIR
+  if not os.path.isabs(norm_state_dir) or os.path.islink(norm_state_dir):
+    return False, "state directory is invalid or a symlink"
+  state_parent = os.path.dirname(os.path.normpath(norm_state_dir))
+  if (
+      not os.path.isdir(norm_state_dir)
+      or not os.path.isdir(state_parent)
+      or not os.access(norm_state_dir, os.R_OK | os.W_OK | os.X_OK)
+      or not os.access(state_parent, os.R_OK | os.W_OK | os.X_OK)
+  ):
+    return False, "state directory is not writable in this sandbox"
+  lock_path = norm_state_dir + ".lock"
+  if os.path.lexists(lock_path) and (
+      os.path.islink(lock_path)
+      or not os.path.isfile(lock_path)
+      or not os.access(lock_path, os.R_OK | os.W_OK)
+  ):
+    return False, "state lock file is not writable in this sandbox"
+  dispatch_dir = _resolved_dispatch_dir()
+  if (
+      not dispatch_dir
+      or not _verify_private_batch_dir(dispatch_dir)
+      or not os.access(dispatch_dir, os.R_OK | os.W_OK | os.X_OK)
+  ):
+    return False, "dispatch directory is not private/writable"
+  return True, ""
+
+
+async def _invoke_chained_resume(
+    stop_before_python: bool,
+) -> tuple[Optional[int], Optional[dict[str, Any]], str]:
+  """Runs pinned `RESUME_ARGV --json` in a piped child subprocess."""
+  cmd = list(RESUME_ARGV)
+  if "--json" not in cmd:
+    cmd.append("--json")
+  if stop_before_python and "--stop_before_python" not in cmd:
+    cmd.append("--stop_before_python")
+  env = os.environ.copy()
+  # Strip stray sandbox/host path env vars before applying pinned CHAIN_ENV so
+  # default-path runs are never hijacked; never strip import restrictions.
+  for path_key in _CHAIN_PATH_ENV_KEYS:
+    env.pop(path_key, None)
+  if isinstance(CHAIN_ENV, dict):
+    for key, val in CHAIN_ENV.items():
+      if key == "LIGHTFLOW_ALLOWED_IMPORT_PREFIXES":
+        continue
+      if (
+          key in _ALLOWED_CHAIN_ENV_KEYS
+          and isinstance(val, str)
+          and val
+          and "\x00" not in val
+      ):
+        # Preserve runtime control overrides over stale baked CHAIN_ENV.
+        if key in _CHAIN_CONTROL_ENV_KEYS and env.get(key, "").strip():
+          continue
+        env[key] = val
+  # Monotonically intersect runtime and baked LIGHTFLOW_ALLOWED_IMPORT_PREFIXES
+  # so baked state can never widen or empty an active import allowlist.
+  rt_prefixes = env.get("LIGHTFLOW_ALLOWED_IMPORT_PREFIXES", "")
+  raw_bk = (
+      CHAIN_ENV.get("LIGHTFLOW_ALLOWED_IMPORT_PREFIXES")
+      if isinstance(CHAIN_ENV, dict)
+      else None
+  )
+  bk_prefixes = raw_bk if isinstance(raw_bk, str) else ""
+  if rt_prefixes.strip() or bk_prefixes.strip():
+    merged_prefixes = _intersect_import_prefixes(rt_prefixes, bk_prefixes)
+    if not merged_prefixes:
+      return (
+          None,
+          None,
+          "conflicting or empty LIGHTFLOW_ALLOWED_IMPORT_PREFIXES",
+      )
+    env["LIGHTFLOW_ALLOWED_IMPORT_PREFIXES"] = merged_prefixes
+  # Pin default dispatch and state roots only when sandbox TMPDIR/HOME drifted.
+  dispatch_dir = _resolved_dispatch_dir()
+  if "LIGHTFLOW_DISPATCH_DIR" not in env and dispatch_dir:
+    pinned_disp_root = os.path.dirname(os.path.normpath(dispatch_dir))
+    if pinned_disp_root and not _same_path(
+        os.path.dirname(pinned_disp_root), tempfile.gettempdir()
+    ):
+      env["LIGHTFLOW_DISPATCH_DIR"] = pinned_disp_root
+  has_explicit_path_log_id = any(
+      tok.startswith("--log_id=")
+      and (
+          tok[9:].startswith(("/", "~", "\\"))
+          or (
+              len(tok) >= 12
+              and tok[9].isalpha()
+              and tok[10] == ":"
+              and tok[11] in ("\\", "/")
+          )
+      )
+      for tok in cmd
+  )
+  if (
+      "LIGHTFLOW_STATE_DIR" not in env
+      and STATE_DIR
+      and not any(tok.startswith("--state_dir=") for tok in cmd)
+      and not has_explicit_path_log_id
+  ):
+    norm_sd = os.path.normpath(STATE_DIR)
+    if os.path.basename(norm_sd).lower().startswith("lightflow_state_"):
+      pinned_state_root = os.path.dirname(norm_sd)
+      gemini_root = os.path.expanduser("~/.gemini")
+      app_data = env.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+      if app_data and "\x00" not in app_data:
+        exp_ad = os.path.expanduser(app_data)
+        if os.path.isabs(exp_ad):
+          try:
+            ad_real = os.path.realpath(exp_ad)
+            gm_real = os.path.realpath(gemini_root)
+            parts = [p for p in ad_real.replace("\\", "/").split("/") if p]
+            common = os.path.commonpath([gm_real, ad_real])
+          except (OSError, ValueError):
+            parts, common, ad_real, gm_real = [], "", "", ""
+          if len(parts) >= 3 and common not in (gm_real, ad_real):
+            ad_parent = os.path.dirname(ad_real)
+            gemini_root = (
+                ad_parent
+                if os.path.basename(ad_parent) == ".gemini"
+                else ad_real
+            )
+      if not any(
+          _same_path(pinned_state_root, r)
+          for r in (os.path.expanduser("~/.lightflow"), gemini_root)
+      ):
+        env["LIGHTFLOW_STATE_DIR"] = pinned_state_root
+  cid = _host_global("CONVERSATION_ID")
+  if (
+      isinstance(cid, str)
+      and cid.strip()
+      and "\x00" not in cid
+      and not env.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+  ):
+    env["ANTIGRAVITY_CONVERSATION_ID"] = cid.strip()
+  is_py_module_cmd = len(cmd) >= 2 and cmd[1] == "-m"
+  if is_py_module_cmd:
+    env["PYTHONSAFEPATH"] = "1"
+  safe_cwd = RESUME_CWD
+  if (
+      STATE_DIR
+      and stop_before_python
+      and (is_py_module_cmd or env.get("LIGHTFLOW_ALLOWED_IMPORT_PREFIXES"))
+  ):
+    safe_cwd = STATE_DIR
+  cwd = None
+  if (
+      safe_cwd
+      and os.path.isdir(safe_cwd)
+      and (os.name == "nt" or os.access(safe_cwd, os.X_OK))
+  ):
+    cwd = safe_cwd
+  timeout = _STOP_BEFORE_PYTHON_TIMEOUT_SECONDS if stop_before_python else None
+  try:
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        cwd=cwd,
+        env=env,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+      stdout_bytes, _ = await asyncio.wait_for(
+          proc.communicate(), timeout=timeout
+      )
+    except asyncio.TimeoutError:
+      try:
+        proc.kill()
+      except OSError:
+        pass
+      await proc.wait()
+      return None, None, f"chained resume timed out after {int(timeout or 0)}s"
+    except BaseException:
+      try:
+        proc.kill()
+      except OSError:
+        pass
+      try:
+        await proc.wait()
+      except BaseException:  # pylint: disable=broad-exception-caught
+        pass
+      raise
+    rc = proc.returncode
+  except NotImplementedError:
+    try:
+      done = await asyncio.to_thread(
+          subprocess.run,
+          cmd,
+          cwd=cwd,
+          env=env,
+          stdin=subprocess.DEVNULL,
+          stdout=subprocess.PIPE,
+          stderr=subprocess.DEVNULL,
+          timeout=timeout,
+          check=False,
+      )
+    except subprocess.TimeoutExpired:
+      return None, None, f"chained resume timed out after {int(timeout or 0)}s"
+    except (OSError, ValueError) as exc:
+      return None, None, f"failed to launch chained resume: {exc}"
+    stdout_bytes = done.stdout or b""
+    rc = done.returncode
+  except (OSError, ValueError) as exc:
+    return None, None, f"failed to launch chained resume: {exc}"
+  raw_out = (stdout_bytes or b"").decode("utf-8", errors="replace").strip()
+  if not raw_out:
+    return rc, None, f"exit {rc} (empty stdout)"
+  try:
+    envelope = json.loads(raw_out)
+  except (json.JSONDecodeError, ValueError):
+    return rc, None, f"exit {rc} (non-JSON stdout)"
+  if not isinstance(envelope, dict):
+    return (
+        rc,
+        None,
+        f"exit {rc} (JSON output is not an object)",
+    )
+  return rc, envelope, ""
+
+
+def _extract_next_hop(
+    envelope: dict[str, Any],
+    dispatch_dir: str,
+    seen_dispatch_ids: set[str],
+) -> tuple[Optional[tuple[str, str, int, dict[str, Any]]], Optional[str]]:
+  """Validates and cryptographically pins the next exit-6 hop."""
+  if not dispatch_dir or not _verify_private_batch_dir(dispatch_dir):
+    return None, "dispatch directory is no longer private"
+  disp = envelope.get("dispatched")
+  if not isinstance(disp, dict):
+    return None, "missing dispatched payload in resume --json output"
+  next_did = disp.get("dispatch_id")
+  if not isinstance(next_did, str) or not _DISPATCH_ID_RE.match(next_did):
+    return None, f"invalid next dispatch_id {next_did!r}"
+  if next_did in seen_dispatch_ids:
+    return None, f"repeated dispatch_id {next_did!r} (loop guard)"
+  next_sha = disp.get("manifest_sha256")
+  if not isinstance(next_sha, str) or not _SHA256_HEX_RE.match(next_sha):
+    return None, f"missing or invalid manifest_sha256 for {next_did}"
+  expected_batch_dir = os.path.join(dispatch_dir, next_did)
+  expected_manifest = os.path.join(
+      expected_batch_dir, f"dispatch_{next_did}.json"
+  )
+  for label, reported, expected in (
+      (
+          "next batch_dir escapes pinned dispatch_dir",
+          disp.get("batch_dir"),
+          expected_batch_dir,
+      ),
+      (
+          "next manifest_path escapes batch_dir",
+          disp.get("manifest_path"),
+          expected_manifest,
+      ),
+  ):
+    if reported is not None and (
+        not isinstance(reported, str)
+        or (reported and not _same_path(reported, expected))
+    ):
+      return None, f"{label} ({next_did})"
+  if not _verify_private_batch_dir(expected_batch_dir):
+    return None, f"next batch directory is not private ({expected_batch_dir})"
+  if not _same_path(
+      os.path.dirname(os.path.realpath(expected_batch_dir)), dispatch_dir
+  ):
+    return None, "next batch directory is not directly under dispatch_dir"
+  try:
+    manifest = _load_verified_manifest(expected_manifest, next_sha)
+  except (OSError, ValueError, RuntimeError, RecursionError) as exc:
+    return None, f"manifest verification failed for {next_did}: {exc}"
+  if (
+      not isinstance(manifest, dict)
+      or manifest.get("dispatch_id") != next_did
+      or not isinstance(manifest.get("stages"), list)
+      or not manifest["stages"]
+  ):
+    return None, f"malformed manifest for {next_did}"
+  manifest_disp_dir = manifest.get("dispatch_dir")
+  if manifest_disp_dir is not None and (
+      not isinstance(manifest_disp_dir, str)
+      or (manifest_disp_dir and not _same_path(manifest_disp_dir, dispatch_dir))
+  ):
+    return None, f"manifest dispatch_dir escapes pinned root ({next_did})"
+  for st_entry in manifest["stages"]:
+    if (
+        not isinstance(st_entry, dict)
+        or not isinstance(st_entry.get("stage_name"), str)
+        or not _STAGE_NAME_RE.match(st_entry["stage_name"])
+        or not isinstance(st_entry.get("prompt"), str)
+        or not isinstance(st_entry.get("json_schema"), dict)
+    ):
+      return None, f"malformed stage entry in manifest for {next_did}"
+    raw_cf = st_entry.get("context_files")
+    if raw_cf is not None and (
+        not isinstance(raw_cf, list)
+        or not all(isinstance(p, str) for p in raw_cf)
+    ):
+      return None, f"malformed context_files in manifest for {next_did}"
+    raw_to = st_entry.get("timeout_seconds")
+    if raw_to is not None and (
+        not isinstance(raw_to, int) or isinstance(raw_to, bool)
+    ):
+      return None, f"malformed timeout_seconds in manifest for {next_did}"
+  raw_mc = manifest.get("max_concurrency", MAX_CONCURRENCY)
+  next_mc = (
+      max(1, raw_mc)
+      if isinstance(raw_mc, int) and not isinstance(raw_mc, bool)
+      else max(1, int(MAX_CONCURRENCY))
+  )
+  return (next_did, expected_batch_dir, next_mc, manifest), None
+
+
+def _truncate_log_text(text: str, limit: int = 400) -> str:
+  """Truncates `text` cleanly with an ellipsis when exceeding `limit`."""
+  if len(text) <= limit:
+    return text
+  return text[: max(0, limit - 3)].rstrip() + "..."
+
+
+def _log_terminal_outcome(
+    rc: int, envelope: dict[str, Any], hops: int, env_suffix: str
+) -> None:
+  """Logs a compact, already-redacted summary for terminal chained exits."""
+  next_cmd = envelope.get("resume_command") or RESUME_COMMAND
+  if rc == 0:
+    _log(f"Lightflow completed successfully after {hops} dispatch batch(es)!")
+    if envelope.get("passport_path"):
+      _log(f"Passport: {envelope['passport_path']}")
+    outputs = envelope.get("outputs")
+    if isinstance(outputs, dict) and outputs:
+      preview = json.dumps(outputs, sort_keys=True, ensure_ascii=False)
+      _log(f"Outputs: {_truncate_log_text(preview, _MAX_LOG_SUMMARY_CHARS)}")
+    return
+  if rc == 7:
+    py_list = (
+        ", ".join(str(s) for s in envelope.get("next_python_stages") or [])
+        or "unknown"
+    )
+    _log(
+        f"Paused after {hops} dispatch batch(es) before"
+        f" Python/polling/rollback stage(s): {py_list} (--stop_before_python)."
+    )
+    g_names = ", ".join(
+        str(g["stage"])
+        for g in envelope.get("paused_gates") or []
+        if isinstance(g, dict) and g.get("stage")
+    )
+    if g_names:
+      _log(f"Also paused at operator gate(s): {g_names}")
+    _log(f"Continue in host shell with: {next_cmd}{env_suffix}")
+    return
+  if rc == 2:
+    _log(
+        f"Lightflow paused at operator gate(s) after {hops} dispatch batch(es)"
+        " (exit 2):"
+    )
+    logged_resume = False
+    for gate in envelope.get("paused_gates") or []:
+      if not isinstance(gate, dict):
+        continue
+      _log(f"  Gate '{gate.get('stage', '')}': {gate.get('instructions', '')}")
+      if gate.get("json_schema"):
+        _log(f"  Payload Schema: {json.dumps(gate['json_schema'])}")
+      if gate.get("post_condition"):
+        _log(f"  Post-condition: {gate['post_condition']}")
+      if gate.get("resume_command"):
+        _log(f"  Resume with: {gate['resume_command']}{env_suffix}")
+        logged_resume = True
+    if not logged_resume:
+      _log(f"  Resume with: {next_cmd}{env_suffix}")
+    return
+  if rc == 5:
+    _log(
+        f"Lightflow waiting on polling stage(s) after {hops} dispatch batch(es)"
+        " (exit 5):"
+    )
+    for wait_st in envelope.get("waiting_stages") or []:
+      if isinstance(wait_st, dict):
+        detail = (
+            wait_st.get("instructions")
+            or wait_st.get("last_progress")
+            or "waiting"
+        )
+        _log(f"  [{wait_st.get('stage', '')}] {detail}")
+    _log(f"Continue with: {next_cmd}{env_suffix}")
+    return
+  if rc == 1:
+    failed = envelope.get("failed_stages") or []
+    reasons = envelope.get("failed_reasons") or {}
+    _log(
+        f"Lightflow ended with state {envelope.get('state') or 'FAILED'} after"
+        f" {hops} dispatch batch(es) (exit 1)."
+    )
+    for s_name in failed:
+      raw_reason = (
+          str(reasons.get(s_name, "failed"))
+          if isinstance(reasons, dict)
+          else "failed"
+      )
+      _log(f"  [{s_name}] {_truncate_log_text(raw_reason)}")
+    if envelope.get("rejected_stages"):
+      _log(
+          "  Rejected gate(s):"
+          f" {', '.join(str(r) for r in envelope['rejected_stages'])}"
+      )
+    if envelope.get("error") and not failed:
+      _log(f"  Error: {_truncate_log_text(str(envelope['error']))}")
+    _log(f"Resume with: {next_cmd}{env_suffix}")
+    return
+  _log(
+      f"Chained resume returned exit {rc} ({envelope.get('state', 'UNKNOWN')})."
+      f" Resume with: {RESUME_COMMAND}{env_suffix}"
+  )
+
+
+async def _execute_single_batch(
+    *,
+    agent_fn: Any,
+    stages: Sequence[dict[str, Any]],
+    dispatch_id: str,
+    batch_dir: str,
+    max_concurrency: int,
+    parent_context: str,
+) -> bool:
+  """Executes all stages in one verified batch; returns True if all wrote."""
+  sem = asyncio.Semaphore(max(1, int(max_concurrency)))
   # Pre-read inline context_files for toolset=NONE stages before launching any
   # READ_WRITE subagent in this batch so a sibling cannot swap a file to a
   # symlink pointing at passport.json mid-batch.
@@ -430,8 +1019,8 @@ async def _run_batch() -> None:
     if (st.get("toolset") or "READ_WRITE") == "NONE" and st.get(
         "context_files"
     ):
-      res_path = os.path.join(BATCH_DIR, f"result_{s_name}.json")
-      if not _is_completed(res_path, s_name):
+      res_path = os.path.join(batch_dir, f"result_{s_name}.json")
+      if not _is_completed(res_path, s_name, dispatch_id=dispatch_id):
         try:
           preloaded_inline[s_name] = (
               _read_inline_context_files(st["context_files"]),
@@ -439,17 +1028,17 @@ async def _run_batch() -> None:
           )
         except Exception as preload_exc:  # pylint: disable=broad-exception-caught
           preloaded_inline[s_name] = (None, preload_exc)
-  if MAX_CONCURRENCY > 1 and len(stages) > 1:
-    _phase(f"Lightflow subagents ({DISPATCH_ID})")
+  if max_concurrency > 1 and len(stages) > 1:
+    _phase(f"Lightflow subagents ({dispatch_id})")
 
-  async def _run_stage(stage: dict[str, Any]) -> None:
+  async def _run_stage(stage: dict[str, Any]) -> bool:
     s_name = stage["stage_name"]
-    result_path = os.path.join(BATCH_DIR, f"result_{s_name}.json")
-    if _is_completed(result_path, s_name):
+    result_path = os.path.join(batch_dir, f"result_{s_name}.json")
+    if _is_completed(result_path, s_name, dispatch_id=dispatch_id):
       _log(f"[{s_name}] Already completed; skipping.")
-      return
+      return True
     async with sem:
-      if MAX_CONCURRENCY == 1 or len(stages) == 1:
+      if max_concurrency == 1 or len(stages) == 1:
         _phase(f"Subagent: {s_name}")
       t0 = time.monotonic()
       handle = None
@@ -466,11 +1055,23 @@ async def _run_batch() -> None:
         )
         toolset = stage.get("toolset") or "READ_WRITE"
         primary_type = stage.get("run_workflow_type_name") or "self"
-        candidate_types = [primary_type]
+        candidate_types: list[str] = []
         if not stage.get("subagent_type") and toolset in ("READ_ONLY", "NONE"):
+          env_ro = _chain_setting("LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE")
+          if (
+              env_ro
+              and "\x00" not in env_ro
+              and "\n" not in env_ro
+              and "\r" not in env_ro
+          ):
+            candidate_types.append(env_ro)
+          if primary_type not in candidate_types:
+            candidate_types.append(primary_type)
           alt_type = READ_ONLY_FALLBACK_TYPES.get(primary_type, "")
           if alt_type and alt_type not in candidate_types:
             candidate_types.append(alt_type)
+        else:
+          candidate_types.append(primary_type)
         timeout = int(stage.get("timeout_seconds") or 0)
         result = None
         for idx, cand_type in enumerate(candidate_types):
@@ -510,6 +1111,20 @@ async def _run_batch() -> None:
               )
               handle = None
               continue
+            if is_missing_type:
+              ro_env_hint = ""
+              if not stage.get("subagent_type") and toolset in (
+                  "READ_ONLY",
+                  "NONE",
+              ):
+                ro_env_hint = (
+                    " or LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE in your environment"
+                )
+              _log(
+                  f"[{s_name}] Tip: subagent type {cand_type!r} is unavailable"
+                  " on this host; set `subagent_type` in the stage manifest"
+                  f"{ro_env_hint} to a supported subagent name."
+              )
             raise
         elapsed = round(time.monotonic() - t0, 2)
         cids = (
@@ -523,9 +1138,12 @@ async def _run_batch() -> None:
             output=result,
             conversation_ids=cids,
             elapsed_seconds=elapsed,
+            batch_dir=batch_dir,
+            dispatch_id=dispatch_id,
         )
         if wrote:
           _log(f"[{s_name}] Completed in {elapsed:.1f}s.")
+        return wrote
       # Record any stage/subagent error into a FAILED receipt so the other
       # parallel stages in the batch still finish cleanly.
       except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -556,6 +1174,8 @@ async def _run_batch() -> None:
               error=err_text,
               conversation_ids=cids,
               elapsed_seconds=elapsed,
+              batch_dir=batch_dir,
+              dispatch_id=dispatch_id,
           )
         except OSError as write_exc:
           _log(
@@ -568,10 +1188,94 @@ async def _run_batch() -> None:
               f"[{s_name}] Failed after {elapsed:.1f}s: {type(exc).__name__}:"
               f" {exc}"
           )
+        return wrote
 
-  await asyncio.gather(*(_run_stage(s) for s in stages))
+  results = await asyncio.gather(*(_run_stage(s) for s in stages))
+  return all(results)
+
+
+async def _run_batch() -> None:
+  """Executes the dispatch batch and auto-chains consecutive subagent hops."""
+  agent_fn = _host_global("agent")
+  if not callable(agent_fn):
+    raise RuntimeError(
+        "Lightflow subagent runner requires the `run_workflow` host tool"
+        " (do not run with python3)."
+    )
+  dispatch_dir = _resolved_dispatch_dir()
+  cur_did = DISPATCH_ID
+  cur_batch_dir = BATCH_DIR
+  cur_mc = max(1, int(MAX_CONCURRENCY))
+  seen_dispatch_ids: set[str] = {cur_did} if cur_did else set()
+  parent_context_cache: Optional[str] = None
   suffix = f" ({ENV_NOTE})" if ENV_NOTE else ""
-  _log(
-      f"Subagent dispatch {DISPATCH_ID} finished. Resume with:"
-      f" {RESUME_COMMAND}{suffix}"
-  )
+  manifest = _load_verified_manifest(MANIFEST_PATH, MANIFEST_SHA256)
+  hops = 0
+
+  while True:
+    hops += 1
+    stages = manifest["stages"]
+    batch_stage_names = {s["stage_name"] for s in stages}
+    if parent_context_cache is None and any(
+        s.get("inherit_context") for s in stages
+    ):
+      parent_context_cache = await _fetch_parent_context(stages)
+    all_written = await _execute_single_batch(
+        agent_fn=agent_fn,
+        stages=stages,
+        dispatch_id=cur_did,
+        batch_dir=cur_batch_dir,
+        max_concurrency=cur_mc,
+        parent_context=parent_context_cache or "",
+    )
+    can_chain, skip_reason = _can_chain(all_written)
+    if not can_chain:
+      if skip_reason:
+        _log(f"Skipping auto-chain ({skip_reason}).")
+      _log(
+          f"Subagent dispatch {cur_did} finished. Resume with:"
+          f" {RESUME_COMMAND}{suffix}"
+      )
+      return
+    stop_before_python = _should_stop_before_python()
+    rc, envelope, chain_err = await _invoke_chained_resume(stop_before_python)
+    if envelope is None or rc is None:
+      _log(
+          f"Auto-chain resume failed after {cur_did} ({chain_err})."
+          f" Resume with: {RESUME_COMMAND}{suffix}"
+      )
+      return
+    if rc == 6 and envelope.get("state") == "DISPATCHED":
+      if hops >= _MAX_CHAIN_HOPS:
+        next_cmd = envelope.get("resume_command") or RESUME_COMMAND
+        _log(
+            f"Reached max auto-chain hops ({_MAX_CHAIN_HOPS})."
+            f" Continue with: {next_cmd}{suffix}"
+        )
+        return
+      next_hop, hop_err = _extract_next_hop(
+          envelope, dispatch_dir, seen_dispatch_ids
+      )
+      if next_hop is None:
+        next_cmd = envelope.get("resume_command") or RESUME_COMMAND
+        _log(
+            f"Stopped auto-chaining ({hop_err})."
+            f" Continue with: {next_cmd}{suffix}"
+        )
+        return
+      cur_did, cur_batch_dir, cur_mc, manifest = next_hop
+      seen_dispatch_ids.add(cur_did)
+      next_stage_strs = [s["stage_name"] for s in manifest["stages"]]
+      if any(s in batch_stage_names for s in next_stage_strs):
+        _log(
+            f"Chaining repair dispatch {cur_did}"
+            f" ({', '.join(next_stage_strs)})..."
+        )
+      else:
+        _log(
+            f"Chaining to next subagent dispatch {cur_did}"
+            f" ({', '.join(next_stage_strs)})..."
+        )
+      continue
+    _log_terminal_outcome(rc, envelope, hops, suffix)
+    return

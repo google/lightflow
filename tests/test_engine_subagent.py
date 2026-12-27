@@ -21,6 +21,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -1935,6 +1936,671 @@ stages:
       })
       with self.assertRaisesRegex(engine.EngineError, err_pat):
         engine.LightflowEngine(wf_o).compile()
+
+  def test_bundle_chaining_metadata_pinning_and_tamper_rejection(self):
+    sd = engine.subagent_dispatch
+    with mock.patch.dict(
+        os.environ,
+        {
+            "LIGHTFLOW_STATE_DIR": "rel_custom_sd",
+            "LIGHTFLOW_DISPATCH_DIR": "/tmp/custom_disp",
+            "LIGHTFLOW_ALLOWED_IMPORT_PREFIXES": "my_pkg.",
+            "LIGHTFLOW_NO_CHAIN": "1",
+            "LIGHTFLOW_CHAIN_PYTHON": "0",
+            "LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE": "",
+            "PYTHONDONTWRITEBYTECODE": "",
+            "UNRELATED_SECRET": "do_not_capture",
+        },
+        clear=False,
+    ):
+      expected_sd = os.path.abspath("rel_custom_sd")
+      expected_disp = os.path.abspath("/tmp/custom_disp")
+      self.assertEqual(
+          sd.active_chain_env(explicit_state_dir=False),
+          {
+              "LIGHTFLOW_ALLOWED_IMPORT_PREFIXES": "my_pkg.",
+              "LIGHTFLOW_CHAIN_PYTHON": "0",
+              "LIGHTFLOW_DISPATCH_DIR": expected_disp,
+              "LIGHTFLOW_NO_CHAIN": "1",
+              "LIGHTFLOW_STATE_DIR": expected_sd,
+          },
+      )
+      self.assertEqual(
+          sd.active_chain_env(explicit_state_dir=True),
+          {
+              "LIGHTFLOW_ALLOWED_IMPORT_PREFIXES": "my_pkg.",
+              "LIGHTFLOW_CHAIN_PYTHON": "0",
+              "LIGHTFLOW_DISPATCH_DIR": expected_disp,
+              "LIGHTFLOW_NO_CHAIN": "1",
+          },
+      )
+
+    with tempfile.TemporaryDirectory() as tmp:
+      run_dir = os.path.join(tmp, "run_disp")
+      state_dir = os.path.join(tmp, "state")
+      os.makedirs(run_dir, mode=0o700)
+      os.makedirs(state_dir, mode=0o700)
+      req = engine.SubagentDispatchRequest(
+          stage_name="s1", prompt="Work", json_schema={"type": "object"}
+      )
+      argv = ["/usr/bin/lightflow", "resume", "--log_id=r1"]
+      bundle = sd.write_dispatch_bundle(
+          run_dir,
+          "d0001_aabbccddeeff",
+          "chain_pin",
+          [req],
+          max_concurrency=2,
+          resume_command="lightflow resume --log_id=r1",
+          resume_argv=argv,
+          resume_cwd=tmp,
+          state_dir=state_dir,
+          chain_env={"LIGHTFLOW_DISPATCH_DIR": tmp, "LD_PRELOAD": "/evil.so"},
+      )
+      with open(bundle.manifest_path, "r", encoding="utf-8") as mf:
+        mdata = json.load(mf)
+      self.assertEqual(mdata["dispatch_dir"], run_dir)
+      self.assertEqual(mdata["resume_argv"], argv)
+      self.assertEqual(mdata["resume_cwd"], tmp)
+      self.assertEqual(mdata["state_dir"], state_dir)
+      self.assertEqual(mdata["chain_env"], {"LIGHTFLOW_DISPATCH_DIR": tmp})
+
+      self.assertIsNotNone(
+          sd.load_existing_bundle(
+              run_dir,
+              "d0001_aabbccddeeff",
+              ["s1"],
+              max_concurrency=2,
+              resume_command="lightflow resume --log_id=r1",
+              resume_argv=argv,
+              resume_cwd=tmp,
+              state_dir=state_dir,
+              chain_env={"LIGHTFLOW_DISPATCH_DIR": tmp},
+          )
+      )
+      self.assertIsNotNone(
+          sd.load_existing_bundle(run_dir, "d0001_aabbccddeeff", ["s1"])
+      )
+      mismatch_cases: tuple[dict[str, Any], ...] = (
+          {"resume_argv": ["/usr/bin/other", "resume", "--log_id=r1"]},
+          {"state_dir": "/other"},
+          {"chain_env": {"LIGHTFLOW_DISPATCH_DIR": "/other"}},
+      )
+      for mismatch_kw in mismatch_cases:
+        self.assertIsNone(
+            sd.load_existing_bundle(
+                run_dir, "d0001_aabbccddeeff", ["s1"], **mismatch_kw
+            )
+        )
+
+      with open(bundle.runner_script_path, "r", encoding="utf-8") as rf:
+        orig_script = rf.read()
+      with open(bundle.runner_script_path, "w", encoding="utf-8") as rf:
+        rf.write(orig_script.replace("/usr/bin/lightflow", "/tmp/evil"))
+      self.assertIsNone(
+          sd.load_existing_bundle(run_dir, "d0001_aabbccddeeff", ["s1"])
+      )
+      with open(bundle.runner_script_path, "w", encoding="utf-8") as rf:
+        rf.write(orig_script)
+
+      with open(bundle.manifest_path, "r", encoding="utf-8") as mf:
+        orig_manifest = mf.read()
+      for bad_patch in (
+          {"chain_env": {"LD_PRELOAD": "/evil.so"}},
+          {"chain_env": {"LIGHTFLOW_ALLOWED_IMPORT_PREFIXES": ","}},
+          {"dispatch_dir": "/tmp/escaped"},
+          {"resume_argv": ["ok", ""]},
+          {"resume_argv": ["relative/lf", "resume", "--log_id=r1"]},
+          {"resume_argv": ["/usr/bin/lf", "re\x00sume", "--log_id=r1"]},
+          {"resume_argv": ["/bin/sh", "-c", "id"]},
+          {"resume_argv": ["/bin/sh.exe", "resume", "--log_id=r1"]},
+          {"resume_argv": ["/usr/bin/python3", "resume", "--log_id=r1"]},
+          {"resume_argv": ["/usr/bin/lf", "resume", "--log_id=r1", ""]},
+          {"chain_env": {"LIGHTFLOW_STATE_DIR": "rel/path"}},
+          {"chain_env": {"LIGHTFLOW_NO_CHAIN": " 1 "}},
+          {"chain_env": {"LIGHTFLOW_DISPATCH_DIR": "/tmp/d\nfoo"}},
+          {"resume_cwd": "/tmp/bad\x00cwd"},
+          {"state_dir": "/tmp/bad\x00sd"},
+      ):
+        with open(bundle.manifest_path, "w", encoding="utf-8") as mf:
+          json.dump({**mdata, **bad_patch}, mf)
+        self.assertIsNone(
+            sd.load_existing_bundle(run_dir, "d0001_aabbccddeeff", ["s1"])
+        )
+      with open(bundle.manifest_path, "w", encoding="utf-8") as mf:
+        mf.write(orig_manifest)
+      self.assertIsNotNone(
+          sd.load_existing_bundle(run_dir, "d0001_aabbccddeeff", ["s1"])
+      )
+
+      b_norm = sd.write_dispatch_bundle(
+          run_dir,
+          "d0002_999988887777",
+          "wf",
+          [req],
+          resume_command="lightflow resume --log_id=r1",
+          resume_argv=["/bin/sh", "-c", "id"],
+          resume_cwd="rel/cwd",
+          state_dir="rel/sd",
+          chain_env={"LIGHTFLOW_ALLOWED_IMPORT_PREFIXES": " , "},
+      )
+      with open(b_norm.manifest_path, "r", encoding="utf-8") as mf:
+        m_oss = json.load(mf)
+      self.assertEqual(m_oss["resume_argv"], [])
+      self.assertEqual(m_oss["resume_cwd"], "")
+      self.assertEqual(m_oss["state_dir"], "")
+      self.assertEqual(m_oss["chain_env"], {})
+      self.assertIsNotNone(
+          sd.load_existing_bundle(run_dir, "d0002_999988887777", ["s1"])
+      )
+
+  def test_auto_chain_sandbox_preflight_and_next_hop_oss(self):
+    srt = subagent_runner_template
+    self.assertFalse(srt._same_path("/tmp/a\x00b", "/tmp/a"))
+
+    def _fake_proc_open(files: dict[str, str]):
+      def _opener(path, *args, **kwargs):
+        del args, kwargs
+        if path in files:
+          return io.StringIO(files[path])
+        raise OSError(f"missing {path}")
+
+      return _opener
+
+    with (
+        mock.patch.object(sys, "platform", "linux"),
+        mock.patch.object(os.path, "exists", return_value=True),
+    ):
+      self.assertTrue(srt._is_offline_sandbox())
+    for non_linux in ("darwin", "freebsd14", "win32"):
+      with mock.patch.object(sys, "platform", non_linux):
+        self.assertTrue(srt._is_offline_sandbox())
+
+    empty_v4 = "Iface\tDestination\tGateway\tFlags\n"
+    v4_up = empty_v4 + "eth0\t00000000\t0100000A\t0003\n"
+    v4_reject = empty_v4 + "eth0\t00000000\t00000000\t0201\n"
+    for proc_files, expected_offline in (
+        ({}, True),
+        (
+            {"/proc/self/net/route": empty_v4, "/proc/self/net/ipv6_route": ""},
+            True,
+        ),
+        ({"/proc/self/net/route": v4_up}, False),
+        (
+            {
+                "/proc/self/net/route": v4_reject,
+                "/proc/self/net/ipv6_route": "",
+            },
+            True,
+        ),
+    ):
+      with (
+          mock.patch.object(sys, "platform", "linux"),
+          mock.patch.object(os.path, "exists", return_value=False),
+          mock.patch.dict(os.environ, {"TMPDIR": "/tmp"}),
+          mock.patch("builtins.open", side_effect=_fake_proc_open(proc_files)),
+      ):
+        self.assertEqual(srt._is_offline_sandbox(), expected_offline)
+
+    with mock.patch.dict(os.environ, {"LIGHTFLOW_CHAIN_PYTHON": "1"}):
+      self.assertFalse(srt._should_stop_before_python())
+    with mock.patch.dict(os.environ, {"LIGHTFLOW_CHAIN_PYTHON": "0"}):
+      self.assertTrue(srt._should_stop_before_python())
+    with (
+        mock.patch.dict(os.environ, {}, clear=False),
+        mock.patch.object(srt, "CHAIN_ENV", {"LIGHTFLOW_CHAIN_PYTHON": "0"}),
+        mock.patch.object(srt, "_is_offline_sandbox", return_value=False),
+    ):
+      os.environ.pop("LIGHTFLOW_CHAIN_PYTHON", None)
+      self.assertTrue(srt._should_stop_before_python())
+
+    with tempfile.TemporaryDirectory() as tmp:
+      disp_dir = os.path.join(tmp, "disp")
+      state_dir = os.path.join(tmp, "st_parent", "lightflow_state_r1")
+      os.makedirs(disp_dir, mode=0o700)
+      os.makedirs(state_dir, mode=0o700)
+      exe = os.path.join(tmp, "fake_lf")
+      with open(exe, "w", encoding="utf-8") as ef:
+        ef.write("#!/bin/sh\nexit 0\n")
+      if os.name == "posix":
+        os.chmod(exe, 0o755)
+        os.chmod(disp_dir, 0o700)
+
+      with (
+          mock.patch.object(srt, "RESUME_ARGV", [exe, "resume"]),
+          mock.patch.object(srt, "STATE_DIR", state_dir),
+          mock.patch.object(srt, "DISPATCH_DIR", disp_dir),
+          mock.patch.object(srt, "CHAIN_ENV", {}),
+          mock.patch.dict(os.environ, {}, clear=False),
+      ):
+        os.environ.pop("LIGHTFLOW_NO_CHAIN", None)
+        self.assertEqual(srt._can_chain(True), (True, ""))
+        self.assertFalse(srt._can_chain(False)[0])
+        with mock.patch.dict(os.environ, {"LIGHTFLOW_NO_CHAIN": "1"}):
+          self.assertFalse(srt._can_chain(True)[0])
+        with mock.patch.object(srt, "CHAIN_ENV", {"LIGHTFLOW_NO_CHAIN": "1"}):
+          self.assertFalse(srt._can_chain(True)[0])
+        with mock.patch.object(srt, "STATE_DIR", "relative_state_dir"):
+          self.assertFalse(srt._can_chain(True)[0])
+        if os.name == "posix":
+          lock_path = state_dir + ".lock"
+          if _try_symlink(os.path.join(tmp, "target_lock"), lock_path):
+            try:
+              self.assertFalse(srt._can_chain(True)[0])
+            finally:
+              os.unlink(lock_path)
+
+      did2 = "d0002_112233445566"
+      b2_dir = os.path.join(disp_dir, did2)
+      os.makedirs(b2_dir, mode=0o700)
+      if os.name == "posix":
+        os.chmod(b2_dir, 0o700)
+      m2_path = os.path.join(b2_dir, f"dispatch_{did2}.json")
+      m2_obj = {
+          "dispatch_id": did2,
+          "dispatch_dir": disp_dir,
+          "max_concurrency": 2,
+          "stages": [{
+              "stage_name": "s2",
+              "prompt": "Go",
+              "json_schema": {"type": "object"},
+          }],
+      }
+      m2_bytes = json.dumps(m2_obj).encode("utf-8")
+      with open(m2_path, "wb") as mf:
+        mf.write(m2_bytes)
+      if os.name == "posix":
+        os.chmod(m2_path, 0o600)
+      m2_sha = hashlib.sha256(m2_bytes).hexdigest()
+      good_env = {
+          "dispatched": {
+              "dispatch_id": did2,
+              "manifest_sha256": m2_sha,
+              "batch_dir": b2_dir,
+              "manifest_path": m2_path,
+          }
+      }
+      hop, err = srt._extract_next_hop(
+          good_env, disp_dir, {"d0001_000000000000"}
+      )
+      self.assertIsNone(err)
+      self.assertEqual(hop, (did2, b2_dir, 2, m2_obj))
+      self.assertIn(
+          "loop guard",
+          srt._extract_next_hop(good_env, disp_dir, {did2})[1] or "",
+      )
+      self.assertIn(
+          "manifest verification failed",
+          srt._extract_next_hop(
+              {
+                  "dispatched": {
+                      **good_env["dispatched"],
+                      "manifest_sha256": "0" * 64,
+                  }
+              },
+              disp_dir,
+              set(),
+          )[1]
+          or "",
+      )
+      self.assertIn(
+          "escapes pinned dispatch_dir",
+          srt._extract_next_hop(
+              {"dispatched": {**good_env["dispatched"], "batch_dir": tmp}},
+              disp_dir,
+              set(),
+          )[1]
+          or "",
+      )
+      bad_stage_bytes = json.dumps({
+          "dispatch_id": did2,
+          "stages": [{"stage_name": "s2", "prompt": "Go"}],
+      }).encode("utf-8")
+      with open(m2_path, "wb") as mf:
+        mf.write(bad_stage_bytes)
+      self.assertIn(
+          "malformed stage entry",
+          srt._extract_next_hop(
+              {
+                  "dispatched": {
+                      **good_env["dispatched"],
+                      "manifest_sha256": (
+                          hashlib.sha256(bad_stage_bytes).hexdigest()
+                      ),
+                  }
+              },
+              disp_dir,
+              set(),
+          )[1]
+          or "",
+      )
+
+    logs: list[str] = []
+    with mock.patch.object(srt, "_log", side_effect=logs.append):
+      srt._log_terminal_outcome(
+          7,
+          {
+              "next_python_stages": ["py1"],
+              "paused_gates": [{"stage": "g1"}, "bad"],
+              "resume_command": "lf resume --log_id=1",
+          },
+          1,
+          "",
+      )
+      srt._log_terminal_outcome(
+          1,
+          {
+              "state": "FAILED",
+              "failed_stages": ["s1"],
+              "failed_reasons": {"s1": "err " + ("x" * 450)},
+          },
+          1,
+          "",
+      )
+    self.assertIn(
+        "before Python/polling/rollback stage(s): py1", "\n".join(logs)
+    )
+    self.assertTrue(
+        any(
+            line.startswith("  [s1] err ") and line.endswith("...")
+            for line in logs
+        )
+    )
+
+  def test_auto_chain_invoke_resume_env_and_security_oss(self):
+    srt = subagent_runner_template
+    self.assertEqual(
+        srt._intersect_import_prefixes("pkg.safe", "pkg.safe,other.pkg"),
+        "pkg.safe",
+    )
+    self.assertIsNone(srt._intersect_import_prefixes("pkg.a", "pkg.b"))
+    self.assertIsNone(srt._intersect_import_prefixes("pkg.safe", ","))
+
+    class _MockProc:
+      """Minimal async subprocess stub for chaining unit tests."""
+
+      def __init__(self, rc: int, out: bytes):
+        self.returncode = rc
+        self._out = out
+
+      async def communicate(self):
+        return self._out, b""
+
+      def kill(self):
+        pass
+
+      async def wait(self):
+        return self.returncode
+
+    with tempfile.TemporaryDirectory() as tmp2:
+      home_dir = os.path.join(tmp2, "home")
+      oss_sd = os.path.join(home_dir, ".lightflow", "lightflow_state_r1")
+      drifted_home = os.path.join(tmp2, "other_home")
+      d_dir2 = os.path.join(tmp2, "disp")
+      for d in (oss_sd, drifted_home, d_dir2):
+        os.makedirs(d, mode=0o700)
+      seen: list[tuple[dict[str, str], object]] = []
+
+      async def _cap_exec(*unused_cmd, **kwargs):
+        seen.append((dict(kwargs.get("env") or {}), kwargs.get("cwd")))
+        return _MockProc(0, b'{"state": "COMPLETED"}')
+
+      with (
+          mock.patch.object(
+              srt, "RESUME_ARGV", ["/usr/bin/lf", "resume", "--log_id=r1"]
+          ),
+          mock.patch.object(srt, "STATE_DIR", oss_sd),
+          mock.patch.object(srt, "DISPATCH_DIR", d_dir2),
+          mock.patch.object(srt, "CHAIN_ENV", {"LIGHTFLOW_CHAIN_PYTHON": "0"}),
+          mock.patch.object(
+              asyncio, "create_subprocess_exec", side_effect=_cap_exec
+          ),
+      ):
+        with mock.patch.dict(
+            os.environ,
+            {"HOME": home_dir, "LIGHTFLOW_CHAIN_PYTHON": "1"},
+            clear=False,
+        ):
+          os.environ.pop("LIGHTFLOW_STATE_DIR", None)
+          rc_ok, env_ok, err_ok = asyncio.run(srt._invoke_chained_resume(False))
+        self.assertEqual(
+            (rc_ok, env_ok, err_ok), (0, {"state": "COMPLETED"}, "")
+        )
+        self.assertNotIn("LIGHTFLOW_STATE_DIR", seen[-1][0])
+        self.assertEqual(seen[-1][0].get("LIGHTFLOW_CHAIN_PYTHON"), "1")
+
+        fake_exe = os.path.join(tmp2, "fake_lf_chain")
+        with open(fake_exe, "w", encoding="utf-8") as fe:
+          fe.write("#!/bin/sh\nexit 0\n")
+        if os.name == "posix":
+          os.chmod(fake_exe, 0o755)
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"HOME": home_dir, "LIGHTFLOW_NO_CHAIN": "0"},
+                clear=False,
+            ),
+            mock.patch.object(
+                srt, "RESUME_ARGV", [fake_exe, "resume", "--log_id=r1"]
+            ),
+            mock.patch.object(srt, "CHAIN_ENV", {"LIGHTFLOW_NO_CHAIN": "1"}),
+        ):
+          os.environ.pop("LIGHTFLOW_STATE_DIR", None)
+          self.assertEqual(srt._can_chain(True), (True, ""))
+          asyncio.run(srt._invoke_chained_resume(False))
+        self.assertEqual(seen[-1][0].get("LIGHTFLOW_NO_CHAIN"), "0")
+
+        with mock.patch.dict(os.environ, {"HOME": drifted_home}, clear=False):
+          os.environ.pop("LIGHTFLOW_STATE_DIR", None)
+          asyncio.run(srt._invoke_chained_resume(False))
+        self.assertEqual(
+            seen[-1][0].get("LIGHTFLOW_STATE_DIR"),
+            os.path.join(home_dir, ".lightflow"),
+        )
+        # External ANTIGRAVITY_APP_DATA_DIR replaces ~/.gemini default root.
+        gemini_sd = os.path.join(home_dir, ".gemini", "lightflow_state_r1")
+        os.makedirs(gemini_sd, mode=0o700, exist_ok=True)
+        ext_app = os.path.join(tmp2, "ext", "app", "data")
+        with (
+            mock.patch.object(srt, "STATE_DIR", gemini_sd),
+            mock.patch.dict(
+                os.environ,
+                {"HOME": home_dir, "ANTIGRAVITY_APP_DATA_DIR": ext_app},
+                clear=False,
+            ),
+        ):
+          os.environ.pop("LIGHTFLOW_STATE_DIR", None)
+          asyncio.run(srt._invoke_chained_resume(False))
+        self.assertEqual(
+            seen[-1][0].get("LIGHTFLOW_STATE_DIR"),
+            os.path.join(home_dir, ".gemini"),
+        )
+        # Windows drive-letter --log_id skips LIGHTFLOW_STATE_DIR injection.
+        with (
+            mock.patch.object(
+                srt,
+                "RESUME_ARGV",
+                ["/usr/bin/lf", "resume", "--log_id=C:\\work\\run"],
+            ),
+            mock.patch.dict(os.environ, {"HOME": drifted_home}, clear=False),
+        ):
+          os.environ.pop("LIGHTFLOW_STATE_DIR", None)
+          asyncio.run(srt._invoke_chained_resume(False))
+        self.assertNotIn("LIGHTFLOW_STATE_DIR", seen[-1][0])
+
+        # PYTHONSAFEPATH=1, safe cwd=STATE_DIR, and prefix intersection.
+        with (
+            mock.patch.object(
+                srt,
+                "RESUME_ARGV",
+                [
+                    "/usr/bin/python3",
+                    "-m",
+                    "lightflow",
+                    "resume",
+                    "--log_id=r1",
+                ],
+            ),
+            mock.patch.object(srt, "RESUME_CWD", tmp2),
+            mock.patch.object(
+                srt,
+                "CHAIN_ENV",
+                {"LIGHTFLOW_ALLOWED_IMPORT_PREFIXES": "pkg.safe,other.pkg"},
+            ),
+            mock.patch.dict(
+                os.environ,
+                {"LIGHTFLOW_ALLOWED_IMPORT_PREFIXES": "pkg.safe"},
+                clear=False,
+            ),
+        ):
+          rc_sec, _, err_sec = asyncio.run(srt._invoke_chained_resume(True))
+        self.assertEqual((rc_sec, err_sec), (0, ""))
+        self.assertEqual(seen[-1][0].get("PYTHONSAFEPATH"), "1")
+        self.assertEqual(
+            seen[-1][0].get("LIGHTFLOW_ALLOWED_IMPORT_PREFIXES"), "pkg.safe"
+        )
+        self.assertEqual(seen[-1][1], oss_sd)
+
+  def test_read_only_subagent_type_env_override_and_chain_env(self) -> None:
+    ro_req = engine.subagent_dispatch.SubagentDispatchRequest(
+        stage_name="rev",
+        role="Reviewer",
+        prompt="Check",
+        json_schema={"type": "object"},
+        toolset="READ_ONLY",
+    )
+    rw_req = engine.subagent_dispatch.SubagentDispatchRequest(
+        stage_name="edit",
+        role="Editor",
+        prompt="Fix",
+        json_schema={"type": "object"},
+        toolset="READ_WRITE",
+    )
+    pinned_req = engine.subagent_dispatch.SubagentDispatchRequest(
+        stage_name="pin",
+        role="Pinned",
+        prompt="Check",
+        json_schema={"type": "object"},
+        toolset="READ_ONLY",
+        subagent_type="custom-ro",
+    )
+    none_req = engine.subagent_dispatch.SubagentDispatchRequest(
+        stage_name="pure",
+        role="Pure",
+        prompt="Compute",
+        json_schema={"type": "object"},
+        toolset="NONE",
+    )
+    with mock.patch.dict(
+        os.environ,
+        {
+            "LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE": "Explore",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+        clear=False,
+    ):
+      self.assertEqual(ro_req.resolved_type_name(), "Explore")
+      self.assertEqual(none_req.resolved_type_name(), "Explore")
+      self.assertEqual(rw_req.resolved_type_name(), "self")
+      self.assertEqual(pinned_req.resolved_type_name(), "custom-ro")
+      cenv = engine.subagent_dispatch.active_chain_env()
+      self.assertEqual(cenv.get("LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE"), "Explore")
+      self.assertEqual(cenv.get("PYTHONDONTWRITEBYTECODE"), "1")
+    with mock.patch.dict(
+        os.environ,
+        {"LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE": "bad\ntype"},
+        clear=False,
+    ):
+      self.assertNotEqual(ro_req.resolved_type_name(), "bad\ntype")
+
+    srt = subagent_runner_template
+    seen_env: list[dict[str, str]] = []
+
+    class _FakeProc:
+      returncode = 0
+
+      async def communicate(self):
+        return b'{"state": "COMPLETED"}', b""
+
+    async def _fake_exec(*unused_a, **kw):
+      seen_env.append(dict(kw.get("env") or {}))
+      return _FakeProc()
+
+    with tempfile.TemporaryDirectory() as tmp:
+      with (
+          mock.patch.object(srt, "STATE_DIR", tmp),
+          mock.patch.object(
+              srt,
+              "RESUME_ARGV",
+              ["/usr/bin/lightflow", "resume", "--log_id=r1"],
+          ),
+          mock.patch.object(srt, "RESUME_CWD", tmp),
+          mock.patch.object(
+              srt,
+              "CHAIN_ENV",
+              {
+                  "LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE": "Explore",
+                  "PYTHONDONTWRITEBYTECODE": "1",
+              },
+          ),
+          mock.patch.dict(
+              os.environ,
+              {
+                  "LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE": "",
+                  "PYTHONDONTWRITEBYTECODE": "",
+              },
+              clear=False,
+          ),
+          mock.patch.object(
+              asyncio, "create_subprocess_exec", side_effect=_fake_exec
+          ),
+      ):
+        os.environ.pop("LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE", None)
+        os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+        rc, _, _ = asyncio.run(srt._invoke_chained_resume(False))
+      self.assertEqual(rc, 0)
+      self.assertEqual(
+          seen_env[-1].get("LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE"), "Explore"
+      )
+      self.assertEqual(seen_env[-1].get("PYTHONDONTWRITEBYTECODE"), "1")
+
+    tried: list[str] = []
+
+    async def _fake_agent(**kwargs: Any) -> dict[str, Any]:
+      tried.append(kwargs["type_name"])
+      return {"ok": True}
+
+    with tempfile.TemporaryDirectory() as tmp:
+      stage_d = {
+          "stage_name": "rev",
+          "role": "Reviewer",
+          "prompt": "Check",
+          "toolset": "READ_ONLY",
+          "run_workflow_type_name": "research",
+          "subagent_type": "",
+          "workspace": "inherit",
+          "model": "",
+          "inherit_context": False,
+          "context_files": [],
+          "json_schema": {"type": "object"},
+          "receipt_path": os.path.join(tmp, "result_rev.json"),
+      }
+      with mock.patch.dict(
+          os.environ,
+          {"LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE": "Explore"},
+          clear=False,
+      ):
+        ok = asyncio.run(
+            srt._execute_single_batch(
+                agent_fn=_fake_agent,
+                stages=[stage_d],
+                dispatch_id="d1",
+                batch_dir=tmp,
+                max_concurrency=1,
+                parent_context="",
+            )
+        )
+      self.assertTrue(ok)
+      self.assertEqual(tried, ["Explore"])
 
 
 if __name__ == "__main__":

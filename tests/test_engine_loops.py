@@ -2121,6 +2121,81 @@ class RepeatUntilEngineTest(unittest.TestCase):
         "!(payload.outputs.join.done == true) && (payload.allow_join == true)",
     )
 
+  def test_loop_abort_skip_diagnostics_and_zero_iteration_collector(
+      self,
+  ) -> None:
+    wf_fail = schema.Lightflow.from_dict({
+        "name": "oss_loop_fail_skip_diag",
+        "stages": [{
+            "name": "lp",
+            "repeat_until": {
+                "max_iterations": 2,
+                "until": "payload.outputs.step.done == true",
+                "stages": [
+                    {
+                        "name": "step",
+                        "post_condition": "payload.outputs.step.ok == true",
+                        "subagent_action": {"prompt_template": "Step"},
+                    },
+                    {
+                        "name": "cleanup",
+                        "run_after": ["step"],
+                        "trigger_rule": "ALL_DONE",
+                        "subagent_action": {"prompt_template": "Cleanup"},
+                    },
+                ],
+            },
+        }],
+    })
+    eng_f = engine.LightflowEngine(
+        wf_fail, subagent_executor=lambda _: {"ok": False, "done": False}
+    )
+    eng_f.compile()
+    pp_f = schema.Passport()
+    with contextlib.redirect_stdout(io.StringIO()):
+      eng_f.execute(pp_f)
+    latest_f = engine.latest_stamps_by_stage(pp_f.stamps)
+    self.assertEqual(
+        latest_f["lp__2__cleanup"].status,
+        schema.StampStatus.SKIPPED,
+    )
+    self.assertIn(
+        "previous iteration 1 of loop 'lp' failed",
+        latest_f["lp__2__cleanup"].message,
+    )
+
+    wf_zero = schema.Lightflow.from_dict({
+        "name": "oss_loop_zero_iter_diag",
+        "stages": [{
+            "name": "lp",
+            "repeat_until": {
+                "max_iterations": 2,
+                "until": "payload.outputs.step.done == true",
+                "stages": [{
+                    "name": "step",
+                    "run_if": "payload.flag == true",
+                    "subagent_action": {"prompt_template": "Never"},
+                }],
+            },
+        }],
+    })
+    eng_z = engine.LightflowEngine(
+        wf_zero, subagent_executor=lambda _: {"done": False}
+    )
+    eng_z.compile()
+    pp_z = schema.Passport()
+    engine.set_payload(pp_z.payload, {"flag": False})
+    with contextlib.redirect_stdout(io.StringIO()):
+      eng_z.execute(pp_z)
+    latest_z = engine.latest_stamps_by_stage(pp_z.stamps)
+    self.assertIn(
+        "iteration 1 of loop 'lp' skipped all stages",
+        latest_z["lp__2__step"].message,
+    )
+    self.assertIn(
+        "finished with no iterations executed", latest_z["lp"].message
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

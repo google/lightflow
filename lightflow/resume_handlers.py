@@ -21,7 +21,7 @@ import copy
 import dataclasses
 import difflib
 import json
-from typing import Any, Optional
+from typing import Any, NoReturn, Optional
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -62,6 +62,7 @@ class _ResumeOptions:
   error: str
   comment: Optional[str]
   redispatch: bool = False
+  stop_before_python: bool = False
 
 
 @dataclasses.dataclass
@@ -84,6 +85,7 @@ class _ResumeContext:
   announced: bool = False
   program_audited: bool = False
   reopening_rejected: bool = False
+  deferred_rollback_stages: list[str] = dataclasses.field(default_factory=list)
 
   def refresh_latest(self) -> None:
     """Rebuilds the per-stage latest status and stamp maps from `passport`."""
@@ -128,6 +130,7 @@ def _parse_resume_options(
     status: Optional[str],
     error: Optional[str],
     redispatch: bool = False,
+    stop_before_python: bool = False,
     max_poll_wait_seconds: Optional[int | str],
     max_concurrency: Optional[int | str],
 ) -> _ResumeOptions:
@@ -202,6 +205,11 @@ def _parse_resume_options(
     raise ValueError(
         f"Invalid '--redispatch' value {redispatch!r}: expected true or false."
     )
+  if not isinstance(stop_before_python, bool):
+    raise ValueError(
+        f"Invalid '--stop_before_python' value {stop_before_python!r}:"
+        " expected true or false."
+    )
   if redispatch:
     if stage is None:
       raise ValueError("'--redispatch' requires '--stage=<subagent>'.")
@@ -232,6 +240,7 @@ def _parse_resume_options(
       error=norm_error,
       comment=comment,
       redispatch=redispatch,
+      stop_before_python=stop_before_python,
   )
 
 
@@ -444,6 +453,7 @@ def _select_rearm_targets(
     *,
     stage: Optional[str],
     skip_stages: Optional[set[str]],
+    skip_python_stages: bool = False,
 ) -> list[str]:
   """Selects root failed/yielded stages to re-arm (explicit or implicit)."""
   if stage:
@@ -458,6 +468,10 @@ def _select_rearm_targets(
           f"Stage '{stage}' is not failed. Current status: {status_name}."
           f" Failed stages: {', '.join(failed_stages) or 'none'}."
       )
+    if skip_python_stages and engine.is_python_or_polling_stage(
+        runner.get_stage(stage)
+    ):
+      return []
     return [stage]
   if not failed_stages:
     return []
@@ -488,6 +502,10 @@ def _select_rearm_targets(
       for name in failed_stages
       if (not skip_stages or name not in skip_stages)
       and effective_status_name(latest_stamp[name]) != "REJECTED"
+      and not (
+          skip_python_stages
+          and engine.is_python_or_polling_stage(runner.get_stage(name))
+      )
       and not (
           (has_dispatched or newly_failed)
           and state_lib.latest_stamp_is_poll_yield(passport, name)
@@ -561,6 +579,7 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
       status: Optional[str] = None,
       error: Optional[str] = None,
       redispatch: bool = False,
+      stop_before_python: bool = False,
       payload_file: Optional[str] = None,
       state_dir: Optional[str] = None,
       workflow: Optional[str] = None,
@@ -604,6 +623,11 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
       redispatch: Ingest ready receipts (preserving sibling `COMPLETED`
         receipts) and re-dispatch a failed `subagent_action` stage in one step.
         Requires `--stage=<subagent>`.
+      stop_before_python: When True, ingest subagent receipts and advance
+        non-Python stages (CEL guards, `run_if`, `repeat_until` convergence,
+        subagent dispatch/repairs, operator gates) but exit 7
+        (`STOPPED_BEFORE_PYTHON`) before running any `python_action`,
+        `polling_policy`, or `rollback_action`.
       payload_file: Path to a JSON file with the payload.
       state_dir: Explicit state root directory (overrides `$LIGHTFLOW_STATE_DIR`
         and embeds `--state_dir=...` in printed resume commands).
@@ -623,6 +647,8 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
       LightflowWaitingError: A polling stage yielded (exit 5).
       LightflowSubagentDispatchedError: Subagent stage(s) remain dispatched
         (exit 6).
+      LightflowStoppedBeforePythonError: Stopped before a Python, polling, or
+        rollback stage under `--stop_before_python` (exit 7).
       LightflowRunningError: Another process holds the run's lock (exit 4).
       ValueError: Bad arguments, a payload that fails the stage schema, an
         unknown `--stage`, or a manifest of a different lightflow.
@@ -640,6 +666,7 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
         status=status,
         error=error,
         redispatch=redispatch,
+        stop_before_python=stop_before_python,
         max_poll_wait_seconds=max_poll_wait_seconds,
         max_concurrency=max_concurrency,
     )
@@ -832,10 +859,65 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
         ctx.passport,
         ctx.pm,
         on_before_ingest=_on_before_auto_ingest,
+        deferred_rollback_out=ctx.deferred_rollback_stages,
     )
     if ingested:
       ctx.refresh_latest()
     return ingested
+
+  def _stop_before_python_ctx(
+      self, ctx: _ResumeContext, next_stages: Sequence[str]
+  ) -> NoReturn:
+    """Exits 7 (`STOPPED_BEFORE_PYTHON`) with current paused/waiting context."""
+    runner, ordered_stages = self._compile_runner(ctx)
+    part = state_lib.partition_stages_by_status(
+        ordered_stages, ctx.latest_stamp_by_stage
+    )
+    self._handle_stopped_before_python_outcome(
+        runner,
+        ordered_stages,
+        ctx.passport,
+        ctx.pm,
+        next_python_stages=next_stages,
+        paused=part.paused,
+        yielded=part.waiting,
+    )
+
+  def _stop_if_no_blocking_failures(
+      self,
+      ctx: _ResumeContext,
+      ordered_stages: list[str],
+      next_sbp: Sequence[str],
+      *,
+      ignore_stages: Collection[str] = (),
+      always_blocking_failed: Collection[str] = (),
+      only_python_or_ingested_failed: bool = False,
+  ) -> None:
+    """Exits 7 unless a higher-precedence stage blocks early exit."""
+    if not next_sbp:
+      return
+    runner, _ = self._compile_runner(ctx)
+    part = state_lib.partition_stages_by_status(
+        ordered_stages, ctx.latest_stamp_by_stage
+    )
+    if not ctx.deferred_rollback_stages and (part.dispatched or part.repairing):
+      return
+    if only_python_or_ingested_failed:
+      blocking_failed = [
+          s
+          for s in part.failed
+          if s in always_blocking_failed
+          or engine.is_python_or_polling_stage(runner.get_stage(s))
+      ]
+    else:
+      blocking_failed = [
+          s
+          for s in part.failed
+          if s in always_blocking_failed or s not in ignore_stages
+      ]
+    blocking_rejected = [s for s in part.rejected if s not in ignore_stages]
+    if not blocking_failed and not blocking_rejected:
+      self._stop_before_python_ctx(ctx, next_sbp)
 
   def _compile_runner(
       self, ctx: _ResumeContext
@@ -849,6 +931,7 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
           state_dir=ctx.pm.resolved_path,
           cli_state_dir=ctx.cli_state_dir,
       )
+      runner.stop_before_python = ctx.opts.stop_before_python
       try:
         ctx.ordered_stages = runner.compile()
       except Exception as e:
@@ -929,7 +1012,11 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
       self, ctx: _ResumeContext, *, save: bool
   ) -> None:
     """Re-arms yielded polls when no subagent dispatches or repairs remain."""
-    if ctx.has_dispatched_subagents() or ctx.has_pending_subagent_repairs():
+    if (
+        ctx.opts.stop_before_python
+        or ctx.has_dispatched_subagents()
+        or ctx.has_pending_subagent_repairs()
+    ):
       return
     _, ordered_stages = self._compile_runner(ctx)
     if (
@@ -951,6 +1038,7 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
         ctx.pm,
         max_poll_wait_seconds=ctx.opts.poll_wait_cap,
         max_concurrency=ctx.opts.concurrency_override,
+        deferred_rollbacks=ctx.deferred_rollback_stages,
     )
 
   def _redispatch_subagent_stage(
@@ -1044,9 +1132,12 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
           ctx.passport,
           ctx.pm,
           on_before_ingest=_on_before_ingest,
+          deferred_rollback_out=ctx.deferred_rollback_stages,
       )
       if ingested:
         ctx.refresh_latest()
+      if ctx.deferred_rollback_stages:
+        self._stop_before_python_ctx(ctx, ctx.deferred_rollback_stages)
 
     post_stamp = ctx.latest_stamp_by_stage.get(stage)
     post_eff = (
@@ -1174,14 +1265,23 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
       self._audit_program_drift_once(ctx, save=False)
       ctx.announce(header)
 
+    deferred_siblings: list[str] = []
     self._ingest_subagent_dispatches(
         runner,
         ordered_stages,
         ctx.passport,
         ctx.pm,
         on_before_ingest=_on_before_ingest,
+        deferred_rollback_out=ctx.deferred_rollback_stages,
+        deferred_sibling_out=deferred_siblings,
     )
     ctx.refresh_latest()
+    if ctx.deferred_rollback_stages:
+      if stage in ctx.deferred_rollback_stages or stage in deferred_siblings:
+        self._stop_before_python_ctx(ctx, ctx.deferred_rollback_stages)
+      self._stop_if_no_blocking_failures(
+          ctx, ordered_stages, ctx.deferred_rollback_stages
+      )
     if (
         stage in ctx.latest_stamp_by_stage
         and engine.is_subagent_dispatch_stamp(ctx.latest_stamp_by_stage[stage])
@@ -1215,21 +1315,29 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
     runner, ordered_stages = self._compile_runner(ctx)
     self._audit_program_drift_once(ctx, save=False)
     manual_notifs: list[tuple[str, str]] = []
-    runner.commit_subagent_result(
-        stage,
-        ctx.passport,
-        status="FAILED",
-        error=ctx.opts.error or f"Marked failed by {ctx.opts.actor}.",
-        actor=ctx.opts.actor,
-        allow_repair=False,
-        pending_notifications=manual_notifs,
-    )
+    try:
+      runner.commit_subagent_result(
+          stage,
+          ctx.passport,
+          status="FAILED",
+          error=ctx.opts.error or f"Marked failed by {ctx.opts.actor}.",
+          actor=ctx.opts.actor,
+          allow_repair=False,
+          pending_notifications=manual_notifs,
+      )
+    except engine.RollbackDeferredError as rb_err:
+      self._stop_before_python_ctx(ctx, (rb_err.stage_name,))
     ctx.pm.save_passport(ctx.passport)
     for title, msg in manual_notifs:
       engine.send_notification(title, msg)
     self._ingest_subagent_dispatches(
-        runner, ordered_stages, ctx.passport, ctx.pm
+        runner,
+        ordered_stages,
+        ctx.passport,
+        ctx.pm,
+        deferred_rollback_out=ctx.deferred_rollback_stages,
     )
+    ctx.refresh_latest()
     self._continue_after_stage(
         ctx,
         f"Resuming execution after failure of subagent stage '{stage}'"
@@ -1358,25 +1466,35 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
               f" ({h_did}) with manual --payload."
           )
     manual_notifs: list[tuple[str, str]] = []
-    committed = runner.commit_subagent_result(
-        stage,
-        ctx.passport,
-        status="COMPLETED",
-        output=input_dict,
-        actor=ctx.opts.actor,
-        allow_repair=False,
-        pending_notifications=manual_notifs,
-        audit_note=audit_note,
-    )
+    try:
+      committed = runner.commit_subagent_result(
+          stage,
+          ctx.passport,
+          status="COMPLETED",
+          output=input_dict,
+          actor=ctx.opts.actor,
+          allow_repair=False,
+          pending_notifications=manual_notifs,
+          audit_note=audit_note,
+      )
+    except engine.RollbackDeferredError as rb_err:
+      self._stop_before_python_ctx(ctx, (rb_err.stage_name,))
     if committed and overridden_receipt_notice:
       print(overridden_receipt_notice)
     ctx.pm.save_passport(ctx.passport)
     for title, msg in manual_notifs:
       engine.send_notification(title, msg)
     self._ingest_subagent_dispatches(
-        runner, ordered_stages, ctx.passport, ctx.pm
+        runner,
+        ordered_stages,
+        ctx.passport,
+        ctx.pm,
+        deferred_rollback_out=ctx.deferred_rollback_stages,
     )
     ctx.refresh_latest()
+    self._stop_if_no_blocking_failures(
+        ctx, ordered_stages, ctx.deferred_rollback_stages
+    )
     self._rearm_yielded_polls_if_idle(ctx, save=True)
     self._continue_after_stage(
         ctx,
@@ -1429,6 +1547,19 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
       action_stage: schema.OperatorAction,
   ) -> None:
     """Applies APPROVE or REJECT to a paused gate and continues."""
+    if ctx.deferred_rollback_stages:
+      runner, ordered_stages = self._compile_runner(ctx)
+      ignore: Collection[str] = (
+          {stage, *runner.get_downstream_dependents(stage)}
+          if ctx.reopening_rejected
+          else ()
+      )
+      self._stop_if_no_blocking_failures(
+          ctx,
+          ordered_stages,
+          ctx.deferred_rollback_stages,
+          ignore_stages=ignore,
+      )
     payload_dict = engine.payload_to_dict(ctx.passport.payload)
     if ctx.opts.is_reject:
       self._reject_operator_gate(ctx, stage, payload_dict)
@@ -1444,6 +1575,12 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
     """Records a `REJECT` decision on an operator gate and runs rollback."""
     runner, ordered_stages = self._compile_runner(ctx)
     opts = ctx.opts
+    if opts.stop_before_python and engine.has_rollback_action(
+        runner.get_stage(stage)
+    ):
+      self._stop_before_python_ctx(
+          ctx, tuple(dict.fromkeys((*ctx.deferred_rollback_stages, stage)))
+      )
     input_dict: dict[str, Any] = {}
     if opts.effective_payload and opts.effective_payload not in ("{}", ""):
       input_dict = state_lib.parse_payload_arg(
@@ -1707,6 +1844,7 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
             ordered_stages,
             ctx.passport.stamps,
             blocked_stages=blocked_by_waiters,
+            include_unstarted=stage is None,
         )
         and not any(
             status == schema.StampStatus.FAILED
@@ -1804,17 +1942,52 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
           f" Failed stages: {', '.join(failed_stages) or 'none'}."
       )
 
+    if opts.stop_before_python:
+      next_sbp = list(ctx.deferred_rollback_stages)
+      if (
+          stage
+          and stage not in next_sbp
+          and engine.is_python_or_polling_stage(runner.get_stage(stage))
+      ):
+        next_sbp.append(stage)
+      ingested_set = set(ingested_stages or ())
+      if stage is not None:
+        ignore = {stage} | (
+            set(runner.get_downstream_dependents(stage))
+            if opts.cascade
+            else set()
+        )
+        self._stop_if_no_blocking_failures(
+            ctx,
+            ordered_stages,
+            next_sbp,
+            ignore_stages=ignore,
+            always_blocking_failed=ingested_set - {stage},
+        )
+      else:
+        self._stop_if_no_blocking_failures(
+            ctx,
+            ordered_stages,
+            next_sbp,
+            always_blocking_failed=ingested_set,
+            only_python_or_ingested_failed=True,
+        )
+
     audit_dirty = self._audit_program_drift_once(ctx, save=False)
 
-    rearmed = self._rearm_failed_stages(
-        runner,
-        ordered_stages,
-        ctx.passport,
-        stage,
-        opts.cascade,
-        opts.actor or opts.operator,
-        skip_stages=set(ingested_stages or ()),
-    )
+    if ctx.deferred_rollback_stages:
+      rearmed: list[str] = []
+    else:
+      rearmed = self._rearm_failed_stages(
+          runner,
+          ordered_stages,
+          ctx.passport,
+          stage,
+          opts.cascade,
+          opts.actor or opts.operator,
+          skip_stages=set(ingested_stages or ()),
+          skip_python_stages=opts.stop_before_python,
+      )
     if rearmed or extra_payload:
       state_lib.merge_payload_with_secret_scrub(
           runner, ctx.passport, extra_payload, operator=opts.operator
@@ -1847,6 +2020,7 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
       *,
       skip_stages: Optional[set[str]] = None,
       is_redispatch: bool = False,
+      skip_python_stages: bool = False,
   ) -> list[str]:
     """Marks failed stages eligible to run again, preserving completed work.
 
@@ -1875,6 +2049,8 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
         when an agent receipt just failed in the same `resume` call).
       is_redispatch: When True, stamp root stages with a `--redispatch` message
         so prior `max_repairs` attempts are preserved across re-dispatch.
+      skip_python_stages: When True, leave failed/yielded `python_action` and
+        `polling_policy` stages untouched instead of re-arming them.
 
     Returns:
       The re-armed stage names in topological order (a summary line naming
@@ -1901,6 +2077,7 @@ class ResumeHandlersMixin(state_lib.CLIRunnerHost):
         failed_stages,
         stage=stage,
         skip_stages=skip_stages,
+        skip_python_stages=skip_python_stages,
     )
     if not targets:
       return []

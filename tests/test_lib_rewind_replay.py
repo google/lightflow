@@ -1767,6 +1767,77 @@ stages:
         ])
       self.assertEqual(lk_cm.exception.code, 4)
 
+  def test_list_reports_rewound_run_as_incomplete(self) -> None:
+    sd_root = os.path.join(self.temp_dir, "rw_list_sd")
+    manifest = self._write(
+        "rw_list/lightflow.yaml",
+        """
+name: rw_list
+stages:
+  - name: s1
+    subagent_action:
+      prompt_template: "One"
+  - name: s2
+    run_after: [s1]
+    subagent_action:
+      prompt_template: "Two"
+""",
+    )
+    cli = lib.LightflowRunnerCLI(subagent_executor=lambda _: {"ok": True})
+    with contextlib.redirect_stdout(io.StringIO()):
+      cli.start(lightflow=manifest, log_id="rw_l1", state_dir=sd_root)
+      cli.rewind(log_id="rw_l1", from_stage="s2", state_dir=sd_root)
+      cli.list(state_dir=sd_root)
+    self.assertIsNotNone(cli._last_json_result)
+    assert cli._last_json_result is not None
+    by_id = {r["log_id"]: r for r in cli._last_json_result["runs"]}
+    self.assertEqual(by_id["rw_l1"]["state"], "INCOMPLETE")
+
+  def test_rewind_shrunk_completed_loop_allows_downstream_rejects_loop(
+      self,
+  ) -> None:
+    sd_root = os.path.join(self.temp_dir, "rw_shrink_sd")
+    full_yaml = """
+name: rw_shrink
+stages:
+  - name: refine
+    repeat_until:
+      max_iterations: 4
+      until: "payload.outputs.step.done == true"
+      stages:
+        - name: step
+          subagent_action:
+            prompt_template: "Pass ${loop.index}"
+  - name: after
+    run_after: [refine]
+    subagent_action:
+      prompt_template: "After"
+"""
+    manifest = self._write("rw_shrink/lightflow.yaml", full_yaml)
+    cli = lib.LightflowRunnerCLI(subagent_executor=lambda _: {"done": True})
+    with contextlib.redirect_stdout(io.StringIO()):
+      cli.start(lightflow=manifest, log_id="rw_sh", state_dir=sd_root)
+
+    with open(manifest, "w", encoding="utf-8") as f:
+      f.write(full_yaml.replace("max_iterations: 4", "max_iterations: 2"))
+
+    with contextlib.redirect_stdout(io.StringIO()):
+      cli.rewind(log_id="rw_sh", from_stage="after", state_dir=sd_root)
+      cli.resume(log_id="rw_sh", state_dir=sd_root)
+
+    pp_before = lib.PassportManager("rw_sh", state_root=sd_root).load_passport()
+    self.assertIsNotNone(pp_before)
+    assert pp_before is not None
+    n_stamps_before = len(pp_before.stamps)
+    with self.assertRaisesRegex(engine.EngineError, "max_iterations=2"):
+      cli.rewind(log_id="rw_sh", from_stage="refine", state_dir=sd_root)
+    pp_after = lib.PassportManager("rw_sh", state_root=sd_root).load_passport()
+    self.assertIsNotNone(pp_after)
+    assert pp_after is not None
+    self.assertEqual(len(pp_after.stamps), n_stamps_before)
+    with contextlib.redirect_stdout(io.StringIO()):
+      cli.status(log_id="rw_sh", state_dir=sd_root)
+
 
 if __name__ == "__main__":
   unittest.main()

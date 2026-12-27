@@ -35,8 +35,9 @@ stages:
     run_after:
       - analyze_variances
     operator_action:
-      instructions: >-
-        'SQL variance analysis complete (' + payload.outputs.analyze_variances.summary + '). Propose or edit narrative commentary for the report:'
+      instructions_template: >-
+        SQL variance analysis complete (${payload.outputs.analyze_variances.summary}).
+        Propose or edit narrative commentary for the report:
       json_schema:
         type: object
         required:
@@ -66,8 +67,9 @@ stages:
     run_after:
       - render_report
     operator_action:
-      instructions: >-
-        'Report rendered to ' + payload.outputs.render_report.report_path + '. Review the file and approve to dispatch.'
+      instructions_template: >-
+        Report rendered to ${payload.outputs.render_report.report_path}.
+        Review the file and approve to dispatch.
       json_schema:
         type: object
         required:

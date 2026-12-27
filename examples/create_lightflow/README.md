@@ -115,8 +115,14 @@ stages:
     run_after:
       - compute
     operator_action:
-      instructions: "'Approve invoice for $' + string(payload.outputs.compute.invoice_total) + '?'"
-      json_schema: '{"type": "object", "required": ["approved"]}'
+      instructions_template: "Approve invoice total (USD ${payload.outputs.compute.invoice_total})?"
+      json_schema:
+        type: object
+        required:
+          - approved
+        properties:
+          approved:
+            type: boolean
 EOF
 
 lightflow resume \

@@ -18,13 +18,16 @@ from __future__ import annotations
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order,missing-function-docstring,protected-access,unused-argument
 
+import asyncio
 import contextlib
+import hashlib
 import io
 import json
 import os
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 from typing import Any
 from unittest import mock
@@ -37,12 +40,14 @@ if _TESTS_DIR not in sys.path:
   sys.path.insert(0, _TESTS_DIR)
 
 try:
+  from .. import lightflow as lightflow_pkg
   from ..lightflow import engine
   from ..lightflow import lib
   from ..lightflow import runner as runner_mod
   from ..lightflow import schema
   from . import _cli_test_base
 except (ImportError, ValueError):
+  import lightflow as lightflow_pkg  # pyrefly: ignore[missing-import]
   from lightflow import engine  # pyrefly: ignore[missing-import]
   from lightflow import lib  # pyrefly: ignore[missing-import]
   from lightflow import runner as runner_mod  # pyrefly: ignore[missing-import]
@@ -188,6 +193,9 @@ class SubagentCliTest(_cli_test_base.ParallelCliTestBase):
     example_wf = os.path.join(
         _OSS_ROOT, "examples", "subagent_review_pipeline", "lightflow.yaml"
     )
+    expected_rubric = os.path.realpath(
+        os.path.join(os.path.dirname(example_wf), "rubric.md")
+    )
     work_dir = os.path.join(self.temp_dir, "example_out")
 
     synth_calls = {"n": 0}
@@ -198,7 +206,8 @@ class SubagentCliTest(_cli_test_base.ParallelCliTestBase):
       if req.stage_name == "security_review":
         self.assertEqual(req.toolset, "READ_ONLY")
         self.assertEqual(req.role, "Security Reviewer (billing-exporter)")
-        self.assertEqual(len(req.context_files), 1)
+        self.assertEqual(len(req.context_files), 2)
+        self.assertIn(expected_rubric, req.context_files)
         return {
             "risk_level": "LOW",
             "summary": "SQL parameterized cleanly.",
@@ -206,7 +215,8 @@ class SubagentCliTest(_cli_test_base.ParallelCliTestBase):
         }
       if req.stage_name == "design_review":
         self.assertEqual(req.toolset, "READ_ONLY")
-        self.assertEqual(len(req.context_files), 2)
+        self.assertEqual(len(req.context_files), 3)
+        self.assertIn(expected_rubric, req.context_files)
         return {
             "rating": "NEEDS_FOLLOWUP",
             "summary": "Use unique temp file suffix.",
@@ -239,9 +249,7 @@ class SubagentCliTest(_cli_test_base.ParallelCliTestBase):
       self.assertIn("Declared Effects Summary:", ex_dry.getvalue())
       self.assertIn("write:work_dir", ex_dry.getvalue())
       self.assertIn("write:review_report.md", ex_dry.getvalue())
-      self.assertIn(
-          "Protected paths: lightflow.yaml, actions.py", ex_dry.getvalue()
-      )
+      self.assertIn("Protected paths: rubric.md", ex_dry.getvalue())
       self.assertIn("max_repairs=2", ex_dry.getvalue())
       with contextlib.redirect_stdout(io.StringIO()):
         with self.assertRaises(engine.OperatorActionSuspended):
@@ -1125,7 +1133,8 @@ stages:
           cli.start(lightflow=m_gate, log_id="sd_run", state_dir=sd_custom)
       self.assertIn("--state_dir=", str(cm_s.exception))
       self.assertNotIn("LIGHTFLOW_STATE_DIR", str(cm_s.exception))
-      self.assertIn("LIGHTFLOW_DISPATCH_DIR", str(cm_s.exception))
+      # Non-subagent workflows omit LIGHTFLOW_DISPATCH_DIR from env notes.
+      self.assertNotIn("LIGHTFLOW_DISPATCH_DIR", str(cm_s.exception))
 
       st_buf = io.StringIO()
       with contextlib.redirect_stdout(st_buf):
@@ -1908,6 +1917,1042 @@ stages:
     with open(b2.manifest_path, encoding="utf-8") as mf:
       m2 = json.load(mf)
     self.assertEqual(m2["stages"][0]["model"], "gemini-2.5-flash")
+
+  def _run_cli_json(
+      self, argv: list[str], expected_exit: int
+  ) -> dict[str, Any]:
+    buf = io.StringIO()
+    with (
+        contextlib.redirect_stdout(buf),
+        contextlib.redirect_stderr(io.StringIO()),
+        self.assertRaises(SystemExit) as cm,
+    ):
+      runner_mod.run_cli([*argv, "--json"])
+    self.assertEqual(cm.exception.code, expected_exit)
+    return json.loads(buf.getvalue())
+
+  def _write_receipt(
+      self,
+      disp_obj: dict[str, Any],
+      stage: str,
+      *,
+      status: str = "COMPLETED",
+      output=None,
+      error: str = "",
+  ) -> None:
+    engine.subagent_dispatch.write_stage_receipt(
+        os.path.dirname(disp_obj["batch_dir"]),
+        disp_obj["dispatch_id"],
+        stage,
+        status=status,
+        output=output,
+        error=error,
+    )
+
+  def test_resume_exec_argv_and_continue_exec_argv_oss(self) -> None:
+    wf = schema.Lightflow.from_dict({
+        "name": "exec_argv_oss",
+        "runner_target": "custom-ignored-cmd",
+        "stages": [
+            {"name": "s1", "subagent_action": {"prompt": "'Hi'"}},
+        ],
+    })
+    eng = engine.LightflowEngine(wf, lightflow_path="/tmp/wf.yaml")
+    eng.cli_state_dir = "/tmp/oss_sd"
+
+    fake_py = os.path.join(self.temp_dir, "python3_fake")
+    with open(fake_py, "w", encoding="utf-8") as pf:
+      pf.write("#!/bin/sh\nexit 0\n")
+    if os.name == "posix":
+      os.chmod(fake_py, 0o755)
+    runner_py = os.path.abspath(
+        os.path.join(os.path.dirname(engine.__file__), "runner.py")
+    )
+    fake_site_eng = os.path.join(
+        self.temp_dir, "site-packages", "lightflow", "engine.py"
+    )
+
+    # 1. python -m lightflow / lightflow.runner: installed -> -m;
+    #    source checkout -> runner.py.
+    for mod_name, argv0, expected_mod in (
+        ("lightflow.__main__", "lightflow/__main__.py", "lightflow"),
+        ("lightflow.runner", "lightflow/runner.py", "lightflow.runner"),
+    ):
+      mod_main = types.SimpleNamespace(
+          __spec__=types.SimpleNamespace(name=mod_name)
+      )
+      with (
+          mock.patch.object(sys, "executable", fake_py),
+          mock.patch.object(engine, "__file__", fake_site_eng),
+          mock.patch.dict(sys.modules, {"__main__": mod_main}),
+          mock.patch.object(sys, "argv", [argv0, "start"]),
+          mock.patch.dict(os.environ, {}, clear=False),
+      ):
+        os.environ.pop("PYTHONPATH", None)
+        self.assertEqual(eng.resume_exec_argv(), (fake_py, "-m", expected_mod))
+        if expected_mod == "lightflow":
+          self.assertEqual(
+              lib.state_lib.continue_exec_argv(
+                  eng,
+                  "r1",
+                  include_lightflow=True,
+                  max_concurrency=2,
+                  max_poll_wait_seconds=5,
+              ),
+              [
+                  fake_py,
+                  "-m",
+                  "lightflow",
+                  "resume",
+                  f"--lightflow={os.path.abspath('/tmp/wf.yaml')}",
+                  "--log_id=r1",
+                  "--state_dir=/tmp/oss_sd",
+                  "--max_concurrency=2",
+                  "--max_poll_wait_seconds=5",
+              ],
+          )
+    fake_main = types.SimpleNamespace(
+        __spec__=types.SimpleNamespace(name="lightflow.__main__")
+    )
+    for py_path in (None, "/tmp/checkout"):
+      with (
+          mock.patch.object(sys, "executable", fake_py),
+          mock.patch.dict(sys.modules, {"__main__": fake_main}),
+          mock.patch.object(sys, "argv", ["lightflow/__main__.py", "start"]),
+          mock.patch.dict(os.environ, {}, clear=False),
+      ):
+        if py_path is None:
+          os.environ.pop("PYTHONPATH", None)
+        else:
+          os.environ["PYTHONPATH"] = py_path
+        self.assertEqual(eng.resume_exec_argv(), (fake_py, runner_py))
+
+    # 2. Direct script invocation (including spoofed directory rejection).
+    plain_main = types.SimpleNamespace(__spec__=None)
+    for argv0, expected in (
+        (runner_py, (fake_py, runner_py)),
+        ("/tmp/lightflow/__main__.py", (fake_py, runner_py)),
+        ("/tmp/evil_lightflow/runner.py", ()),
+    ):
+      with (
+          mock.patch.object(sys, "executable", fake_py),
+          mock.patch.dict(sys.modules, {"__main__": plain_main}),
+          mock.patch.object(sys, "argv", [argv0, "start"]),
+      ):
+        self.assertEqual(eng.resume_exec_argv(), expected)
+
+    # 3. Installed console script (direct / PATH) and test-runner exclusions.
+    for bin_name in ("lightflow", "lightflow.exe"):
+      fake_bin = os.path.join(self.temp_dir, bin_name)
+      with open(fake_bin, "w", encoding="utf-8") as bf:
+        bf.write("#!/bin/sh\nexit 0\n")
+      if os.name == "posix":
+        os.chmod(fake_bin, 0o755)
+      with (
+          mock.patch.dict(sys.modules, {"__main__": plain_main}),
+          mock.patch.object(sys, "argv", [fake_bin, "start"]),
+      ):
+        self.assertEqual(eng.resume_exec_argv(), (os.path.abspath(fake_bin),))
+    with (
+        mock.patch.dict(sys.modules, {"__main__": plain_main}),
+        mock.patch.object(sys, "argv", ["lightflow", "start"]),
+        mock.patch.object(
+            shutil,
+            "which",
+            return_value=os.path.join(self.temp_dir, "lightflow"),
+        ),
+    ):
+      self.assertEqual(
+          eng.resume_exec_argv(), (os.path.join(self.temp_dir, "lightflow"),)
+      )
+    for spec_name in ("unittest.__main__", "pytest.__main__"):
+      t_main = types.SimpleNamespace(
+          __spec__=types.SimpleNamespace(name=spec_name)
+      )
+      with mock.patch.dict(sys.modules, {"__main__": t_main}):
+        self.assertEqual(eng.resume_exec_argv(), ())
+    with mock.patch.object(sys, "argv", [None]):
+      self.assertEqual(eng.resume_exec_argv(), ())
+    if os.name == "posix":
+      nonexec_py = os.path.join(self.temp_dir, "python3_nonexec")
+      with open(nonexec_py, "w", encoding="utf-8") as pf:
+        pf.write("#!/bin/sh\nexit 0\n")
+      os.chmod(nonexec_py, 0o644)
+      with (
+          mock.patch.object(sys, "executable", nonexec_py),
+          mock.patch.dict(sys.modules, {"__main__": fake_main}),
+          mock.patch.object(sys, "argv", ["lightflow/__main__.py", "start"]),
+      ):
+        self.assertEqual(eng.resume_exec_argv(), ())
+
+    # 4. continue_exec_argv bounds, empty/NUL rejection, and relative state_dir.
+    with mock.patch.object(
+        eng, "resume_exec_argv", return_value=("/usr/bin/lf",)
+    ):
+      for lf_path, sd_val, inc_lf, kw in (
+          ("/tmp/ok.yaml", None, False, {"max_concurrency": 0}),
+          (
+              "/tmp/ok.yaml",
+              None,
+              False,
+              {"max_concurrency": engine.MAX_CONCURRENCY_LIMIT + 1},
+          ),
+          ("/tmp/ok.yaml", None, False, {"max_poll_wait_seconds": -1}),
+          ("", None, True, {}),
+          ("/tmp/bad\x00.yaml", None, True, {}),
+          ("/tmp/ok.yaml", "/tmp/bad\x00sd", False, {}),
+      ):
+        eng.lightflow_path = lf_path
+        eng.cli_state_dir = sd_val
+        self.assertEqual(
+            lib.state_lib.continue_exec_argv(
+                eng, "r1", include_lightflow=inc_lf, **kw
+            ),
+            [],
+        )
+      eng.cli_state_dir = "rel_oss_sd"
+      self.assertIn(
+          f"--state_dir={os.path.abspath('rel_oss_sd')}",
+          lib.state_lib.continue_exec_argv(eng, "r1", include_lightflow=False),
+      )
+
+  def test_stop_before_python_oss_cli_lifecycle_and_exports(self) -> None:
+    sd_root = os.path.join(self.temp_dir, "oss_sbp_state")
+    disp_root = os.path.join(self.temp_dir, "oss_sbp_disp")
+    calls = {"py": 0, "rb": 0}
+
+    def _act_py(p):
+      calls["py"] += 1
+      return {"ran": True, "v": p["outputs"]["sub1"]["v"]}, "py ok"
+
+    def _act_rb(unused_p):
+      calls["rb"] += 1
+      return {"rolled": True}, "rolled"
+
+    self._patch_actions(act_py=_act_py, act_rb=_act_rb)
+
+    # Top-level lightflow package re-exports exit 7 and deferred-rollback types.
+    self.assertEqual(lightflow_pkg.EXIT_STOPPED_BEFORE_PYTHON, 7)
+    self.assertIs(
+        lightflow_pkg.LightflowStoppedBeforePythonError,
+        lib.LightflowStoppedBeforePythonError,
+    )
+    self.assertIs(
+        lightflow_pkg.RollbackDeferredError, engine.RollbackDeferredError
+    )
+    for sym in (
+        "EXIT_STOPPED_BEFORE_PYTHON",
+        "LightflowStoppedBeforePythonError",
+        "RollbackDeferredError",
+    ):
+      self.assertIn(sym, lightflow_pkg.__all__)
+
+    with mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": disp_root}):
+      # 1. Sequential: exit 7 skips run_if=false, stops before py_real, host
+      #    resume runs py_real and dispatches sub2.
+      m_seq = self._write_yaml_dag(
+          "sbp_oss/seq.yaml",
+          "sbp_oss_seq",
+          ("act_py",),
+          """  - name: sub1
+    subagent_action:
+      prompt: "'Step 1'"
+  - name: py_skip
+    run_after: [sub1]
+    run_if: "payload.outputs.sub1.v == 999"
+    python_action:
+      action_id: act_py
+  - name: py_real
+    run_after: [py_skip]
+    trigger_rule: NONE_FAILED
+    python_action:
+      action_id: act_py
+  - name: sub2
+    run_after: [py_real]
+    subagent_action:
+      prompt: "'Step 2'" """,
+      )
+      d1 = self._run_cli_json(
+          [
+              "start",
+              f"--lightflow={m_seq}",
+              "--log_id=oss_sbp_1",
+              f"--state_dir={sd_root}",
+          ],
+          lib.EXIT_DISPATCHED,
+      )["dispatched"]
+      with open(d1["manifest_path"], "rb") as mf:
+        expected_sha = hashlib.sha256(mf.read()).hexdigest()
+      self.assertEqual(d1["manifest_sha256"], expected_sha)
+
+      self._write_receipt(d1, "sub1", output={"v": 42})
+      d2 = self._run_cli_json(
+          [
+              "resume",
+              "--log_id=oss_sbp_1",
+              f"--state_dir={sd_root}",
+              "--stop_before_python",
+          ],
+          lib.EXIT_STOPPED_BEFORE_PYTHON,
+      )
+      self.assertEqual(d2["state"], "STOPPED_BEFORE_PYTHON")
+      self.assertEqual(d2["exit_code"], 7)
+      self.assertIsNone(d2["error"])
+      self.assertEqual(d2["next_python_stages"], ["py_real"])
+      self.assertEqual(d2["stages"]["py_skip"], "SKIPPED")
+      self.assertEqual(d2["stages"]["py_real"], "NOT_STARTED")
+      self.assertEqual(calls["py"], 0)
+
+      d3 = self._run_cli_json(
+          ["resume", "--log_id=oss_sbp_1", f"--state_dir={sd_root}"],
+          lib.EXIT_DISPATCHED,
+      )
+      self.assertEqual(calls["py"], 1)
+      self.assertEqual(d3["dispatched"]["stages"], ["sub2"])
+
+      # 2. Rollback deferral via --stop-before-python hyphenated flag.
+      m_rb = self._write_yaml_dag(
+          "sbp_oss/rb.yaml",
+          "sbp_oss_rb",
+          ("act_rb",),
+          """  - name: sub_rb
+    subagent_action:
+      prompt: "'Work'"
+    rollback_action:
+      action_id: act_rb """,
+      )
+      rb_disp = self._run_cli_json(
+          [
+              "start",
+              f"--lightflow={m_rb}",
+              "--log_id=oss_sbp_rb",
+              f"--state_dir={sd_root}",
+          ],
+          6,
+      )["dispatched"]
+      self._write_receipt(
+          rb_disp, "sub_rb", status="FAILED", error="failed in sandbox"
+      )
+      rb_sbp = self._run_cli_json(
+          [
+              "resume",
+              "--log_id=oss_sbp_rb",
+              f"--state_dir={sd_root}",
+              "--stop-before-python",
+          ],
+          7,
+      )
+      self.assertEqual(rb_sbp["next_python_stages"], ["sub_rb"])
+      self.assertEqual(calls["rb"], 0)
+      self._run_cli_json(
+          ["resume", "--log_id=oss_sbp_rb", f"--state_dir={sd_root}"], 1
+      )
+      self.assertEqual(calls["rb"], 1)
+
+      # 3. Deferred Python alongside PAUSED gate advances on host resume.
+      m_par = self._write_yaml_dag(
+          "sbp_oss/par.yaml",
+          "sbp_oss_par",
+          ("act_py",),
+          """  - name: sub1
+    subagent_action:
+      prompt: "'Seed'"
+  - name: py_b
+    run_after: [sub1]
+    python_action:
+      action_id: act_py
+  - name: gate_b
+    run_after: [sub1]
+    operator_action:
+      instructions: "'Approve?'" """,
+          max_concurrency=2,
+      )
+      p0_disp = self._run_cli_json(
+          [
+              "start",
+              f"--lightflow={m_par}",
+              "--log_id=oss_sbp_par",
+              f"--state_dir={sd_root}",
+          ],
+          6,
+      )["dispatched"]
+      self._write_receipt(p0_disp, "sub1", output={"v": 3})
+      py_before = calls["py"]
+      self._run_cli_json(
+          [
+              "resume",
+              "--log_id=oss_sbp_par",
+              f"--state_dir={sd_root}",
+              "--stop_before_python",
+          ],
+          7,
+      )
+      self.assertEqual(calls["py"], py_before)
+      self._run_cli_json(
+          ["resume", "--log_id=oss_sbp_par", f"--state_dir={sd_root}"], 2
+      )
+      self.assertEqual(calls["py"], py_before + 1)
+
+      # 4. In-process subagent_executor defers rollback with zero stamps.
+      wf_inproc = schema.Lightflow.from_dict({
+          "name": "oss_inproc_sbp",
+          "actions": [{"id": "rb", "python_import": "act_rb"}],
+          "stages": [{
+              "name": "s_rb",
+              "subagent_action": {"prompt": "'Go'"},
+              "rollback_action": {"action_id": "rb"},
+          }],
+      })
+      rb_before = calls["rb"]
+      eng_ip = engine.LightflowEngine(
+          wf_inproc,
+          subagent_executor=lambda _r: (_ for _ in ()).throw(
+              RuntimeError("boom")
+          ),
+      )
+      pp_ip = schema.Passport()
+      with contextlib.redirect_stdout(io.StringIO()):
+        eng_ip.execute(pp_ip, stop_before_python=True)
+      self.assertEqual(calls["rb"], rb_before)
+      self.assertEqual(eng_ip.stopped_before_python_stages, ("s_rb",))
+      self.assertEqual(pp_ip.stamps, [])
+
+  def test_stop_before_python_oss_mixed_failures_and_orphan_cleanup(
+      self,
+  ) -> None:
+    sd_root = os.path.join(self.temp_dir, "oss_sbp_mix_state")
+    disp_root = os.path.join(self.temp_dir, "oss_sbp_mix_disp")
+    calls = {"rb": 0}
+
+    def _act_rb(unused_p):
+      calls["rb"] += 1
+      return {"rolled": True}, "rolled"
+
+    self._patch_actions(act_rb=_act_rb)
+
+    with mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": disp_root}):
+      # 1. Prior FAILED subagent + DISPATCHED rollback sibling exits 7 across
+      #    bare resume, --redispatch, and --stage.
+      m_prior = self._write_yaml_dag(
+          "sbp_oss/prior_failed_rb.yaml",
+          "sbp_oss_prior_failed_rb",
+          ("act_rb",),
+          """  - name: sub_a
+    subagent_action:
+      prompt: "'A'"
+  - name: sub_b
+    subagent_action:
+      prompt: "'B'"
+    rollback_action:
+      action_id: act_rb """,
+          max_concurrency=2,
+      )
+      d_prior = self._run_cli_json(
+          [
+              "start",
+              f"--lightflow={m_prior}",
+              "--log_id=oss_prior_failed_rb",
+              f"--state_dir={sd_root}",
+          ],
+          6,
+      )["dispatched"]
+      self._run_cli_json(
+          [
+              "resume",
+              "--log_id=oss_prior_failed_rb",
+              f"--state_dir={sd_root}",
+              "--stage=sub_a",
+              "--status=FAILED",
+              "--error=a_broke",
+          ],
+          1,
+      )
+      self._write_receipt(d_prior, "sub_b", status="FAILED", error="b_broke")
+      for extra in ([], ["--stage=sub_a", "--redispatch"], ["--stage=sub_b"]):
+        chk = self._run_cli_json(
+            [
+                "resume",
+                "--log_id=oss_prior_failed_rb",
+                f"--state_dir={sd_root}",
+                "--stop_before_python",
+                *extra,
+            ],
+            7,
+        )
+        self.assertEqual(chk["next_python_stages"], ["sub_b"])
+        self.assertEqual(calls["rb"], 0)
+
+      # 2. Missing protected baseline alongside completed sibling commits no
+      #    orphan stamp or pre-rollback snapshot for downstream sub_next.
+      guarded = os.path.join(self.temp_dir, "oss_guarded_orphan.txt")
+      with open(guarded, "w", encoding="utf-8") as gf:
+        gf.write("before_rollback")
+      m_orphan = self._write_yaml_dag(
+          "sbp_oss/missing_baseline_orphan.yaml",
+          "oss_missing_baseline_orphan",
+          ("act_rb",),
+          f"""  - name: sub_rb
+    subagent_action:
+      prompt: "'RB'"
+    protected_paths:
+      - {json.dumps(guarded)}
+    rollback_action:
+      action_id: act_rb
+  - name: sub_done
+    subagent_action:
+      prompt: "'Done'"
+  - name: sub_next
+    run_after: [sub_done]
+    subagent_action:
+      prompt: "'Next'"
+    protected_paths:
+      - {json.dumps(guarded)}""",
+          max_concurrency=2,
+      )
+      d_orphan = self._run_cli_json(
+          [
+              "start",
+              f"--lightflow={m_orphan}",
+              "--log_id=oss_missing_baseline_orphan",
+              f"--state_dir={sd_root}",
+          ],
+          6,
+      )["dispatched"]
+      pm_orphan = lib.PassportManager(
+          "oss_missing_baseline_orphan", state_root=sd_root
+      )
+      pp_orphan = pm_orphan.load_passport()
+      assert pp_orphan is not None
+      del pp_orphan.protected_path_snapshots["sub_rb"]
+      pm_orphan.save_passport(pp_orphan)
+      self._write_receipt(d_orphan, "sub_done", output={"ok": True})
+      orphan_res = self._run_cli_json(
+          [
+              "resume",
+              "--log_id=oss_missing_baseline_orphan",
+              f"--state_dir={sd_root}",
+              "--stop_before_python",
+          ],
+          7,
+      )
+      self.assertIn("sub_rb", orphan_res["next_python_stages"])
+      pp_orphan_after = pm_orphan.load_passport()
+      assert pp_orphan_after is not None
+      latest_orphan = engine.latest_stamps_by_stage(pp_orphan_after.stamps)
+      self.assertNotIn("sub_next", latest_orphan)
+      self.assertNotIn("sub_next", pp_orphan_after.protected_path_snapshots)
+
+      # 3. execute_stage() honors & preserves runner.stop_before_python,
+      #    discards stray PENDING on direct RollbackDeferredError, and avoids
+      #    false SubagentDispatchSuspended on sibling rollback deferral.
+      wf_es = schema.Lightflow.from_dict({
+          "name": "oss_es_sbp",
+          "actions": [{"id": "rb", "python_import": "act_rb"}],
+          "stages": [{"name": "py_s", "python_action": {"action_id": "rb"}}],
+      })
+      eng_es = engine.LightflowEngine(wf_es)
+      eng_es.stop_before_python = True
+      pp_es = schema.Passport()
+      with contextlib.redirect_stdout(io.StringIO()):
+        eng_es.execute_stage("py_s", pp_es)
+      self.assertTrue(eng_es.stop_before_python)
+      self.assertEqual(eng_es.stopped_before_python_stages, ("py_s",))
+      self.assertEqual(calls["rb"], 0)
+
+      wf_es_ip = schema.Lightflow.from_dict({
+          "name": "oss_es_inproc_rb",
+          "actions": [{"id": "rb", "python_import": "act_rb"}],
+          "stages": [{
+              "name": "s_rb",
+              "subagent_action": {"prompt": "'Go'"},
+              "rollback_action": {"action_id": "rb"},
+          }],
+      })
+      eng_es_ip = engine.LightflowEngine(
+          wf_es_ip,
+          subagent_executor=lambda _r: (_ for _ in ()).throw(
+              RuntimeError("boom")
+          ),
+      )
+      pp_es_ip = schema.Passport()
+      with contextlib.redirect_stdout(io.StringIO()):
+        eng_es_ip.execute_stage("s_rb", pp_es_ip, stop_before_python=True)
+      self.assertEqual(pp_es_ip.stamps, [])
+      self.assertEqual(eng_es_ip.deferred_rollback_stages, ("s_rb",))
+      self.assertEqual(calls["rb"], 0)
+
+      wf_es_sib = schema.Lightflow.from_dict({
+          "name": "oss_es_sib_rb",
+          "max_concurrency": 2,
+          "strict_expressions": True,
+          "actions": [{"id": "rb", "python_import": "act_rb"}],
+          "stages": [
+              {
+                  "name": "sub_rb",
+                  "subagent_action": {"prompt": "'RB'"},
+                  "protected_paths": [guarded],
+                  "rollback_action": {"action_id": "rb"},
+              },
+              {"name": "sub_new", "subagent_action": {"prompt": "'New'"}},
+          ],
+      })
+      eng_es_sib = engine.LightflowEngine(wf_es_sib)
+      eng_es_sib.compile()
+      pp_es_sib = schema.Passport()
+      st_disp = engine.add_stamp(
+          pp_es_sib,
+          "sub_rb",
+          schema.StampStatus.PENDING,
+          "dispatched",
+          reason=schema.StampReason.SUBAGENT_DISPATCH,
+      )
+      st_disp.dispatch_id = "d0001_aabbccddeeff"
+      with contextlib.redirect_stdout(io.StringIO()):
+        eng_es_sib.execute_stage("sub_new", pp_es_sib, stop_before_python=True)
+      self.assertEqual(eng_es_sib.deferred_rollback_stages, ("sub_rb",))
+      self.assertNotIn(
+          "sub_new", engine.latest_stamps_by_stage(pp_es_sib.stamps)
+      )
+      self.assertEqual(calls["rb"], 0)
+
+      # 4. Explicit --stage=<failed_py> --stop_before_python alongside an
+      #    unrelated FAILED stage does not re-arm the Python stage on disk.
+      def _act_fail(unused_p):
+        raise RuntimeError("py fail")
+
+      self._patch_actions(act_rb=_act_rb, act_fail=_act_fail)
+      m_py_other = self._write_yaml_dag(
+          "sbp_oss/py_and_other.yaml",
+          "oss_py_and_other",
+          ("act_fail",),
+          """  - name: py_bad
+    python_action:
+      action_id: act_fail
+  - name: other_bad
+    subagent_action:
+      prompt: "'Other'"
+      max_repairs: 1 """,
+          max_concurrency=2,
+      )
+      self._run_cli_json(
+          [
+              "start",
+              f"--lightflow={m_py_other}",
+              "--log_id=oss_py_other",
+              f"--state_dir={sd_root}",
+          ],
+          1,
+      )
+      pm_po = lib.PassportManager("oss_py_other", state_root=sd_root)
+      # DISPATCHED and queued REPAIR siblings must not exit 7 prematurely.
+      self._run_cli_json(
+          [
+              "resume",
+              "--log_id=oss_py_other",
+              f"--state_dir={sd_root}",
+              "--stage=py_bad",
+              "--stop_before_python",
+          ],
+          1,
+      )
+      pp_po_rep = pm_po.load_passport()
+      assert pp_po_rep is not None
+      rep_st = engine.add_stamp(
+          pp_po_rep,
+          "other_bad",
+          schema.StampStatus.PENDING,
+          "Repair 1/1 queued",
+          reason=schema.StampReason.SUBAGENT_REPAIR,
+      )
+      rep_st.instructions = "Schema failed"
+      pm_po.save_passport(pp_po_rep)
+      self._run_cli_json(
+          [
+              "resume",
+              "--log_id=oss_py_other",
+              f"--state_dir={sd_root}",
+              "--stage=py_bad",
+              "--stop_before_python",
+          ],
+          1,
+      )
+      pp_po_disp = pm_po.load_passport()
+      assert pp_po_disp is not None
+      self.assertTrue(
+          engine.is_subagent_dispatch_stamp(
+              engine.latest_stamps_by_stage(pp_po_disp.stamps)["other_bad"]
+          )
+      )
+      self._run_cli_json(
+          [
+              "resume",
+              "--log_id=oss_py_other",
+              f"--state_dir={sd_root}",
+              "--stage=other_bad",
+              "--status=FAILED",
+              "--error=other",
+          ],
+          1,
+      )
+      pp_po_before = pm_po.load_passport()
+      assert pp_po_before is not None
+      stamps_before_po = len(pp_po_before.stamps)
+      self._run_cli_json(
+          [
+              "resume",
+              "--log_id=oss_py_other",
+              f"--state_dir={sd_root}",
+              "--stage=py_bad",
+              "--stop_before_python",
+          ],
+          1,
+      )
+      pp_po_after = pm_po.load_passport()
+      assert pp_po_after is not None
+      self.assertEqual(len(pp_po_after.stamps), stamps_before_po)
+      self.assertEqual(
+          engine.latest_stamps_by_stage(pp_po_after.stamps)["py_bad"].status,
+          schema.StampStatus.FAILED,
+      )
+
+  def test_auto_chain_e2e_oss_multi_hop_repairs_loops_and_subprocess(
+      self,
+  ) -> None:
+    sd_root = os.path.join(self.temp_dir, "oss_chain_sd")
+    disp_root = os.path.join(self.temp_dir, "oss_chain_disp")
+    os.makedirs(sd_root, mode=0o700)
+    os.makedirs(disp_root, mode=0o700)
+    fake_bin = os.path.join(self.temp_dir, "fake_oss_lf")
+    with open(fake_bin, "w", encoding="utf-8") as bf:
+      bf.write("#!/bin/sh\nexit 0\n")
+    if os.name == "posix":
+      os.chmod(fake_bin, 0o755)
+
+    calls = {"py": 0}
+
+    def _act_py(p: dict[str, Any]):
+      calls["py"] += 1
+      return {"doubled": p["outputs"]["sub1"]["v"] * 2}, "py ok"
+
+    self._patch_actions(act_py=_act_py)
+
+    class _FakeHandle:
+      """Minimal awaitable agent handle for runner template tests."""
+
+      def __init__(self, res: Any, cid: str):
+        self._res = res
+        self.conversation_id = cid
+
+      def __await__(self):
+        async def _go():
+          if isinstance(self._res, BaseException):
+            raise self._res
+          return self._res
+
+        return _go().__await__()
+
+    def _run_generated_in_process(
+        script_path: str,
+        agent_fn: Any,
+        *,
+        offline: bool = True,
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[list[str], list[list[str]]]:
+      with open(script_path, "r", encoding="utf-8") as sf:
+        gen_src = sf.read()
+      logs: list[str] = []
+      spawned_cmds: list[list[str]] = []
+
+      class _FakeAsyncProc:
+        """Minimal async subprocess stub for in-process chaining tests."""
+
+        def __init__(self, rc: int, out_bytes: bytes, err_bytes: bytes):
+          self.returncode = rc
+          self._out = out_bytes
+          self._err = err_bytes
+
+        async def communicate(self):
+          return self._out, self._err
+
+        def kill(self):
+          pass
+
+        async def wait(self):
+          return self.returncode
+
+      async def _fake_create_subprocess_exec(*cmd, **kwargs):
+        spawned_cmds.append(list(cmd))
+        child_env = dict(kwargs.get("env") or {})
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, child_env, clear=True),
+            mock.patch.object(
+                engine.LightflowEngine,
+                "resume_exec_argv",
+                return_value=(fake_bin,),
+            ),
+            contextlib.redirect_stdout(out_buf),
+            contextlib.redirect_stderr(err_buf),
+        ):
+          try:
+            runner_mod.run_cli(list(cmd[1:]))
+            rc = 0
+          except SystemExit as se:
+            rc = int(se.code) if isinstance(se.code, int) else 1
+        return _FakeAsyncProc(
+            rc,
+            out_buf.getvalue().encode("utf-8"),
+            err_buf.getvalue().encode("utf-8"),
+        )
+
+      indented = "\n".join(f"  {line}" for line in gen_src.splitlines())
+      wrapped = f"async def _entry():\n{indented}\n"
+      ns: dict[str, Any] = {
+          "log": logs.append,
+          "phase": lambda _n: contextlib.nullcontext(),
+          "agent": lambda **kw: _FakeHandle(agent_fn(kw), "cid-oss"),
+          "CONVERSATION_ID": "conv-oss-99",
+          "with_budget": lambda aw, max_seconds=None, max_tokens=None: aw,
+          "BudgetExceeded": TimeoutError,
+      }
+      env_patch = {"LIGHTFLOW_DISPATCH_DIR": disp_root, **(extra_env or {})}
+      with (
+          mock.patch.dict(os.environ, env_patch, clear=False),
+          mock.patch.object(
+              asyncio,
+              "create_subprocess_exec",
+              side_effect=_fake_create_subprocess_exec,
+          ),
+      ):
+        if "LIGHTFLOW_CHAIN_PYTHON" not in env_patch:
+          os.environ.pop("LIGHTFLOW_CHAIN_PYTHON", None)
+        if "LIGHTFLOW_NO_CHAIN" not in env_patch:
+          os.environ.pop("LIGHTFLOW_NO_CHAIN", None)
+        orig_exists = os.path.exists
+        with mock.patch.object(
+            os.path,
+            "exists",
+            side_effect=lambda path: offline
+            if path == "/.sandbox"
+            else orig_exists(path),
+        ):
+          exec(compile(wrapped, script_path, "exec"), ns)  # pylint: disable=exec-used
+          asyncio.run(ns["_entry"]())
+      return logs, spawned_cmds
+
+    m_chain = self._write(
+        "oss_chain/two_hop.yaml",
+        """
+name: oss_two_hop_chain
+stages:
+  - name: sub1
+    subagent_action:
+      prompt_template: "Step 1"
+      json_schema:
+        type: object
+        required: [note]
+        properties:
+          note:
+            type: string
+  - name: sub2
+    run_after: [sub1]
+    subagent_action:
+      prompt_template: "Step 2 ${payload.outputs.sub1.note}"
+      json_schema:
+        type: object
+        required: [done]
+        properties:
+          done:
+            type: boolean
+""",
+    )
+    m_py = self._write_yaml_dag(
+        "oss_chain/py_mid.yaml",
+        "oss_chain_py_mid",
+        ("act_py",),
+        """  - name: sub1
+    subagent_action:
+      prompt_template: "S1"
+  - name: py1
+    run_after: [sub1]
+    python_action:
+      action_id: act_py
+  - name: sub2
+    run_after: [py1]
+    subagent_action:
+      prompt_template: "S2 ${payload.outputs.py1.doubled}" """,
+    )
+
+    def _start_script(manifest: str, log_id: str) -> str:
+      return self._run_cli_json(
+          [
+              "start",
+              f"--lightflow={manifest}",
+              f"--log_id={log_id}",
+              f"--state_dir={sd_root}",
+          ],
+          6,
+      )["dispatched"]["runner_script_path"]
+
+    with (
+        mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": disp_root}),
+        mock.patch.object(
+            engine.LightflowEngine,
+            "resume_exec_argv",
+            return_value=(fake_bin,),
+        ),
+    ):
+      logs1, cmds1 = _run_generated_in_process(
+          _start_script(m_chain, "oss_ch_2hop"),
+          lambda kw: {"note": "hello"}
+          if kw["role"] == "sub1"
+          else {"done": True},
+      )
+      self.assertIn(
+          "Lightflow completed successfully after 2 dispatch batch(es)!",
+          "\n".join(logs1),
+      )
+      self.assertEqual(len(cmds1), 2)
+
+      # Offline stop at exit 7 before py1 vs LIGHTFLOW_CHAIN_PYTHON=1.
+      logs_off, _ = _run_generated_in_process(
+          _start_script(m_py, "oss_ch_py_off"),
+          lambda _kw: {"v": 9},
+          offline=True,
+      )
+      self.assertEqual(calls["py"], 0)
+      self.assertIn(
+          "before Python/polling/rollback stage(s): py1", "\n".join(logs_off)
+      )
+
+      logs_on, _ = _run_generated_in_process(
+          _start_script(m_py, "oss_ch_py_on"),
+          lambda kw: {"v": 9} if kw["role"] == "sub1" else {"ok": True},
+          offline=True,
+          extra_env={"LIGHTFLOW_CHAIN_PYTHON": "1"},
+      )
+      self.assertEqual(calls["py"], 1)
+      self.assertIn(
+          "completed successfully after 2 dispatch batch(es)",
+          "\n".join(logs_on),
+      )
+
+      # OSS max_repairs + repeat_until auto-chaining in one run_workflow call.
+      m_rep_lp = self._write(
+          "oss_chain/rep_loop.yaml",
+          """
+name: oss_chain_rep_loop
+stages:
+  - name: lp
+    repeat_until:
+      max_iterations: 2
+      until: "payload.outputs.rev.done == true"
+      stages:
+        - name: rev
+          subagent_action:
+            role_template: "Pass ${loop.index}"
+            prompt_template: "Pass ${loop.index}"
+            max_repairs: 1
+            json_schema:
+              type: object
+              required: [done]
+              properties:
+                done:
+                  type: boolean
+""",
+      )
+      rl_step = {"n": 0}
+
+      def _rl_agent(unused_kw):
+        rl_step["n"] += 1
+        return {"bad": 1} if rl_step["n"] == 1 else {"done": rl_step["n"] >= 3}
+
+      logs_rl, _ = _run_generated_in_process(
+          _start_script(m_rep_lp, "oss_ch_rl"), _rl_agent
+      )
+      self.assertEqual(rl_step["n"], 3)
+      self.assertIn(
+          "completed successfully after 3 dispatch batch(es)",
+          "\n".join(logs_rl),
+      )
+
+    # Default-path TMPDIR drift + stray LIGHTFLOW_DISPATCH_DIR isolation test.
+    host_tmp = os.path.join(self.temp_dir, "host_tmp")
+    sandbox_tmp = os.path.join(self.temp_dir, "sandbox_tmp")
+    stray_disp = os.path.join(self.temp_dir, "stray_disp")
+    for d in (host_tmp, sandbox_tmp, stray_disp):
+      os.makedirs(d, mode=0o700)
+    with (
+        mock.patch.dict(os.environ, {}, clear=False),
+        mock.patch.object(tempfile, "gettempdir", return_value=host_tmp),
+        mock.patch.object(
+            engine.LightflowEngine,
+            "resume_exec_argv",
+            return_value=(fake_bin,),
+        ),
+    ):
+      os.environ.pop("LIGHTFLOW_DISPATCH_DIR", None)
+      def_script = _start_script(m_chain, "oss_ch_tmpdir_drift")
+    with mock.patch.object(tempfile, "gettempdir", return_value=sandbox_tmp):
+      logs_drift, _ = _run_generated_in_process(
+          def_script,
+          lambda kw: {"note": "drifted"}
+          if kw["role"] == "sub1"
+          else {"done": True},
+          extra_env={"LIGHTFLOW_DISPATCH_DIR": stray_disp},
+      )
+    self.assertIn(
+        "Lightflow completed successfully after 2 dispatch batch(es)!",
+        "\n".join(logs_drift),
+    )
+
+    # Real OS subprocess test (Linux, macOS, Windows standalone Python).
+    runner_py = os.path.abspath(
+        os.path.join(os.path.dirname(engine.__file__), "runner.py")
+    )
+    if (
+        sys.executable
+        and os.path.isfile(sys.executable)
+        and os.path.isfile(runner_py)
+    ):
+      with (
+          mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": disp_root}),
+          mock.patch.object(
+              engine.LightflowEngine,
+              "resume_exec_argv",
+              return_value=(sys.executable, runner_py),
+          ),
+      ):
+        os.environ.pop("LIGHTFLOW_NO_CHAIN", None)
+        os.environ.pop("LIGHTFLOW_CHAIN_PYTHON", None)
+        real_script = _start_script(m_chain, "oss_ch_real_subproc")
+        with open(real_script, "r", encoding="utf-8") as rsf:
+          real_src = rsf.read()
+        real_logs: list[str] = []
+        indented = "\n".join(f"  {line}" for line in real_src.splitlines())
+        ns_real: dict[str, Any] = {
+            "log": real_logs.append,
+            "phase": lambda _n: contextlib.nullcontext(),
+            "agent": lambda **kw: _FakeHandle(
+                {"note": "real_os"} if kw["role"] == "sub1" else {"done": True},
+                "cid-real",
+            ),
+            "CONVERSATION_ID": "conv-real-os",
+            "with_budget": lambda aw, max_seconds=None, max_tokens=None: aw,
+            "BudgetExceeded": TimeoutError,
+        }
+        exec(compile(f"async def _entry():\n{indented}\n", real_script, "exec"), ns_real)  # pylint: disable=exec-used
+        asyncio.run(ns_real["_entry"]())
+        self.assertIn(
+            "Lightflow completed successfully after 2 dispatch batch(es)!",
+            "\n".join(real_logs),
+        )
+        pp_real = lib.PassportManager(
+            "oss_ch_real_subproc", state_root=sd_root
+        ).load_passport()
+        assert pp_real is not None
+        self.assertEqual(pp_real.payload["outputs"]["sub2"], {"done": True})
 
 
 if __name__ == "__main__":

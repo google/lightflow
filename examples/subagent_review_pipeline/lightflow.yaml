@@ -3,8 +3,7 @@ description: Parallel read-only subagent reviews with ${...} templates, zero-too
 strict_expressions: true
 max_concurrency: 2
 protected_paths:
-  - lightflow.yaml
-  - actions.py
+  - rubric.md
 
 actions:
   - id: prepare_review_brief
@@ -32,10 +31,12 @@ stages:
       role_template: "Security Reviewer (${payload.outputs.prepare_brief.target_service})"
       context_files:
         - "payload.outputs.prepare_brief.diff_path"
+        - "'rubric.md'"
       prompt_template: >-
         Review the attached diff for ${payload.outputs.prepare_brief.target_service}
-        (${payload.outputs.prepare_brief.change_title}) for security issues
-        (SQL injection, race conditions, temp-file safety). Return strict JSON.
+        (${payload.outputs.prepare_brief.change_title}) against the attached rubric
+        for security issues (SQL injection, race conditions, temp-file safety).
+        Return strict JSON.
       json_schema:
         type: object
         required:
@@ -66,9 +67,11 @@ stages:
       role: Architecture Reviewer
       context_files:
         - "[payload.outputs.prepare_brief.diff_path, payload.outputs.prepare_brief.design_note_path]"
+        - "'rubric.md'"
       prompt_template: >-
-        Review the attached diff and design note for ${payload.outputs.prepare_brief.target_service}.
-        Evaluate concurrency safety, temp-file contention, and maintainability. Return strict JSON.
+        Review the attached diff and design note for ${payload.outputs.prepare_brief.target_service}
+        against the attached rubric. Evaluate concurrency safety, temp-file contention,
+        and maintainability. Return strict JSON.
       json_schema:
         type: object
         required:

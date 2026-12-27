@@ -147,6 +147,8 @@ class SubagentLifecycleMixin:
     ]
     _deferred_subagent_dispatches: dict[str, _DeferredSubagentDispatch]
     _verified_repair_baselines: set[str]
+    _deferred_rollback_stages: list[str]
+    _stop_before_python_active: bool
 
     def manifest_base_dir(self) -> str:
       ...
@@ -310,6 +312,11 @@ class SubagentLifecycleMixin:
     ) -> None:
       ...
 
+    def record_stopped_before_python_stage(
+        self, stage_name: str, *, is_rollback: bool = False
+    ) -> None:
+      ...
+
     # pylint: enable=unused-argument,missing-function-docstring
 
   def record_subagent_failure(
@@ -327,6 +334,7 @@ class SubagentLifecycleMixin:
       announce: bool = True,
       clear_pending: bool = False,
       clear_deferred: bool = False,
+      allow_failure: bool = True,
   ) -> str:
     """Clears baseline, stamps FAILED, optionally rolls back and announces.
 
@@ -343,10 +351,20 @@ class SubagentLifecycleMixin:
       announce: Whether to print/notify failure via `_announce_failure`.
       clear_pending: Whether to discard any buffered pending subagent request.
       clear_deferred: Whether to discard any deferred subagent dispatch entry.
+      allow_failure: When False, raises `RollbackDeferredError` before mutating
+        `passport` so mixed-batch failures stay atomic with deferred rollbacks.
 
     Returns:
       The redacted pre-rollback failure message stamped on the stage.
     """
+    if not allow_failure:
+      raise cel_lite.RollbackDeferredError(stage_name)
+    if (
+        run_rollback
+        and self._stop_before_python_active
+        and executor_lib.has_rollback_action(stage)
+    ):
+      raise cel_lite.RollbackDeferredError(stage_name)
     if stage_name in passport.protected_path_snapshots:
       del passport.protected_path_snapshots[stage_name]
     if clear_deferred:
@@ -626,6 +644,7 @@ class SubagentLifecycleMixin:
       elapsed_seconds: Optional[float] = None,
       actor: str = "",
       allow_repair: bool = True,
+      allow_failure: bool = True,
       audit_note: str = "",
       pending_notifications: Optional[list[tuple[str, str]]] = None,
   ) -> bool:
@@ -657,6 +676,7 @@ class SubagentLifecycleMixin:
           ),
           redaction_stage_outputs=out_tuple,
           pending_notifications=pending_notifications,
+          allow_failure=allow_failure,
       )
       return False
 
@@ -1195,25 +1215,29 @@ class SubagentLifecycleMixin:
         self._verified_repair_baselines.add(stage_name)
 
     # Pass 2: record failures and run rollbacks deterministically.
-    failed_any = bool(failures)
+    committed_any = False
     for stage_name, stage, repair_base_err in failures:
       if payload_dict is None:
         payload_dict = payload_to_dict(passport.payload)
-      self.record_subagent_failure(
-          stage_name,
-          stage,
-          passport,
-          payload_dict,
-          repair_base_err,
-          pending_notifications=fail_notifs,
-          clear_pending=True,
-          clear_deferred=True,
-      )
-    if failed_any:
+      try:
+        self.record_subagent_failure(
+            stage_name,
+            stage,
+            passport,
+            payload_dict,
+            repair_base_err,
+            pending_notifications=fail_notifs,
+            clear_pending=True,
+            clear_deferred=True,
+        )
+        committed_any = True
+      except cel_lite.RollbackDeferredError:
+        self.record_stopped_before_python_stage(stage_name, is_rollback=True)
+    if committed_any:
       if save_callback:
         save_callback(passport)
       self._flush_notifications(fail_notifs)
-    return failed_any
+    return committed_any
 
   def _prepare_external_subagent_stage(
       self,
@@ -1424,17 +1448,21 @@ class SubagentLifecycleMixin:
       except EngineError as err:
         if payload_dict is None:
           payload_dict = payload_to_dict(passport.payload)
-        self.record_subagent_failure(
-            stage_name,
-            stage,
-            passport,
-            payload_dict,
-            f"Protected path verification failed: {err}",
-            pending_notifications=fail_notifs,
-            clear_pending=True,
-        )
-        errors[stage_name] = err
-        changed = True
+        try:
+          self.record_subagent_failure(
+              stage_name,
+              stage,
+              passport,
+              payload_dict,
+              f"Protected path verification failed: {err}",
+              pending_notifications=fail_notifs,
+              clear_pending=True,
+          )
+          errors[stage_name] = err
+          changed = True
+        except cel_lite.RollbackDeferredError:
+          self._pending_subagent_requests.pop(stage_name, None)
+          self.record_stopped_before_python_stage(stage_name, is_rollback=True)
 
     # 2. Snapshot every deferred subagent stage (caching identical path sets
     # order-insensitively across the wave). Repair stages already verified
@@ -1461,26 +1489,36 @@ class SubagentLifecycleMixin:
         item = self._deferred_subagent_dispatches.pop(stage_name, None)
         if payload_dict is None:
           payload_dict = payload_to_dict(passport.payload)
-        self.record_subagent_failure(
-            stage_name,
-            stage,
-            passport,
-            payload_dict,
-            f"Protected path snapshot failed: {e}",
-            run_rollback=item is not None and item.is_repair,
-            pending_notifications=fail_notifs,
-            clear_pending=True,
-        )
-        errors[stage_name] = e
-        changed = True
+        try:
+          self.record_subagent_failure(
+              stage_name,
+              stage,
+              passport,
+              payload_dict,
+              f"Protected path snapshot failed: {e}",
+              run_rollback=item is not None and item.is_repair,
+              pending_notifications=fail_notifs,
+              clear_pending=True,
+          )
+          errors[stage_name] = e
+          changed = True
+        except cel_lite.RollbackDeferredError:
+          self._pending_subagent_requests.pop(stage_name, None)
+          self.record_stopped_before_python_stage(stage_name, is_rollback=True)
         continue
       snap_cache[cache_key] = snap
       stage_snaps[stage_name] = snap
 
-    # 3. If anything failed this wave, persist only the failures so wave-2
-    # ALL_DONE cleanup and ALL_SUCCESS blocking finish before surviving
-    # deferred subagents lock in their baselines.
-    if errors:
+    # 3. If anything failed or deferred a rollback (in this wave, pre-wave,
+    # or pre-loop), do not commit surviving deferred subagents (a deferred
+    # rollback must finish on the host before sibling subagents lock in
+    # baselines or dispatch IDs).
+    has_deferred_rb = bool(self._deferred_rollback_stages)
+    if errors or has_deferred_rb:
+      if has_deferred_rb:
+        for deferred_name in self._deferred_subagent_dispatches:
+          self._pending_subagent_requests.pop(deferred_name, None)
+        self._deferred_subagent_dispatches.clear()
       if changed and save_callback:
         save_callback(passport)
       self._flush_notifications(fail_notifs)

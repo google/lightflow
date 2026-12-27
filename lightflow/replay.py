@@ -363,7 +363,7 @@ class ReplayMixin(state_lib.CLIRunnerHost):
       state_dir: Optional[str] = None,
       workflow: Optional[str] = None,
   ) -> None:
-    """Replays one stage against saved Passport outputs without mutating state.
+    """Replays one stage against saved Passport outputs without modifying passport.json.
 
     Probes the run's lock via a read-only snapshot (never acquires an exclusive
     lock, writes `passport.json`, or creates dispatch files; exits 4 if another
@@ -371,8 +371,9 @@ class ReplayMixin(state_lib.CLIRunnerHost):
     the stage's own prior or downstream outputs, applies optional `--payload` /
     `--payload_file` overrides (deep-merging `outputs.<ancestor>`, plus pre-tick
     `outputs.<self>` on `polling_policy`), and either executes a `python_action`
-    or single `polling_policy` probe tick or renders a `subagent_action` /
-    `operator_action` preview.
+    (note: `python_action` still runs any external side effects in your action
+    code) or single `polling_policy` probe tick, or renders a `subagent_action`
+    / `operator_action` preview.
 
     Args:
       lightflow: Path to the manifest; inferred from the Passport if omitted.

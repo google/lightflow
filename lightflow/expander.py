@@ -2233,6 +2233,7 @@ def check_shrunk_loop_orphans(
     passport: Optional[schema.Passport],
     *,
     loop_name: Optional[str] = None,
+    disallowed_completed_loops: Collection[str] = (),
 ) -> None:
   """Raises `EngineError` if `passport` has stamps beyond `max_iterations`."""
   if (
@@ -2242,12 +2243,21 @@ def check_shrunk_loop_orphans(
   ):
     return
   sep = _LOOP_STAGE_SEPARATOR
+  latest_by_stage = payload_lib.latest_stamps_by_stage(passport.stamps)
+  completed = schema.StampStatus.COMPLETED
+  skipped = schema.StampStatus.SKIPPED
   if loop_name is not None:
     spec_only = loop_metadata.get_collector(loop_name)
     targets = [(loop_name, spec_only)] if spec_only is not None else []
   else:
     targets = list(loop_metadata.collectors.items())
   for cur_loop_name, spec in targets:
+    col_st = latest_by_stage.get(cur_loop_name)
+    col_done = (
+        cur_loop_name not in disallowed_completed_loops
+        and col_st is not None
+        and col_st.status in (completed, skipped)
+    )
     prefix = f"{cur_loop_name}{sep}"
     body_set = frozenset(spec.body_stage_names)
     orphan_iters: set[int] = set()
@@ -2270,6 +2280,8 @@ def check_shrunk_loop_orphans(
       ):
         iter_num = int(parts[0])
         if iter_num > spec.max_iterations:
+          if col_done and stamp.status == skipped:
+            continue
           orphan_iters.add(iter_num)
           orphan_stages.add(s_name)
         elif parts[1] not in body_set:

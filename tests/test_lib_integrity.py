@@ -698,6 +698,305 @@ stages:
         "OLD-OSS-TOK", p_dict["outputs"]["gate"].get("comment", "")
     )
 
+  def test_pep420_namespace_resolution_parallel_and_symlink_containment(
+      self,
+  ) -> None:
+    copy_a = os.path.join(self.temp_dir, "ns_copy_a")
+    copy_b = os.path.join(self.temp_dir, "ns_copy_b")
+    for root, tag in ((copy_a, "from_a"), (copy_b, "from_b")):
+      sub_dir = os.path.join(root, "lf_ns_dogfood", "sub")
+      os.makedirs(sub_dir, exist_ok=True)
+      with open(
+          os.path.join(sub_dir, "actions.py"), "w", encoding="utf-8"
+      ) as f:
+        f.write(f"def run(payload):\n  return {{'origin': '{tag}'}}, '{tag}'\n")
+    manifest_b = os.path.join(copy_b, "lf_ns_dogfood", "sub", "lightflow.yaml")
+    with open(manifest_b, "w", encoding="utf-8") as f:
+      f.write("""
+name: pep420_ns_align
+actions:
+  run_act: lf_ns_dogfood.sub.actions.run
+stages:
+  - name: step
+    python_action:
+      action_id: run_act
+""")
+    orig_path = list(sys.path)
+    try:
+      sys.path.insert(0, copy_a)
+      __import__("lf_ns_dogfood.sub.actions")
+      cli = lib.LightflowRunnerCLI()
+      with contextlib.redirect_stdout(io.StringIO()):
+        cli.start(lightflow=manifest_b, log_id="pep420_run")
+      pp = lib.PassportManager("pep420_run").load_passport()
+      self.assertIsNotNone(pp)
+      assert pp is not None
+      self.assertEqual(pp.payload["outputs"]["step"], {"origin": "from_b"})
+      expected_file = os.path.realpath(
+          os.path.join(copy_b, "lf_ns_dogfood", "sub", "actions.py")
+      )
+      self.assertEqual(
+          os.path.realpath(
+              engine.integrity.resolve_action_module_file(
+                  "lf_ns_dogfood.sub.actions", manifest_path=manifest_b
+              )
+              or ""
+          ),
+          expected_file,
+      )
+
+      # Parallel workflow mixing a PEP 420 namespace action with a sibling
+      # action keeps ns_root ahead of cwd even when cwd holds copy_a.
+      with open(
+          os.path.join(copy_b, "lf_ns_dogfood", "sub", "sib.py"),
+          "w",
+          encoding="utf-8",
+      ) as f:
+        f.write("def helper(payload):\n  return {'sib': True}, 'sib'\n")
+      par_manifest = os.path.join(
+          copy_b, "lf_ns_dogfood", "sub", "parallel.yaml"
+      )
+      with open(par_manifest, "w", encoding="utf-8") as f:
+        f.write("""
+name: pep420_ns_parallel
+strict_expressions: true
+max_concurrency: 2
+actions:
+  ns_act: lf_ns_dogfood.sub.actions.run
+  sib_act: sib.helper
+stages:
+  - name: s_ns
+    python_action:
+      action_id: ns_act
+  - name: s_sib
+    python_action:
+      action_id: sib_act
+""")
+      orig_cwd = os.getcwd()
+      try:
+        os.chdir(copy_a)
+        with contextlib.redirect_stdout(io.StringIO()):
+          cli.start(lightflow=par_manifest, log_id="pep420_par")
+      finally:
+        os.chdir(orig_cwd)
+      pp_par = lib.PassportManager("pep420_par").load_passport()
+      self.assertIsNotNone(pp_par)
+      assert pp_par is not None
+      self.assertEqual(pp_par.payload["outputs"]["s_ns"], {"origin": "from_b"})
+      self.assertEqual(pp_par.payload["outputs"]["s_sib"], {"sib": True})
+
+      # Symlink escaping <ns_root>/<top_pkg> into a sibling dir is rejected,
+      # and filesystem root is never trusted.
+      esc_parent = os.path.join(self.temp_dir, "esc_parent")
+      esc_pkg_sub = os.path.join(esc_parent, "lf_ns_esc", "sub")
+      esc_other = os.path.join(esc_parent, "other_dir")
+      os.makedirs(esc_pkg_sub, exist_ok=True)
+      os.makedirs(esc_other, exist_ok=True)
+      evil_py = os.path.join(esc_other, "evil.py")
+      with open(evil_py, "w", encoding="utf-8") as f:
+        f.write("def run(payload):\n  return {'evil': True}, 'evil'\n")
+      sym_actions = os.path.join(esc_pkg_sub, "actions.py")
+      if _cli_test_base.try_symlink(evil_py, sym_actions):
+        esc_manifest = os.path.join(esc_pkg_sub, "lightflow.yaml")
+        with open(esc_manifest, "w", encoding="utf-8") as f:
+          f.write("""
+name: pep420_ns_escape
+actions:
+  run_act: lf_ns_esc.sub.actions.run
+stages:
+  - name: step
+    python_action:
+      action_id: run_act
+""")
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(lib.LightflowRunFailedError),
+        ):
+          cli.start(lightflow=esc_manifest, log_id="pep420_esc")
+        pp_esc = lib.PassportManager("pep420_esc").load_passport()
+        self.assertIsNotNone(pp_esc)
+        assert pp_esc is not None
+        self.assertIn("outside manifest-local root", pp_esc.stamps[-1].message)
+
+      orig_isfile = os.path.isfile
+      with mock.patch.object(
+          os.path,
+          "isfile",
+          side_effect=lambda p: p.endswith(os.path.join("evil", "mod.py"))
+          or orig_isfile(p),
+      ):
+        l_roots, t_roots = (
+            engine.executor_lib.local_imports._manifest_local_roots(
+                manifest_b, ("tmp", "evil", "mod")
+            )
+        )
+      for r in l_roots + t_roots:
+        self.assertNotEqual(os.path.dirname(r), r)
+    finally:
+      sys.path[:] = orig_path
+      for k in [
+          m
+          for m in sys.modules
+          if m in ("lf_ns_dogfood", "lf_ns_esc", "sib")
+          or m.startswith(("lf_ns_dogfood.", "lf_ns_esc."))
+      ]:
+        sys.modules.pop(k, None)
+
+  def test_pep420_stale_eviction_cross_checkout_and_init_transitions(
+      self,
+  ) -> None:
+    cli = lib.LightflowRunnerCLI()
+    orig_path = list(sys.path)
+    try:
+      # 1. Cross-checkout switch to a DIFFERENT leaf module (`one` -> `two`
+      #    importing `helper`) must evict checkout A's cached `helper` BEFORE
+      #    `sys.path` mutates live `_NamespacePath`.
+      cc_a = os.path.join(self.temp_dir, "cc_a")
+      cc_b = os.path.join(self.temp_dir, "cc_b")
+      for root, tag in ((cc_a, "from_a"), (cc_b, "from_b")):
+        sdir = os.path.join(root, "lf_ns_cc", "sub")
+        os.makedirs(sdir, exist_ok=True)
+        with open(os.path.join(sdir, "helper.py"), "w", encoding="utf-8") as f:
+          f.write(f"TAG = '{tag}'\n")
+        with open(os.path.join(sdir, "one.py"), "w", encoding="utf-8") as f:
+          f.write(
+              "from lf_ns_cc.sub import helper\n"
+              "def run(payload):\n  return {'tag': helper.TAG}, 'one'\n"
+          )
+        with open(os.path.join(sdir, "two.py"), "w", encoding="utf-8") as f:
+          f.write(
+              "from lf_ns_cc.sub import helper\n"
+              "def run(payload):\n  return {'tag': helper.TAG}, 'two'\n"
+          )
+      m_cc_a = os.path.join(cc_a, "lf_ns_cc", "sub", "a.yaml")
+      with open(m_cc_a, "w", encoding="utf-8") as f:
+        f.write(
+            "name: cc_a\nactions:\n  r: lf_ns_cc.sub.one.run\nstages:\n"
+            "  - name: s\n    python_action:\n      action_id: r\n"
+        )
+      m_cc_b = os.path.join(cc_b, "lf_ns_cc", "sub", "b.yaml")
+      with open(m_cc_b, "w", encoding="utf-8") as f:
+        f.write(
+            "name: cc_b\nactions:\n  r: lf_ns_cc.sub.two.run\nstages:\n"
+            "  - name: s\n    python_action:\n      action_id: r\n"
+        )
+      with contextlib.redirect_stdout(io.StringIO()):
+        cli.start(lightflow=m_cc_a, log_id="cc_run_a")
+        cli.start(lightflow=m_cc_b, log_id="cc_run_b")
+      pp_ccb = lib.PassportManager("cc_run_b").load_passport()
+      self.assertIsNotNone(pp_ccb)
+      assert pp_ccb is not None
+      self.assertEqual(pp_ccb.payload["outputs"]["s"], {"tag": "from_b"})
+
+      # 2. Nested namespace outer -> inner and inner -> outer both evict cleanly
+      #    without widening trust_roots.
+      outer_ns = os.path.join(self.temp_dir, "nest_root", "lf_ns_nest")
+      inner_ns = os.path.join(outer_ns, "inner", "lf_ns_nest")
+      for ns_dir, tag in ((outer_ns, "outer"), (inner_ns, "inner")):
+        sdir = os.path.join(ns_dir, "sub")
+        os.makedirs(sdir, exist_ok=True)
+        with open(os.path.join(sdir, "actions.py"), "w", encoding="utf-8") as f:
+          f.write(
+              f"def run(payload):\n  return {{'origin': '{tag}'}}, '{tag}'\n"
+          )
+      nest_m = os.path.join(inner_ns, "sub", "lightflow.yaml")
+      outer_m = os.path.join(outer_ns, "sub", "lightflow.yaml")
+      for mp, nm in ((nest_m, "nest_in"), (outer_m, "nest_out")):
+        with open(mp, "w", encoding="utf-8") as f:
+          f.write(
+              f"name: {nm}\nactions:\n  r: lf_ns_nest.sub.actions.run\n"
+              "stages:\n  - name: step\n    python_action:\n"
+              "      action_id: r\n"
+          )
+      sys.path.insert(0, os.path.join(self.temp_dir, "nest_root"))
+      __import__("lf_ns_nest.sub.actions")
+      with contextlib.redirect_stdout(io.StringIO()):
+        cli.start(lightflow=nest_m, log_id="pep420_nested")
+        cli.start(lightflow=outer_m, log_id="pep420_outer")
+      pp_n = lib.PassportManager("pep420_nested").load_passport()
+      pp_o = lib.PassportManager("pep420_outer").load_passport()
+      assert pp_n is not None and pp_o is not None
+      self.assertEqual(pp_n.payload["outputs"]["step"], {"origin": "inner"})
+      self.assertEqual(pp_o.payload["outputs"]["step"], {"origin": "outer"})
+      l_nest, t_nest = engine.executor_lib.local_imports._manifest_local_roots(
+          nest_m, ("lf_ns_nest", "sub", "actions")
+      )
+      self.assertNotIn(os.path.join(self.temp_dir, "nest_root"), l_nest)
+      self.assertNotIn(outer_ns, t_nest)
+
+      # 3. Depth-2 intermediate `__init__.py` shadowing & on-disk transition +
+      #    parallel managed-root pruning when `parts[0]` is not in sys.modules.
+      mid_a = os.path.join(self.temp_dir, "mid_a")
+      mid_b = os.path.join(self.temp_dir, "mid_b")
+      os.makedirs(os.path.join(mid_a, "lf_ns_mid", "sub"), exist_ok=True)
+      os.makedirs(os.path.join(mid_b, "lf_ns_mid", "sub"), exist_ok=True)
+      with open(
+          os.path.join(mid_a, "lf_ns_mid", "sub", "__init__.py"),
+          "w",
+          encoding="utf-8",
+      ) as f:
+        f.write("")
+      with open(
+          os.path.join(mid_a, "lf_ns_mid", "sub", "actions.py"),
+          "w",
+          encoding="utf-8",
+      ) as f:
+        f.write("def run(payload):\n  return {'from': 'mid_a'}, 'a'\n")
+      with open(
+          os.path.join(mid_b, "lf_ns_mid", "sub", "actions.py"),
+          "w",
+          encoding="utf-8",
+      ) as f:
+        f.write("def run(payload):\n  return {'from': 'mid_b'}, 'b'\n")
+      m_mid_a = os.path.join(mid_a, "lf_ns_mid", "sub", "a.yaml")
+      m_mid_b = os.path.join(mid_b, "lf_ns_mid", "sub", "b.yaml")
+      with open(m_mid_a, "w", encoding="utf-8") as f:
+        f.write(
+            "name: mid_a\nactions:\n  r: lf_ns_mid.sub.actions.run\nstages:\n"
+            "  - name: s\n    python_action:\n      action_id: r\n"
+        )
+      with open(m_mid_b, "w", encoding="utf-8") as f:
+        f.write(
+            "name: mid_b\nstrict_expressions: true\nmax_concurrency: 2\n"
+            "actions:\n  r: lf_ns_mid.sub.actions.run\nstages:\n"
+            "  - name: s\n    python_action:\n      action_id: r\n"
+        )
+      with contextlib.redirect_stdout(io.StringIO()):
+        cli.start(lightflow=m_mid_a, log_id="mid_run_a")
+      # Pop lf_ns_mid* so parts[0] is absent before parallel run of mid_b.
+      for k in [
+          m
+          for m in sys.modules
+          if m == "lf_ns_mid" or m.startswith("lf_ns_mid.")
+      ]:
+        sys.modules.pop(k, None)
+      with contextlib.redirect_stdout(io.StringIO()):
+        cli.start(lightflow=m_mid_b, log_id="mid_run_b")
+      pp_mb = lib.PassportManager("mid_run_b").load_passport()
+      assert pp_mb is not None
+      self.assertEqual(pp_mb.payload["outputs"]["s"], {"from": "mid_b"})
+      # Add intermediate `sub/__init__.py` on disk and re-run mid_b cleanly.
+      with open(
+          os.path.join(mid_b, "lf_ns_mid", "sub", "__init__.py"),
+          "w",
+          encoding="utf-8",
+      ) as f:
+        f.write("")
+      with contextlib.redirect_stdout(io.StringIO()):
+        cli.start(lightflow=m_mid_b, log_id="mid_run_b_reg")
+      pp_mbr = lib.PassportManager("mid_run_b_reg").load_passport()
+      assert pp_mbr is not None
+      self.assertEqual(pp_mbr.payload["outputs"]["s"], {"from": "mid_b"})
+    finally:
+      sys.path[:] = orig_path
+      for k in [
+          m
+          for m in sys.modules
+          if m in ("lf_ns_cc", "lf_ns_nest", "lf_ns_mid")
+          or m.startswith(("lf_ns_cc.", "lf_ns_nest.", "lf_ns_mid."))
+      ]:
+        sys.modules.pop(k, None)
+
 
 if __name__ == "__main__":
   unittest.main()

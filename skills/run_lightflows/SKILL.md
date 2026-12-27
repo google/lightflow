@@ -59,7 +59,7 @@ lightflow cleanup --log_id=<id> [--state_dir=<dir>]                             
 
 > Append `--json` to any subcommand for a single secret-redacted JSON envelope
 > (`schema_version: 1`) on `stdout` while routing human banners and action
-> stdout to `stderr` (exit codes `0`–`6` and `130` unchanged).
+> stdout to `stderr` (exit codes `0`–`7` and `130` unchanged).
 
 ## 2. Exit Codes & Governance
 
@@ -67,10 +67,12 @@ lightflow cleanup --log_id=<id> [--state_dir=<dir>]                             
 -   **`6` DISPATCHED (`subagent_action`)**: **Not** a human gate — proceed
     autonomously and do **not** run the subagent task inline.
     -   **Execute the handoff**: Never run `run_<id>.py` with `python3`. On
-        Antigravity, invoke `run_workflow` on the printed `run_<id>.py`. On
-        Claude Code, Codex, or other subagent hosts, read `dispatch_<id>.json`
-        and spawn isolated subagent(s) honoring `toolset`, `context_files`,
-        `workspace`, `model`, and `inherit_context`.
+        Antigravity, invoke `run_workflow` on `run_<id>.py` (auto-chains
+        consecutive subagent batches); check its `Logs` when done — if completed
+        you are done, otherwise follow the printed next step. On Claude Code,
+        Codex, or other subagent hosts, read `dispatch_<id>.json` and spawn
+        isolated subagent(s) honoring `toolset`, `context_files`, `workspace`,
+        `model`, and `inherit_context`.
     -   **Return results**: Write atomic `<batch_dir>/result_<stage>.json`
         receipts (`{"dispatch_id": "...", "stage_name": "...", "status":
         "COMPLETED"|"FAILED", "output": {...}|"error": "..."}`) and run bare
@@ -91,6 +93,9 @@ lightflow cleanup --log_id=<id> [--state_dir=<dir>]                             
         calls find receipts even when the env var is unset. See
         [docs/reference.md](https://github.com/google/lightflow/blob/main/docs/reference.md)
         for full details.
+-   **`7` STOPPED_BEFORE_PYTHON**: Paused before a `python_action`,
+    `polling_policy`, or `rollback_action` stage; run the printed `resume`
+    command in your host shell to continue.
 -   **`2` SUSPENDED (`operator_action`)**: Follow the printed `Instructions`
     (wait for human sign-off whenever a human decision is requested — never
     self-approve), then `resume --stage=<gate> --resolution=APPROVE` matching

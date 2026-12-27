@@ -710,6 +710,52 @@ stages {
         {"items": [], "meta": {}},
     )
 
+  def test_chained_negated_membership_and_bool_numeric_isolation(self) -> None:
+    for expr, expected in (
+        ("!'a' in ['a', 'b'] == false", True),
+        ("not 'a' in ['a', 'b'] == false", True),
+        ("!'a' in ['a', 'b'] == ['a', 'b']", False),
+        ("not 'a' in ['a', 'b'] == ['a', 'b']", False),
+        ("!'z' in ['a', 'b'] == false", True),
+        ("not 'z' in ['a', 'b'] == false", True),
+        ("(!('z' in ['a', 'b'])) == false", False),
+    ):
+      with self.subTest(expr=expr):
+        self.assertEqual(engine.evaluate_cel(expr, {}), expected)
+    self.assertIn(
+        "k",
+        engine.cel_lite.extract_top_level_payload_refs(
+            engine.parse_expression("!'k' in payload == false"),
+            include_optional=True,
+        ),
+    )
+    self.assertFalse(engine.evaluate_cel("1 == true", {}))
+    self.assertFalse(engine.evaluate_cel("0 == false", {}))
+    self.assertFalse(engine.evaluate_cel("1.0 == true", {}))
+    self.assertTrue(engine.evaluate_cel("1 != true", {}))
+    self.assertTrue(engine.evaluate_cel("true == true", {}))
+    self.assertEqual(engine.evaluate_cel("'v=' + true", {}), "v=true")
+    self.assertTrue(engine.evaluate_cel("false < true", {}))
+    rt_expr = "(not payload.flag) in [true, false] == [true, false]"
+    rt_payload = {"flag": True}
+    self.assertTrue(engine.evaluate_cel(rt_expr, rt_payload))
+    rt_tree = engine.parse_expression(rt_expr)
+    self.assertIsNotNone(rt_tree)
+    unparsed = engine.cel_lite.unparse_cel(rt_tree)
+    self.assertTrue(engine.evaluate_cel(unparsed, rt_payload))
+    for expr in (
+        "true + 1",
+        "true - 1",
+        "true * 2",
+        "true / 1",
+        "true < 2",
+        "-true",
+        "+true",
+    ):
+      with self.subTest(expr=expr):
+        with self.assertRaisesRegex(engine.EngineError, "bool"):
+          engine.evaluate_cel(expr, {})
+
 
 if __name__ == "__main__":
   unittest.main()

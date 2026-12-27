@@ -273,47 +273,53 @@ def _compute_collapsed_skipped_loop_stages(
     ordered_stages: Sequence[str],
     effective: Mapping[str, str],
 ) -> tuple[set[str], dict[str, str]]:
-  """Finds strictly trailing all-SKIPPED loop iterations to collapse in `status`."""
+  """Finds trailing all-SKIPPED or all-BLOCKED loop iterations to collapse."""
   hidden: set[str] = set()
   summary_at: dict[str, str] = {}
   if not isinstance(loop_meta, engine.LoopMetadata) or not loop_meta.has_loops:
     return hidden, summary_at
   order_index = {s: idx for idx, s in enumerate(ordered_stages)}
   for loop_name, spec in loop_meta.collectors.items():
-    trailing_iters: list[int] = []
-    for k in range(spec.max_iterations, 0, -1):
-      iter_stages = spec.stages_for_iteration(k)
-      if iter_stages and all(
-          effective.get(exp_name) == "SKIPPED" for exp_name in iter_stages
-      ):
-        trailing_iters.append(k)
+    for target_status, icon, verb in (
+        ("SKIPPED", "⏭️", "skipped"),
+        ("BLOCKED", "⛔", "blocked"),
+    ):
+      trailing_iters: list[int] = []
+      for k in range(spec.max_iterations, 0, -1):
+        iter_stages = spec.stages_for_iteration(k)
+        if iter_stages and all(
+            effective.get(exp_name) == target_status for exp_name in iter_stages
+        ):
+          trailing_iters.append(k)
+        else:
+          break
+      if not trailing_iters:
+        continue
+      trailing_iters.reverse()
+      collapsed_stages: list[str] = []
+      for k in trailing_iters:
+        collapsed_stages.extend(spec.stages_for_iteration(k))
+      present = [s for s in collapsed_stages if s in order_index]
+      if not present:
+        continue
+      first_stage = min(present, key=lambda s: order_index[s])
+      lo, hi = trailing_iters[0], trailing_iters[-1]
+      n_stages = len(present)
+      stage_word = "stage" if n_stages == 1 else "stages"
+      if lo == hi:
+        line = (
+            f"  {icon} {loop_name}: iteration {lo} {verb}"
+            f" ({n_stages} {stage_word})"
+        )
       else:
-        break
-    if not trailing_iters:
-      continue
-    trailing_iters.reverse()
-    collapsed_stages: list[str] = []
-    for k in trailing_iters:
-      collapsed_stages.extend(spec.stages_for_iteration(k))
-    present = [s for s in collapsed_stages if s in order_index]
-    if not present:
-      continue
-    first_stage = min(present, key=lambda s: order_index[s])
-    lo, hi = trailing_iters[0], trailing_iters[-1]
-    n_stages = len(present)
-    stage_word = "stage" if n_stages == 1 else "stages"
-    if lo == hi:
-      line = (
-          f"  ⏭️ {loop_name}: iteration {lo} skipped ({n_stages} {stage_word})"
-      )
-    else:
-      n_iters = len(trailing_iters)
-      line = (
-          f"  ⏭️ {loop_name}: iterations {lo}..{hi} skipped"
-          f" ({n_iters} iterations, {n_stages} {stage_word})"
-      )
-    hidden.update(present)
-    summary_at[first_stage] = line
+        n_iters = len(trailing_iters)
+        line = (
+            f"  {icon} {loop_name}: iterations {lo}..{hi} {verb}"
+            f" ({n_iters} iterations, {n_stages} {stage_word})"
+        )
+      hidden.update(present)
+      summary_at[first_stage] = line
+      break
   return hidden, summary_at
 
 
@@ -417,6 +423,20 @@ def _format_indented_instruction(
       .replace("\r\n", "\n")
       .replace("\n", "\n    ")
   )
+
+
+def workflow_has_subagent_stages(workflow: Any) -> bool:
+  """Returns True when `workflow` declares any `subagent_action` stage."""
+  stages = getattr(workflow, "stages", None) or ()
+  for st in stages:
+    if engine.is_subagent_stage(st):
+      return True
+    if st.HasField("repeat_until") and st.repeat_until:
+      if any(
+          engine.is_subagent_stage(inner) for inner in st.repeat_until.stages
+      ):
+        return True
+  return False
 
 
 def env_preservation_note(
@@ -615,7 +635,7 @@ def _refresh_moved_manifest_path(
   return passport, False
 
 
-def _print_paused_gates_status(
+def print_paused_gates_status(
     runner: engine.LightflowEngine,
     stages_by_name: Mapping[str, schema.Stage],
     latest: Mapping[str, schema.Stamp],
@@ -768,19 +788,6 @@ class StatusViewMixin(state_lib.CLIRunnerHost):
     )
     explicit_path = bool(lightflow or workflow)
     recorded_path = passport.lightflow_path or ""
-    if (
-        not running
-        and explicit_path
-        and recorded_path
-        and os.path.abspath(lightflow_path) != recorded_path
-    ):
-      # A read verb that writes: re-recording a moved manifest is the one
-      # mutation `status` performs, and it does so under the run lock on a
-      # fresh copy so a concurrent `resume` cannot be overwritten.
-      passport, running = _refresh_moved_manifest_path(
-          pm, passport, lightflow_path, lightflow_proto.name
-      )
-
     runner = engine.LightflowEngine(
         lightflow_proto, lightflow_path=lightflow_path, log_id=pm.workflow_id
     )
@@ -805,6 +812,19 @@ class StatusViewMixin(state_lib.CLIRunnerHost):
       except engine.EngineError as oe:
         loop_compat_error = str(oe)
         print(f"⚠️ {loop_compat_error}", file=sys.stderr)
+    if (
+        not running
+        and explicit_path
+        and recorded_path
+        and compiled_ok
+        and loop_compat_error is None
+        and os.path.abspath(lightflow_path) != recorded_path
+    ):
+      # Only persist a moved manifest path once compile and loop-compatibility
+      # succeed so probing an invalid or incompatible manifest stays read-only.
+      passport, running = _refresh_moved_manifest_path(
+          pm, passport, lightflow_path, lightflow_proto.name
+      )
 
     latest = engine.latest_stamps_by_stage(passport.stamps)
 
@@ -931,7 +951,7 @@ class StatusViewMixin(state_lib.CLIRunnerHost):
           latest_stamps=latest,
       )
 
-    _print_paused_gates_status(
+    print_paused_gates_status(
         runner,
         stages_by_name,
         latest,
@@ -951,6 +971,7 @@ class StatusViewMixin(state_lib.CLIRunnerHost):
         running=running,
     )
 
+    has_subagents = workflow_has_subagent_stages(active_workflow)
     if (
         not running
         and state == "PAUSED"
@@ -958,7 +979,10 @@ class StatusViewMixin(state_lib.CLIRunnerHost):
         and not failed_subagents
         and not loop_compat_error
     ):
-      env_line = env_preservation_note(explicit_state_dir=bool(norm_state_dir))
+      env_line = env_preservation_note(
+          explicit_state_dir=bool(norm_state_dir),
+          include_dispatch_dir=has_subagents,
+      )
       if env_line:
         print(f"\n{env_line}")
 
@@ -988,7 +1012,8 @@ class StatusViewMixin(state_lib.CLIRunnerHost):
         and not failed_subagents
     ):
       footer_env_note = env_preservation_note(
-          explicit_state_dir=bool(norm_state_dir)
+          explicit_state_dir=bool(norm_state_dir),
+          include_dispatch_dir=has_subagents,
       )
     resume_hint = state_lib.continue_command(
         runner,
@@ -999,7 +1024,7 @@ class StatusViewMixin(state_lib.CLIRunnerHost):
     if not running and state != "COMPLETED" and not loop_compat_error:
       json_env_note = env_preservation_note(
           explicit_state_dir=bool(norm_state_dir),
-          include_dispatch_dir=dispatch_mismatch_info is None,
+          include_dispatch_dir=has_subagents and dispatch_mismatch_info is None,
       )
     self._last_json_result = state_lib.build_run_json_result(
         lightflow_name=lightflow_proto.name,

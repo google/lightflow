@@ -9,7 +9,7 @@ This runnable example demonstrates Lightflow's **`repeat_until`** bounded refine
 - **Static DAG compilation with zero cycles at runtime**: At `compile()` time, Lightflow statically expands `harden` (`max_iterations: 4`) into deterministic stages `harden__1__patch_and_test` → `harden__1__review` → … → `harden__4__review` → synthetic collector `harden`. Every `payload.outputs.*`, `loop.prev.*`, and `until` reference is checked up front before a single side effect runs.
 - **Per-iteration focus via `iteration_vars` & `loop.*` bindings**: Each pass injects `${loop.index}` and `${loop.vars.focus}` (`correctness` → `edge_cases` → `security` → `final_polish`) into `static_kwargs`, `role_template`, and `prompt_template`, while passing `loop.prev.review.findings` cleanly into passes `2..4` (guarded with `loop.is_first ? ... : ...`).
 - **Strict-boolean `until` & `on_max_iterations: FAIL`**: Convergence is checked mechanically after each pass. Once `until` evaluates to `true`, remaining iterations are stamped `SKIPPED`, `status` collapses the skipped tail into one line, and `payload.outputs.harden` exposes `{iterations_run, max_iterations, converged, last, history}` to `publish_report`. If all `max_iterations` finish without converging, `harden` fails—bump `max_iterations` in `lightflow.yaml` and run `lightflow resume` to continue from iteration `N+1` without repeating completed passes.
-- **Guardrails inside loops**: Workflow-level `protected_paths: [lightflow.yaml, actions.py]` prevents any subagent pass from modifying the workflow files, `post_condition` + `max_repairs: 1` catches contradictory `SHIP` verdicts automatically, and repeated inner `effects` deduplicate to `harden → patch_and_test (×4 max): write:candidate.py`.
+- **Guardrails inside loops**: Workflow-level `protected_paths: [rubric.md]` prevents any subagent pass from modifying the review rubric, `post_condition` + `max_repairs: 1` catches contradictory `SHIP` verdicts automatically, and repeated inner `effects` deduplicate to `harden → patch_and_test (×4 max): write:candidate.py`.
 
 ---
 
@@ -29,7 +29,7 @@ Start the workflow (pass `--state_dir=/tmp/demo_state` to relocate state, and op
 lightflow start --lightflow=examples/adversarial_code_hardening/lightflow.yaml --log_id=harden1
 ```
 
-Pass 1 stages `parse_positive_int.py`, applies pass 1's patch and tests, dispatches `harden__1__review` (`exit 6`), and pauses for the isolated subagent review. Execute the printed `run_workflow` script (or write `result_harden__1__review.json`) and run bare `lightflow resume --log_id=harden1`, or submit directly via `--stage=harden__1__review --payload='{...}'` (which advances automatically without a second bare `resume`):
+Pass 1 stages `parse_positive_int.py`, applies pass 1's patch and tests, dispatches `harden__1__review` (`exit 6`), and pauses for the isolated subagent review. Execute the printed `run_workflow` script (which auto-chains consecutive subagent hops and only pauses on the host shell if `LIGHTFLOW_NO_CHAIN=1` is set or an offline sandbox stops with `exit 7` before Python `patch_and_test`), or write `result_harden__1__review.json` + run bare `lightflow resume --log_id=harden1`, or submit directly via `--stage=harden__1__review --payload='{...}'` (which advances automatically without a second bare `resume`):
 
 ```bash
 # Pass 1: reviewer requests edge-case fixes -> Lightflow advances to pass 2 (exit 6)
@@ -67,7 +67,7 @@ Lightflow audits the manifest edit (`PROGRAM_CHANGED`), keeps completed passes `
 ## 5. Run In-Process From Python (`subagent_executor`)
 
 ```python
-from lightflow import lib
+from lightflow import LightflowRunnerCLI
 
 def mock_reviewer(req):
   if req.stage_name == "harden__1__review":
@@ -84,7 +84,7 @@ def mock_reviewer(req):
       "findings": [],
   }
 
-cli = lib.LightflowRunnerCLI(subagent_executor=mock_reviewer)
+cli = LightflowRunnerCLI(subagent_executor=mock_reviewer)
 cli.start(
     lightflow="examples/adversarial_code_hardening/lightflow.yaml",
     log_id="py_harden",

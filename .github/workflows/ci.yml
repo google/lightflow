@@ -175,6 +175,19 @@ jobs:
                     flags=re.DOTALL,
                 )
                 tl.write_text(src, encoding="utf-8")
+            # v0.9.7's tests/test_lib.py asserted that non-subagent gates still
+            # echoed LIGHTFLOW_DISPATCH_DIR in their env note (omitted in
+            # v0.9.8+ when a workflow has no subagent_action stages).
+            if prev_tag == "v0.9.7" and installed_ver != "0.9.7":
+              tl = prev_dir / "tests" / "test_lib.py"
+              if tl.is_file():
+                src = tl.read_text(encoding="utf-8")
+                src = src.replace(
+                    '      self.assertIn("LIGHTFLOW_DISPATCH_DIR", str(cm_s.exception))\n',
+                    "",
+                    1,
+                )
+                tl.write_text(src, encoding="utf-8")
             env = os.environ.copy()
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["PYTHONPATH"] = str(prev_dir)

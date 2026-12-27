@@ -42,7 +42,7 @@ import stat
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Collection, Optional, Sequence
+from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 # pylint: disable=g-import-not-at-top,g-bad-import-order
 try:
@@ -108,6 +108,14 @@ class SubagentDispatchRequest:
     if self.subagent_type:
       return self.subagent_type
     if self.toolset in ("READ_ONLY", "NONE"):
+      env_ro = os.environ.get("LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE", "").strip()
+      if (
+          env_ro
+          and "\x00" not in env_ro
+          and "\n" not in env_ro
+          and "\r" not in env_ro
+      ):
+        return env_ro
       return _DEFAULT_READ_ONLY_TYPE_NAME
     return "self"
 
@@ -902,6 +910,145 @@ def _load_runner_template() -> str:
   )
 
 
+_CHAIN_PATH_ENV_KEYS = ("LIGHTFLOW_STATE_DIR", "LIGHTFLOW_DISPATCH_DIR")
+_CHAIN_ENV_KEYS = (
+    "LIGHTFLOW_STATE_DIR",
+    "LIGHTFLOW_DISPATCH_DIR",
+    "LIGHTFLOW_ALLOWED_IMPORT_PREFIXES",
+    "LIGHTFLOW_NO_CHAIN",
+    "LIGHTFLOW_CHAIN_PYTHON",
+    "LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE",
+    "PYTHONDONTWRITEBYTECODE",
+)
+
+
+_DISALLOWED_RESUME_EXES = frozenset({
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "csh",
+    "tcsh",
+    "ksh",
+    "fish",
+    "cmd",
+    "powershell",
+    "pwsh",
+})
+_PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?\Z")
+_ALLOWED_RESUME_FLAG_PREFIXES = (
+    "--log_id=",
+    "--lightflow=",
+    "--state_dir=",
+    "--max_concurrency=",
+    "--max_poll_wait_seconds=",
+)
+
+
+def _is_valid_abs_path(val: Any, *, allow_empty: bool = False) -> bool:
+  """Returns True when `val` is a NUL-free absolute path (or empty if allowed)."""
+  if not isinstance(val, str):
+    return False
+  if not val:
+    return allow_empty
+  return "\x00" not in val and os.path.isabs(val)
+
+
+def _has_valid_import_prefixes(val: str) -> bool:
+  """Returns True when comma-separated `val` contains at least one prefix."""
+  return any(p.strip().rstrip(".") for p in val.split(","))
+
+
+def _is_valid_resume_argv(argv: Sequence[Any]) -> bool:
+  """Validates that a non-empty `resume_argv` matches `continue_exec_argv`."""
+  if (
+      not argv
+      or not all(
+          isinstance(tok, str) and tok and "\x00" not in tok for tok in argv
+      )
+      or not os.path.isabs(argv[0])
+  ):
+    return False
+  exe_base = os.path.basename(argv[0]).lower()
+  if not exe_base or exe_base.removesuffix(".exe") in _DISALLOWED_RESUME_EXES:
+    return False
+  if (
+      len(argv) >= 3
+      and argv[1] == "resume"
+      and not _PYTHON_EXE_RE.fullmatch(exe_base)
+  ):
+    flag_start = 2
+  elif (
+      len(argv) >= 4
+      and os.path.isabs(argv[1])
+      and os.path.basename(argv[1]).lower() in ("runner.py", "__main__.py")
+      and argv[2] == "resume"
+  ):
+    flag_start = 3
+  elif (
+      len(argv) >= 5
+      and argv[1] == "-m"
+      and argv[2] in ("lightflow", "lightflow.runner")
+      and argv[3] == "resume"
+  ):
+    flag_start = 4
+  else:
+    return False
+  has_log_id = False
+  for tok in argv[flag_start:]:
+    if not any(tok.startswith(p) for p in _ALLOWED_RESUME_FLAG_PREFIXES):
+      return False
+    if tok.startswith("--log_id=") and len(tok) > len("--log_id="):
+      has_log_id = True
+  return has_log_id
+
+
+def _normalize_chain_env(
+    chain_env: Optional[Mapping[str, str]],
+) -> dict[str, str]:
+  """Filters `chain_env` to non-empty allowlisted keys in sorted order."""
+  if not chain_env:
+    return {}
+  out: dict[str, str] = {}
+  for k in sorted(chain_env):
+    v = chain_env[k]
+    if (
+        k not in _CHAIN_ENV_KEYS
+        or not isinstance(v, str)
+        or "\x00" in v
+        or "\n" in v
+        or "\r" in v
+    ):
+      continue
+    v = v.strip()
+    if not v:
+      continue
+    if k in _CHAIN_PATH_ENV_KEYS and not _is_valid_abs_path(v):
+      continue
+    if (
+        k == "LIGHTFLOW_ALLOWED_IMPORT_PREFIXES"
+        and not _has_valid_import_prefixes(v)
+    ):
+      continue
+    out[k] = v
+  return out
+
+
+def active_chain_env(*, explicit_state_dir: bool = False) -> dict[str, str]:
+  """Returns allowlisted Lightflow env vars to propagate on chained resume."""
+  raw: dict[str, str] = {}
+  for var in _CHAIN_ENV_KEYS:
+    if var == "LIGHTFLOW_STATE_DIR" and explicit_state_dir:
+      continue
+    val = os.environ.get(var, "").strip()
+    if not val or "\x00" in val:
+      continue
+    if var in _CHAIN_PATH_ENV_KEYS:
+      val = os.path.abspath(os.path.expanduser(val))
+    raw[var] = val
+  return _normalize_chain_env(raw)
+
+
 def active_env_note(
     *, explicit_state_dir: bool = False, include_dispatch_dir: bool = True
 ) -> str:
@@ -943,6 +1090,11 @@ def _render_runner_script(
     resume_command: str,
     explicit_state_dir: bool = False,
     env_note: Optional[str] = None,
+    dispatch_dir: str = "",
+    resume_argv: Sequence[str] = (),
+    resume_cwd: str = "",
+    state_dir: str = "",
+    chain_env: Optional[Mapping[str, str]] = None,
 ) -> str:
   """Renders `run_<id>.py` from `subagent_runner_template.py` with `repr()`."""
   template = _load_runner_template()
@@ -953,6 +1105,13 @@ def _render_runner_script(
         resume_command
     )
     resolved_env_note = active_env_note(explicit_state_dir=uses_state_dir_flag)
+  resolved_dispatch_dir = (
+      dispatch_dir
+      if dispatch_dir
+      else (os.path.dirname(os.path.normpath(batch_dir)) if batch_dir else "")
+  )
+  normalized_argv = [str(tok) for tok in resume_argv]
+  normalized_chain_env = _normalize_chain_env(chain_env)
   config_block = "\n".join([
       f"MANIFEST_PATH = {manifest_path!r}",
       f"MANIFEST_SHA256 = {manifest_sha256!r}",
@@ -962,6 +1121,11 @@ def _render_runner_script(
       f"RESUME_COMMAND = {resume_command!r}",
       f"ENV_NOTE = {resolved_env_note!r}",
       f"READ_ONLY_FALLBACK_TYPES = {_READ_ONLY_FALLBACK_TYPES!r}",
+      f"DISPATCH_DIR = {resolved_dispatch_dir!r}",
+      f"RESUME_ARGV = {normalized_argv!r}",
+      f"RESUME_CWD = {resume_cwd!r}",
+      f"STATE_DIR = {state_dir!r}",
+      f"CHAIN_ENV = {normalized_chain_env!r}",
   ])
   rendered, replacements = _CONFIG_BLOCK_RE.subn(
       lambda _: config_block, template
@@ -1066,40 +1230,41 @@ def _inspect_verified_bundle(
     dispatch_dir: str,
     dispatch_id: str,
     expected_stage_names: Sequence[str],
-) -> tuple[Optional[dict[str, Any]], list[str], bool]:
-  """Verifies a batch bundle and returns `(manifest, extra_uncompleted, valid)`."""
+) -> tuple[Optional[dict[str, Any]], list[str], bool, str]:
+  """Verifies a batch bundle -> `(manifest, extra_uncompleted, valid, sha)`."""
   try:
     verified = _load_verified_bundle_manifest(dispatch_dir, dispatch_id)
   except cel_lite.EngineError:
-    return None, [], False
+    return None, [], False, ""
   if verified is None:
-    return None, [], False
-  _, _, _, _, verified_manifest = verified
+    return None, [], False, ""
+  _, _, _, digest, verified_manifest = verified
   bundle_stages = tuple(
       s.get("stage_name")
       for s in verified_manifest["stages"]
       if isinstance(s, dict) and isinstance(s.get("stage_name"), str)
   )
   if not set(expected_stage_names).issubset(set(bundle_stages)):
-    return None, [], False
+    return None, [], False, ""
   extra_uncompleted = _find_uncompleted_extra_stages(
       dispatch_dir, dispatch_id, bundle_stages, expected_stage_names
   )
-  return verified_manifest, extra_uncompleted, not extra_uncompleted
+  valid = not extra_uncompleted
+  return verified_manifest, extra_uncompleted, valid, (digest if valid else "")
 
 
-def bundle_extra_uncompleted_stages(
+def inspect_bundle_for_json(
     dispatch_dir: str,
     dispatch_id: str,
     expected_stage_names: Sequence[str],
-) -> list[str]:
-  """Returns extra stages in a verified bundle lacking COMPLETED receipts."""
+) -> tuple[list[str], str]:
+  """Single-pass check returning `(extra_uncompleted, verified_sha256)`."""
   if not dispatch_dir or not dispatch_id:
-    return []
-  _, extra_uncompleted, _ = _inspect_verified_bundle(
+    return [], ""
+  _, extra_uncompleted, _, digest = _inspect_verified_bundle(
       dispatch_dir, dispatch_id, expected_stage_names
   )
-  return extra_uncompleted
+  return extra_uncompleted, digest
 
 
 def _load_verified_bundle_manifest(
@@ -1108,6 +1273,10 @@ def _load_verified_bundle_manifest(
     *,
     max_concurrency: Optional[int] = None,
     resume_command: Optional[str] = None,
+    resume_argv: Optional[Sequence[str]] = None,
+    resume_cwd: Optional[str] = None,
+    state_dir: Optional[str] = None,
+    chain_env: Optional[Mapping[str, str]] = None,
 ) -> Optional[tuple[str, str, str, str, dict[str, Any]]]:
   """Loads and cryptographically verifies a batch manifest and runner script."""
   _validate_dispatch_id(dispatch_id)
@@ -1151,6 +1320,47 @@ def _load_verified_bundle_manifest(
   manifest_env_note = data.get("env_note")
   if manifest_env_note is not None and not isinstance(manifest_env_note, str):
     return None
+  manifest_dispatch_dir = data.get("dispatch_dir", "")
+  if "dispatch_dir" in data:
+    if (
+        not isinstance(manifest_dispatch_dir, str)
+        or manifest_dispatch_dir != dispatch_dir
+    ):
+      return None
+  manifest_resume_argv = data.get("resume_argv", [])
+  if not isinstance(manifest_resume_argv, list) or (
+      manifest_resume_argv and not _is_valid_resume_argv(manifest_resume_argv)
+  ):
+    return None
+  if resume_argv is not None:
+    expected_argv = (
+        list(resume_argv) if _is_valid_resume_argv(resume_argv) else []
+    )
+    if manifest_resume_argv != expected_argv:
+      return None
+  manifest_resume_cwd = data.get("resume_cwd", "")
+  if not _is_valid_abs_path(manifest_resume_cwd, allow_empty=True):
+    return None
+  if resume_cwd is not None:
+    expected_cwd = resume_cwd if _is_valid_abs_path(resume_cwd) else ""
+    if manifest_resume_cwd != expected_cwd:
+      return None
+  manifest_state_dir = data.get("state_dir", "")
+  if not _is_valid_abs_path(manifest_state_dir, allow_empty=True):
+    return None
+  if state_dir is not None:
+    expected_sd = state_dir if _is_valid_abs_path(state_dir) else ""
+    if manifest_state_dir != expected_sd:
+      return None
+  manifest_chain_env = data.get("chain_env", {})
+  if not isinstance(manifest_chain_env, dict) or (
+      manifest_chain_env != _normalize_chain_env(manifest_chain_env)
+  ):
+    return None
+  if chain_env is not None and manifest_chain_env != _normalize_chain_env(
+      chain_env
+  ):
+    return None
   expected_script = _render_runner_script(
       manifest_path=manifest_path,
       manifest_sha256=digest,
@@ -1159,6 +1369,11 @@ def _load_verified_bundle_manifest(
       max_concurrency=manifest_mc,
       resume_command=manifest_resume,
       env_note=manifest_env_note,
+      dispatch_dir=manifest_dispatch_dir,
+      resume_argv=manifest_resume_argv,
+      resume_cwd=manifest_resume_cwd,
+      state_dir=manifest_state_dir,
+      chain_env=manifest_chain_env,
   ).encode("utf-8")
   if not hmac.compare_digest(
       hashlib.sha256(runner_raw).digest(),
@@ -1177,6 +1392,10 @@ def load_existing_bundle(
     *,
     max_concurrency: Optional[int] = None,
     resume_command: Optional[str] = None,
+    resume_argv: Optional[Sequence[str]] = None,
+    resume_cwd: Optional[str] = None,
+    state_dir: Optional[str] = None,
+    chain_env: Optional[Mapping[str, str]] = None,
 ) -> Optional[SubagentDispatchBundle]:
   """Returns a verified reusable bundle if runner/manifest match and no extra stages would re-run."""
   verified = _load_verified_bundle_manifest(
@@ -1184,6 +1403,10 @@ def load_existing_bundle(
       dispatch_id,
       max_concurrency=max_concurrency,
       resume_command=resume_command,
+      resume_argv=resume_argv,
+      resume_cwd=resume_cwd,
+      state_dir=state_dir,
+      chain_env=chain_env,
   )
   if verified is None:
     return None
@@ -1220,6 +1443,10 @@ def write_dispatch_bundle(
     resume_command: str = "",
     fresh_batch_dir: bool = False,
     explicit_state_dir: bool = False,
+    resume_argv: Sequence[str] = (),
+    resume_cwd: str = "",
+    state_dir: str = "",
+    chain_env: Optional[Mapping[str, str]] = None,
 ) -> SubagentDispatchBundle:
   """Writes `dispatch_<id>.json` and `run_<id>.py` atomically."""
   _validate_dispatch_id(dispatch_id)
@@ -1243,6 +1470,12 @@ def write_dispatch_bundle(
 
   uses_state_dir_flag = explicit_state_dir or has_state_dir_flag(resume_command)
   resolved_env_note = active_env_note(explicit_state_dir=uses_state_dir_flag)
+  normalized_resume_argv = (
+      list(resume_argv) if _is_valid_resume_argv(resume_argv) else []
+  )
+  normalized_resume_cwd = resume_cwd if _is_valid_abs_path(resume_cwd) else ""
+  normalized_state_dir = state_dir if _is_valid_abs_path(state_dir) else ""
+  normalized_chain_env = _normalize_chain_env(chain_env)
   manifest_data = {
       "schema_version": 1,
       "dispatch_id": dispatch_id,
@@ -1250,6 +1483,11 @@ def write_dispatch_bundle(
       "max_concurrency": max(1, int(max_concurrency)),
       "resume_command": resume_command,
       "env_note": resolved_env_note,
+      "dispatch_dir": dispatch_dir,
+      "resume_argv": normalized_resume_argv,
+      "resume_cwd": normalized_resume_cwd,
+      "state_dir": normalized_state_dir,
+      "chain_env": normalized_chain_env,
       "stages": [req.to_manifest_entry() for req in requests],
   }
   manifest_text = (
@@ -1274,6 +1512,11 @@ def write_dispatch_bundle(
       resume_command=resume_command,
       explicit_state_dir=explicit_state_dir,
       env_note=resolved_env_note,
+      dispatch_dir=dispatch_dir,
+      resume_argv=normalized_resume_argv,
+      resume_cwd=normalized_resume_cwd,
+      state_dir=normalized_state_dir,
+      chain_env=normalized_chain_env,
   )
   if len(script_text.encode("utf-8")) > _MAX_RUNNER_SCRIPT_BYTES:
     raise cel_lite.EngineError(
@@ -1729,13 +1972,30 @@ def _format_handoff_instructions(
       "",
   ]
   if is_antigravity:
+    no_chain = os.environ.get("LIGHTFLOW_NO_CHAIN", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if no_chain:
+      opt1_note = (
+          "  Auto-chaining disabled (LIGHTFLOW_NO_CHAIN); after it finishes"
+          f" continue with: {resume_command}"
+      )
+    else:
+      opt1_note = (
+          "  Auto-chains consecutive subagent batches; check its Logs on"
+          " completion -- if done stop, else follow the printed next step or"
+          f" continue with: {resume_command}"
+      )
     lines.extend([
         "Option 1 -- Antigravity (`run_workflow` tool):",
         (
             f"  run_workflow(ScriptPath={bundle.runner_script_path!r},"
             f" Description={desc!r})"
         ),
-        f"  When run_workflow finishes, continue with: {resume_command}",
+        opt1_note,
         "",
     ])
     host_header = (
@@ -1856,7 +2116,7 @@ def _format_handoff_instructions(
         (
             "Antigravity (`run_workflow` tool):"
             f" run_workflow(ScriptPath={bundle.runner_script_path!r},"
-            f" Description={desc!r}), then {resume_command}"
+            f" Description={desc!r}), then {resume_command} if needed"
         ),
     ])
   return lines
@@ -2073,7 +2333,7 @@ def format_status_dispatch_hint(
   bundle_files_present = os.path.lexists(manifest_path) or os.path.lexists(
       runner_path
   )
-  manifest, extra_uncompleted, bundle_valid = _inspect_verified_bundle(
+  manifest, extra_uncompleted, bundle_valid, _ = _inspect_verified_bundle(
       dispatch_dir, dispatch_id, stage_names
   )
   if mismatch_info is not None and not bundle_valid:

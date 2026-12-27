@@ -214,6 +214,9 @@ def _build_dispatched_json(
   manifest_path = (
       getattr(bundle, "manifest_path", "") if bundle is not None else ""
   )
+  manifest_sha256 = (
+      getattr(bundle, "manifest_sha256", "") if bundle is not None else ""
+  )
   runner_script_path = (
       getattr(bundle, "runner_script_path", "") if bundle is not None else ""
   )
@@ -230,8 +233,8 @@ def _build_dispatched_json(
           dispatch_dir, did
       )
       expected_for_did = by_did.get(did, list(dispatched))
-      stale_bundle_stages = (
-          engine.subagent_dispatch.bundle_extra_uncompleted_stages(
+      stale_bundle_stages, manifest_sha256 = (
+          engine.subagent_dispatch.inspect_bundle_for_json(
               dispatch_dir, did, expected_for_did
           )
       )
@@ -241,6 +244,7 @@ def _build_dispatched_json(
     except engine.EngineError:
       batch_dir = ""
       manifest_path = ""
+      manifest_sha256 = ""
       runner_script_path = ""
   receipts_map = {
       s_name: {
@@ -254,6 +258,7 @@ def _build_dispatched_json(
       "stages": list(dispatched),
       "batch_dir": batch_dir or None,
       "manifest_path": manifest_path or None,
+      "manifest_sha256": manifest_sha256 or None,
       "runner_script_path": runner_script_path or None,
       "resume_command": resume_command or None,
       "receipts": receipts_map,
@@ -276,6 +281,7 @@ def _build_dispatched_json(
     for b_did, b_stages in by_did.items():
       b_dir = ""
       b_man = ""
+      b_sha = ""
       b_run = ""
       b_stale: list[str] = []
       if dispatch_dir and dispatch_mismatch_info is None:
@@ -283,7 +289,7 @@ def _build_dispatched_json(
           b_dir = engine.subagent_dispatch.batch_dir_for_dispatch(
               dispatch_dir, b_did
           )
-          b_stale = engine.subagent_dispatch.bundle_extra_uncompleted_stages(
+          b_stale, b_sha = engine.subagent_dispatch.inspect_bundle_for_json(
               dispatch_dir, b_did, b_stages
           )
           if not b_stale:
@@ -296,6 +302,7 @@ def _build_dispatched_json(
           "stages": b_stages,
           "batch_dir": b_dir or None,
           "manifest_path": b_man or None,
+          "manifest_sha256": b_sha or None,
           "runner_script_path": b_run or None,
       }
       if b_stale:
@@ -332,6 +339,7 @@ def build_run_json_result(
     rejected: Sequence[str] = (),
     waiting: Sequence[str] = (),
     repairing: Sequence[str] = (),
+    next_python_stages: Sequence[str] = (),
     verbose: bool = False,
     passport: Optional[Any] = None,
     error: str = "",
@@ -474,6 +482,8 @@ def build_run_json_result(
       "outputs": outputs,
       "error": _redact_str(error) if error else None,
   }
+  if next_python_stages or state == "STOPPED_BEFORE_PYTHON":
+    result["next_python_stages"] = list(next_python_stages)
   if verbose and passport is not None:
     stamps_out: list[dict[str, Any]] = []
     for st in passport.stamps:

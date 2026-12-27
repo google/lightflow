@@ -1593,6 +1593,40 @@ stages:
           wrapper, ["status", "--log_id=x", "--payload_file=p.json"]
       )
 
+  def test_resume_note_approved_phrasing_and_polling_mermaid_label(
+      self,
+  ) -> None:
+    no_approved_schema = {
+        "type": "object",
+        "properties": {"ticket": {"type": "string"}},
+        "required": ["ticket"],
+    }
+    note = engine.compiler_lib.resume_note(no_approved_schema)
+    self.assertIn("--resolution=APPROVE approves the gate;", note)
+    self.assertNotIn("approved=true", note)
+    self.assertIn(
+        "records approved=true for you;", engine.compiler_lib.resume_note("")
+    )
+
+    manifest = self._write(
+        "poll_mermaid/lightflow.yaml",
+        """
+name: poll_mermaid
+actions:
+  tick: m.tick
+stages:
+  - name: wait_s
+    polling_policy:
+      poll_tick_action:
+        action_id: tick
+      condition: "true"
+""",
+    )
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+      lib.LightflowRunnerCLI().render(lightflow=manifest)
+    self.assertIn("(polling_policy: tick)", buf.getvalue())
+
 
 if __name__ == "__main__":
   unittest.main()

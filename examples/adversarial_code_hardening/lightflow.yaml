@@ -2,8 +2,7 @@ name: adversarial_code_hardening
 description: Bounded repeat_until patch-test-review loop converging on tests_passed and blind reviewer score >= 9.0, with iteration_vars, loop.prev handoff, protected_paths, post_condition, and history reporting.
 strict_expressions: true
 protected_paths:
-  - lightflow.yaml
-  - actions.py
+  - rubric.md
 
 actions:
   - id: prepare_workspace
@@ -61,9 +60,11 @@ stages:
             max_repairs: 1
             context_files:
               - "payload.outputs.patch_and_test.candidate_path"
+              - "'rubric.md'"
             prompt_template: >-
               Conduct an independent blind code review of ${payload.outputs.prepare.target_module}
-              for pass ${loop.index} of ${loop.max_iterations} (focus: ${loop.vars.focus}).
+              against the attached rubric for pass ${loop.index} of ${loop.max_iterations}
+              (focus: ${loop.vars.focus}).
               Deterministic tests passed: ${payload.outputs.patch_and_test.tests_passed}.
               Prior-pass findings to verify resolved: ${loop.is_first ? 'none (initial pass)' : string(loop.prev.review.findings)}.
               Use verdict 'SHIP' only when score >= 9.0 and findings is empty; otherwise use 'REVISE'.

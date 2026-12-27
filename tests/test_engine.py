@@ -1076,6 +1076,41 @@ class NoneFailedTriggerRuleTest(unittest.TestCase):
     self.assertNotIn("large", outputs["second"])
     self.assertEqual(outputs["second"], {"status": "OK", "items": [1, 2]})
 
+  def test_static_kwargs_rejects_reserved_engine_keys(self) -> None:
+    for key in ("payload", "dry_run"):
+      for role in ("python_action", "poll_tick_action", "rollback_action"):
+        with self.subTest(key=key, role=role):
+          stage_d: dict[str, Any] = {"name": "s1"}
+          if role == "python_action":
+            stage_d["python_action"] = {
+                "action_id": "a",
+                "static_kwargs": {key: "x"},
+            }
+          elif role == "poll_tick_action":
+            stage_d["polling_policy"] = {
+                "condition": "true",
+                "poll_tick_action": {
+                    "action_id": "a",
+                    "static_kwargs": {key: "x"},
+                },
+            }
+          else:
+            stage_d["python_action"] = {"action_id": "a"}
+            stage_d["rollback_action"] = {
+                "action_id": "a",
+                "static_kwargs": {key: "x"},
+            }
+          wf = schema.Lightflow.from_dict({
+              "name": "reserved_kw_oss",
+              "actions": [{"id": "a", "python_import": "m.fn"}],
+              "stages": [stage_d],
+          })
+          with self.assertRaisesRegex(
+              engine.EngineError,
+              f"static_kwargs cannot set reserved key '{key}'",
+          ):
+            engine.LightflowEngine(wf).compile()
+
 
 if __name__ == "__main__":
   unittest.main()

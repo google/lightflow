@@ -205,6 +205,18 @@ def is_python_stage(stage: Optional[schema.Stage]) -> bool:
   return bool(stage and stage.HasField("python_action") and stage.python_action)
 
 
+def has_rollback_action(stage: Optional[schema.Stage]) -> bool:
+  """True when `stage` defines a rollback action."""
+  return bool(
+      stage and stage.HasField("rollback_action") and stage.rollback_action
+  )
+
+
+def is_python_or_polling_stage(stage: Optional[schema.Stage]) -> bool:
+  """True when `stage` executes user Python (`python_action` or `polling_policy`)."""
+  return is_python_stage(stage) or is_polling_stage(stage)
+
+
 def _callable_accepts_kwarg(
     func: Callable[..., Any], param_name: str, flag_attr: str
 ) -> bool:
@@ -467,6 +479,11 @@ class ActionExecutorMixin:
 
   def _resolve_action_callable(self, action_id: str) -> Callable[..., Any]:
     """Validates and dynamically imports a registered action callable."""
+    if getattr(self, "_stop_before_python_active", False):
+      raise EngineError(
+          f"Refusing to import Python action '{action_id}' while"
+          " --stop_before_python is active."
+      )
     python_import = self._action_imports.get(action_id)
     if not python_import:
       raise EngineError(
@@ -790,10 +807,14 @@ class ActionExecutorMixin:
       _RunCancelledError: If `cancel_event` is set before or during rollback.
     """
     _raise_if_cancelled(cancel_event)
-    if not stage.HasField("rollback_action") or not stage.rollback_action:
+    if not has_rollback_action(stage):
       return None, ""
+    if getattr(self, "_stop_before_python_active", False):
+      raise cel_lite.RollbackDeferredError(stage_name)
 
-    action_id = stage.rollback_action.action_id
+    rollback_action = stage.rollback_action
+    assert rollback_action is not None
+    action_id = rollback_action.action_id
     # A timed-out attempt may still be finishing; give it the same budget it
     # had before rolling back, rather than racing it or waiting forever.
     grace = (

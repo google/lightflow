@@ -460,13 +460,8 @@ def _payload_placeholder(json_schema: Any) -> str:
   """
   if not json_schema:
     return ""
-  schema_obj: Any = json_schema
-  if isinstance(json_schema, str):
-    try:
-      schema_obj = json.loads(json_schema)
-    except (TypeError, ValueError):
-      return "--payload='<JSON matching the stage json_schema>'"
-  if not isinstance(schema_obj, dict):
+  schema_obj = _parse_schema_dict(json_schema)
+  if schema_obj is None:
     return "--payload='<JSON matching the stage json_schema>'"
   required = [k for k in schema_obj.get("required") or [] if k != "approved"]
   if not required:
@@ -500,17 +495,23 @@ def _payload_placeholder(json_schema: Any) -> str:
   return "--payload='{" + ", ".join(parts) + "}'"
 
 
-def _schema_required_keys(json_schema: Any) -> Optional[list[str]]:
-  """Returns the schema's `required` list, or None if it cannot be parsed."""
-  if not json_schema:
-    return []
+def _parse_schema_dict(json_schema: Any) -> Optional[dict[str, Any]]:
+  """Parses a JSON Schema string or dict, returning None if invalid."""
   schema_obj: Any = json_schema
   if isinstance(json_schema, str):
     try:
       schema_obj = json.loads(json_schema)
     except (TypeError, ValueError):
       return None
-  if not isinstance(schema_obj, dict):
+  return schema_obj if isinstance(schema_obj, dict) else None
+
+
+def _schema_required_keys(json_schema: Any) -> Optional[list[str]]:
+  """Returns the schema's `required` list, or None if it cannot be parsed."""
+  if not json_schema:
+    return []
+  schema_obj = _parse_schema_dict(json_schema)
+  if schema_obj is None:
     return None
   required = schema_obj.get("required")
   if required is None:
@@ -524,21 +525,29 @@ def _schema_optional_keys(
     json_schema: Any, required_keys: list[str]
 ) -> list[str]:
   """Returns non-required schema property keys (excluding `approved`)."""
-  if not json_schema:
-    return []
-  schema_obj: Any = json_schema
-  if isinstance(json_schema, str):
-    try:
-      schema_obj = json.loads(json_schema)
-    except (TypeError, ValueError):
-      return []
-  if not isinstance(schema_obj, dict):
+  schema_obj = _parse_schema_dict(json_schema) if json_schema else None
+  if schema_obj is None:
     return []
   props = schema_obj.get("properties")
   if not isinstance(props, dict):
     return []
   req_set = set(required_keys) | {"approved"}
   return [str(k) for k in props if str(k) not in req_set]
+
+
+def _schema_mentions_approved(json_schema: Any) -> bool:
+  """Returns True when `json_schema` expects or openly accepts `approved`."""
+  schema_obj = _parse_schema_dict(json_schema) if json_schema else None
+  if schema_obj is None:
+    return True
+  req = schema_obj.get("required")
+  if isinstance(req, list) and "approved" in req:
+    return True
+  props = schema_obj.get("properties")
+  if isinstance(props, dict) and props:
+    return "approved" in props
+  addl = schema_obj.get("additionalProperties")
+  return not (isinstance(addl, bool) and not addl)
 
 
 def resume_note(json_schema: Any) -> str:
@@ -572,8 +581,13 @@ def resume_note(json_schema: Any) -> str:
         )
       else:
         needs = "no --payload is needed."
+  approve_clause = (
+      "--resolution=APPROVE records approved=true for you;"
+      if _schema_mentions_approved(json_schema)
+      else "--resolution=APPROVE approves the gate;"
+  )
   return (
-      f"(--resolution=APPROVE records approved=true for you; {needs}"
+      f"({approve_clause} {needs}"
       ' To decline: --resolution=REJECT --comment="<reason>".)'
   )
 
@@ -908,6 +922,22 @@ class CompilerMixin:
           + f" Defined actions: {list(self._action_imports.keys())}"
       )
 
+  def _validate_static_kwargs(
+      self,
+      stage_name: str,
+      field_label: str,
+      action: schema.PythonAction,
+  ) -> None:
+    """Rejects engine-injected parameter names in `static_kwargs`."""
+    kwargs_dict = payload_lib.static_kwargs_dict(action)
+    for reserved_key in ("payload", "dry_run"):
+      if reserved_key in kwargs_dict:
+        raise EngineError(
+            f"Stage '{stage_name}': {field_label}.static_kwargs cannot set"
+            f" reserved key '{reserved_key}' (Lightflow passes"
+            f" '{reserved_key}' automatically)."
+        )
+
   def _validate_stage_actions(
       self,
       stage: schema.Stage,
@@ -916,6 +946,9 @@ class CompilerMixin:
     """Validates action bindings, rollback rules, and loop collector `until`."""
     if stage.HasField("python_action") and stage.python_action:
       self._check_registered_action(stage.name, stage.python_action.action_id)
+      self._validate_static_kwargs(
+          stage.name, "python_action", stage.python_action
+      )
       self._validate_dry_run_output(
           stage.name, "python_action", stage.python_action
       )
@@ -930,6 +963,11 @@ class CompilerMixin:
           stage.polling_policy.poll_tick_action.action_id,
           role_prefix="polling tick",
       )
+      self._validate_static_kwargs(
+          stage.name,
+          "polling_policy.poll_tick_action",
+          stage.polling_policy.poll_tick_action,
+      )
       self._validate_dry_run_output(
           stage.name,
           "polling_policy.poll_tick_action",
@@ -940,6 +978,9 @@ class CompilerMixin:
           stage.name,
           stage.rollback_action.action_id,
           role_prefix="rollback",
+      )
+      self._validate_static_kwargs(
+          stage.name, "rollback_action", stage.rollback_action
       )
       if stage.rollback_action.HasField("dry_run_output"):
         raise EngineError(

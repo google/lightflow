@@ -21,6 +21,7 @@ from __future__ import annotations
 import copy
 import os
 import random
+import shutil
 import sys
 import threading
 import time
@@ -68,6 +69,7 @@ poll_tick_budget = polling_lib.poll_tick_budget
 MissingFieldError = cel_lite.MissingFieldError
 OperatorActionSuspended = cel_lite.OperatorActionSuspended
 SubagentDispatchSuspended = cel_lite.SubagentDispatchSuspended
+RollbackDeferredError = cel_lite.RollbackDeferredError
 
 parse_expression = cel_lite.parse_expression
 scan_template = cel_lite.scan_template
@@ -198,6 +200,8 @@ is_polling_stage = executor_lib.is_polling_stage
 is_gate_stage = executor_lib.is_gate_stage
 is_subagent_stage = executor_lib.is_subagent_stage
 is_python_stage = executor_lib.is_python_stage
+has_rollback_action = executor_lib.has_rollback_action
+is_python_or_polling_stage = executor_lib.is_python_or_polling_stage
 _PrepKind = executor_lib._PrepKind
 _PreparedStage = executor_lib._PreparedStage
 _DeferredSubagentDispatch = executor_lib._DeferredSubagentDispatch
@@ -306,6 +310,9 @@ class LightflowEngine(
         {}
     )
     self._verified_repair_baselines: set[str] = set()
+    self._stopped_before_python_stages: list[str] = []
+    self._deferred_rollback_stages: list[str] = []
+    self._stop_before_python_active: bool = False
     self._rebuild_indexes()
     # Top-level payload keys some expression in this lightflow reads as
     # `payload.<key>`; filled in by `compile()`. Overwrites of any other
@@ -315,6 +322,25 @@ class LightflowEngine(
     self._compiled_order: Optional[list[str]] = None
     self.state_dir: Optional[str] = None
     self.cli_state_dir: Optional[str] = None
+
+  @property
+  def stop_before_python(self) -> bool:
+    """When True, defers Python/polling/rollback execution."""
+    return self._stop_before_python_active
+
+  @stop_before_python.setter
+  def stop_before_python(self, value: bool) -> None:
+    self._stop_before_python_active = bool(value)
+
+  @property
+  def stopped_before_python_stages(self) -> tuple[str, ...]:
+    """Stages deferred because `stop_before_python=True` on the last execute."""
+    return tuple(self._stopped_before_python_stages)
+
+  @property
+  def deferred_rollback_stages(self) -> tuple[str, ...]:
+    """Rollback-bearing stages deferred because `stop_before_python=True`."""
+    return tuple(self._deferred_rollback_stages)
 
   def stage_payload_view(
       self,
@@ -1148,6 +1174,117 @@ class LightflowEngine(
     """
     return self.resume_target() or "lightflow"
 
+  def resume_exec_argv(self) -> tuple[str, ...]:
+    """Returns direct executable argv for headless chaining, or `()`.
+
+    Derives the CLI executable exclusively from the active process (`sys.argv`
+    and `sys.executable`), never from manifest-supplied `runner_target`.
+    """
+    argv0 = sys.argv[0] if sys.argv else ""
+    if not isinstance(argv0, str) or "\x00" in argv0:
+      return ()
+    normalized = argv0.replace("\\", "/")
+    normalized_cmp = normalized.lower() if os.name == "nt" else normalized
+    base = normalized.rsplit("/", 1)[-1] if normalized else ""
+    base_lower = base.lower()
+    main_spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+    main_name = getattr(main_spec, "name", "") or ""
+    if (
+        base_lower.endswith(("_test", "_test.py"))
+        or base_lower in (
+            "pytest",
+            "pytest-3",
+            "py.test",
+            "pytest.exe",
+            "unittest",
+        )
+        or main_name.split(".", 1)[0] in ("unittest", "pytest")
+    ):
+      return ()
+    py_exe = sys.executable or ""
+    has_py = bool(
+        isinstance(py_exe, str)
+        and py_exe
+        and "\x00" not in py_exe
+        and os.path.isabs(py_exe)
+        and os.path.isfile(py_exe)
+        and (os.name == "nt" or os.access(py_exe, os.X_OK))
+    )
+    runner_py = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "runner.py")
+    )
+    has_runner = os.path.isfile(runner_py)
+    in_site_packages = any(
+        part in ("site-packages", "dist-packages")
+        for part in runner_py.replace("\\", "/").split("/")
+    )
+    if main_name in ("lightflow.__main__", "lightflow", "lightflow.runner"):
+      if not has_py:
+        return ()
+      if has_runner and (os.environ.get("PYTHONPATH") or not in_site_packages):
+        return (py_exe, runner_py)
+      mod = (
+          "lightflow.runner" if main_name == "lightflow.runner" else "lightflow"
+      )
+      return (py_exe, "-m", mod)
+    if normalized_cmp in (
+        "lightflow/__main__.py",
+        "lightflow/runner.py",
+    ) or normalized_cmp.endswith(
+        ("/lightflow/__main__.py", "/lightflow/runner.py")
+    ):
+      if not has_py:
+        return ()
+      if has_runner:
+        return (py_exe, runner_py)
+      abs_script = os.path.abspath(argv0)
+      if os.path.isfile(abs_script):
+        return (py_exe, abs_script)
+      return ()
+    if base_lower in ("lightflow", "lightflow.exe"):
+      candidate = (
+          os.path.abspath(argv0)
+          if os.path.sep in argv0 or "/" in argv0
+          else (shutil.which(argv0) or "")
+      )
+      if (
+          candidate
+          and os.path.isabs(candidate)
+          and os.path.isfile(candidate)
+          and (os.name == "nt" or os.access(candidate, os.X_OK))
+      ):
+        return (candidate,)
+    return ()
+
+  def record_stopped_before_python_stage(
+      self, stage_name: str, *, is_rollback: bool = False
+  ) -> None:
+    """Records a stage deferred due to `--stop_before_python`."""
+    if not stage_name:
+      return
+    if stage_name not in self._stopped_before_python_stages:
+      self._stopped_before_python_stages.append(stage_name)
+    if is_rollback and stage_name not in self._deferred_rollback_stages:
+      self._deferred_rollback_stages.append(stage_name)
+
+  def _discard_in_flight_pending_stamp(
+      self, passport: schema.Passport, stage_name: str
+  ) -> None:
+    """Removes a trailing execution PENDING stamp for `stage_name`, if any."""
+    for idx in range(len(passport.stamps) - 1, -1, -1):
+      st = passport.stamps[idx]
+      if st.stage_name != stage_name:
+        continue
+      if (
+          st.status == _PENDING
+          and not is_subagent_repair_stamp(st)
+          and not is_subagent_dispatch_stamp(st)
+          and not is_rearmed_stamp(st)
+          and not is_poll_resume_stamp(st)
+      ):
+        del passport.stamps[idx]
+      break
+
   def build_resume_command(
       self, stage_name: str, operator_action: schema.OperatorAction
   ) -> str:
@@ -1360,6 +1497,12 @@ class LightflowEngine(
   ) -> _StageOutcome:
     """Announces a worker failure, runs rollback if defined, returns outcome."""
     _raise_if_cancelled(cancel_event)
+    if (
+        run_rollback
+        and has_rollback_action(stage)
+        and self._stop_before_python_active
+    ):
+      raise RollbackDeferredError(stage_name)
     outcome_notifications: list[tuple[str, str]] = []
     redaction_sources = (payload_dict, *extra_redaction_payloads)
     merged_extra_secrets = (*self._static_secret_values, *extra_secret_values)
@@ -1548,7 +1691,7 @@ class LightflowEngine(
               )
             shown_timeout = self.redact_text(
                 str(e), input_snapshot, *secret_tracker.snapshots
-            )
+            ).rstrip(".")
             notifications.safe_print(
                 f"  Attempt {attempts} timed out for stage '{stage_name}':"
                 f" {shown_timeout}. Retrying (capped"
@@ -1635,7 +1778,7 @@ class LightflowEngine(
             (failure_payload, *extra_redaction),
             self.lightflow.secret_keys,
             extra_secret_values=self._static_secret_values,
-        )
+        ).rstrip(".")
         notifications.safe_print(
             f"  Attempt {attempts} failed for stage '{stage_name}':"
             f" {shown_err}. Retrying in"
@@ -1939,7 +2082,12 @@ class LightflowEngine(
         warn_collisions=False,
         outputs_only=True,
     )
-    status_word = "converged" if converged else "max_iterations reached"
+    if converged:
+      status_word = "converged"
+    elif iterations_run == 0:
+      status_word = "finished with no iterations executed"
+    else:
+      status_word = "max_iterations reached"
     summary_msg = (
         f"Loop '{stage_name}' {status_word} after"
         f" {iterations_run}/{spec.max_iterations} iteration(s)."
@@ -1990,6 +2138,8 @@ class LightflowEngine(
     stage = self._stages_by_name.get(stage_name)
     if not stage:
       raise EngineError(f"Stage '{stage_name}' not found in configuration.")
+    if stage_name in self._stopped_before_python_stages:
+      return _PrepKind.DEFERRED, None
     is_polling = is_polling_stage(stage)
     is_gate = is_gate_stage(stage)
     is_subagent = is_subagent_stage(stage)
@@ -2098,14 +2248,52 @@ class LightflowEngine(
       if not should_run:
         if stage_name in passport.protected_path_snapshots:
           del passport.protected_path_snapshots[stage_name]
-        display_run_if, _, _ = self._loop_metadata.compact_run_if(
-            stage_name, stage.run_if
-        )
-        shown_run_if = (
-            self._redact(display_run_if, payload_dict)
-            if display_run_if
-            else "upstream loop dependency skipped"
-        )
+        abort_reason = ""
+        guard_info = self._loop_metadata.until_guard_for_stage(stage_name)
+        if guard_info is not None:
+          g_loop, prev_k = guard_info
+          g_spec = self._loop_metadata.get_collector(g_loop)
+          if g_spec is not None:
+            failed_k = next(
+                (
+                    k
+                    for k in range(1, prev_k + 1)
+                    if any(
+                        ancestor_statuses.get(g_spec.expanded_stage_name(k, b))
+                        == "FAILED"
+                        for b in g_spec.barrier_stage_names
+                    )
+                ),
+                None,
+            )
+            if failed_k is not None:
+              abort_reason = (
+                  f"previous iteration {failed_k} of loop '{g_loop}' failed"
+              )
+            else:
+              prior_completed = False
+              for k in range(1, prev_k + 1):
+                if any(
+                    ancestor_statuses.get(s) == "COMPLETED"
+                    for s in g_spec.stages_for_iteration(k)
+                ):
+                  prior_completed = True
+                  break
+              if not prior_completed:
+                abort_reason = (
+                    f"iteration 1 of loop '{g_loop}' skipped all stages"
+                )
+        if abort_reason:
+          shown_run_if = abort_reason
+        else:
+          display_run_if, _, _ = self._loop_metadata.compact_run_if(
+              stage_name, stage.run_if
+          )
+          shown_run_if = (
+              self._redact(display_run_if, payload_dict)
+              if display_run_if
+              else "upstream loop dependency skipped"
+          )
         add_stamp(
             passport,
             stage_name,
@@ -2136,6 +2324,14 @@ class LightflowEngine(
           pending_notifications=pending_notifications,
           dispatch_id=dispatch_id,
       )
+
+    if (
+        self._stop_before_python_active
+        and not self.is_loop_collector(stage_name)
+        and is_python_or_polling_stage(stage)
+    ):
+      self.record_stopped_before_python_stage(stage_name)
+      return _PrepKind.DEFERRED, None
 
     # Capture any pending SUBAGENT_REPAIR feedback before appending PENDING.
     in_proc_repair_attempt = 0
@@ -2210,7 +2406,7 @@ class LightflowEngine(
           pending_notifications=pending_notifications,
       )
 
-    if is_polling or is_python_stage(stage):
+    if is_python_or_polling_stage(stage):
       stage_input = (
           self.stage_payload_view(payload_dict, stage_name, include_self=True)
           if is_polling
@@ -2415,12 +2611,15 @@ class LightflowEngine(
         waiting_shadow.update(self.get_downstream_dependents(name))
     for name in self._deferred_subagent_dispatches:
       waiting_shadow.update(self.get_downstream_dependents(name))
+    for name in self._stopped_before_python_stages:
+      waiting_shadow.update(self.get_downstream_dependents(name))
     try:
       for stage_name in compiled:
         latest = latest_stamps.get(stage_name)
         if (
             stage_name in waiting_shadow
             or stage_name in self._deferred_subagent_dispatches
+            or stage_name in self._stopped_before_python_stages
             or (
                 latest is not None
                 and (
@@ -2447,7 +2646,9 @@ class LightflowEngine(
           for stamp in passport.stamps[stamps_before:]:
             latest_stamps[stamp.stage_name] = stamp
           latest_after = latest_stamps.get(stage_name)
-          if latest_after is not None and is_poll_yield_stamp(latest_after):
+          if (
+              latest_after is not None and is_poll_yield_stamp(latest_after)
+          ) or stage_name in self._stopped_before_python_stages:
             waiting_shadow.update(self.get_downstream_dependents(stage_name))
         except OperatorActionSuspended:
           if save_callback and len(passport.stamps) > stamps_before:
@@ -2460,6 +2661,15 @@ class LightflowEngine(
           # Deferred until wave-end atomic snapshot + SUBAGENT_DISPATCH commit.
           self._flush_notifications(pending_notifications)
           waiting_shadow.update(self.get_downstream_dependents(stage_name))
+        except RollbackDeferredError as rb_err:
+          self._discard_in_flight_pending_stamp(passport, stage_name)
+          if save_callback:
+            save_callback(passport)
+          self.record_stopped_before_python_stage(
+              rb_err.stage_name, is_rollback=True
+          )
+          waiting_shadow.update(self.get_downstream_dependents(stage_name))
+          latest_stamps = latest_stamps_by_stage(passport.stamps)
         except (StageTimeoutError, EngineError) as err:
           self._ensure_failed_stamp(passport, stage_name, err)
           if save_callback and len(passport.stamps) > stamps_before:
@@ -2483,6 +2693,8 @@ class LightflowEngine(
       *,
       max_concurrency: Optional[int] = None,
       max_poll_wait_seconds: Optional[int] = None,
+      stop_before_python: Optional[bool] = None,
+      deferred_rollbacks: Sequence[str] = (),
   ) -> schema.Passport:
     """Executes all runnable DAG stages up to `max_concurrency`.
 
@@ -2505,6 +2717,10 @@ class LightflowEngine(
       max_concurrency: Optional override (1..64); defaults to manifest setting.
         When 1, runs sequentially inline without spawning worker threads.
       max_poll_wait_seconds: Optional per-stage polling wait cap in seconds.
+      stop_before_python: When True, defer `python_action` and `polling_policy`
+        stages (and `rollback_action`s) without executing user Python.
+      deferred_rollbacks: Optional pre-loop rollback-bearing stage names already
+        deferred before `execute()` began.
 
     Returns:
       The updated `passport`.
@@ -2525,6 +2741,13 @@ class LightflowEngine(
     result = passport
     self._deferred_subagent_dispatches.clear()
     self._verified_repair_baselines.clear()
+    self._stopped_before_python_stages.clear()
+    self._deferred_rollback_stages.clear()
+    for deferred_rb in deferred_rollbacks:
+      self.record_stopped_before_python_stage(deferred_rb, is_rollback=True)
+    prev_stop_before_python = self._stop_before_python_active
+    if stop_before_python is not None:
+      self._stop_before_python_active = bool(stop_before_python)
     try:
       self._verify_pending_repair_protected_baselines(result, save_callback)
       for _ in range(len(compiled) + 1):
@@ -2555,6 +2778,7 @@ class LightflowEngine(
       self._deferred_subagent_dispatches.clear()
       raise
     finally:
+      self._stop_before_python_active = prev_stop_before_python
       self._deferred_subagent_dispatches.clear()
       self._verified_repair_baselines.clear()
     return result
@@ -2624,6 +2848,7 @@ class LightflowEngine(
       save_callback: Optional[Callable[[schema.Passport], None]] = None,
       *,
       max_poll_wait_seconds: Optional[int] = None,
+      stop_before_python: Optional[bool] = None,
   ) -> schema.Passport:
     """Executes a single workflow stage sequentially, updating the Passport.
 
@@ -2636,6 +2861,7 @@ class LightflowEngine(
       passport: Run Passport mutated in place.
       save_callback: Optional persistence callback invoked during execution.
       max_poll_wait_seconds: Optional polling wait cap in seconds.
+      stop_before_python: Optional override for `self.stop_before_python`.
 
     Returns:
       The updated `passport`.
@@ -2643,6 +2869,11 @@ class LightflowEngine(
     self._ensure_expanded()
     self._deferred_subagent_dispatches.clear()
     self._verified_repair_baselines.clear()
+    self._stopped_before_python_stages.clear()
+    self._deferred_rollback_stages.clear()
+    prev_stop_before_python = self._stop_before_python_active
+    if stop_before_python is not None:
+      self._stop_before_python_active = bool(stop_before_python)
     try:
       return self._execute_stage_step(
           stage_name,
@@ -2650,6 +2881,17 @@ class LightflowEngine(
           save_callback=save_callback,
           max_poll_wait_seconds=max_poll_wait_seconds,
       )
+    except RollbackDeferredError as rb_err:
+      self._discard_in_flight_pending_stamp(passport, stage_name)
+      if save_callback:
+        save_callback(passport)
+      self.record_stopped_before_python_stage(
+          rb_err.stage_name, is_rollback=True
+      )
+      for pending_stage in self._deferred_subagent_dispatches:
+        self._pending_subagent_requests.pop(pending_stage, None)
+      self._deferred_subagent_dispatches.clear()
+      return passport
     except SubagentDispatchSuspended:
       try:
         errors = self._commit_or_fail_deferred_subagents(
@@ -2667,6 +2909,8 @@ class LightflowEngine(
         for pending_stage in self._deferred_subagent_dispatches:
           self._pending_subagent_requests.pop(pending_stage, None)
         self._deferred_subagent_dispatches.clear()
+      if self._deferred_rollback_stages:
+        return passport
       raise
     except BaseException:
       for pending_stage in self._deferred_subagent_dispatches:
@@ -2674,6 +2918,7 @@ class LightflowEngine(
       self._deferred_subagent_dispatches.clear()
       raise
     finally:
+      self._stop_before_python_active = prev_stop_before_python
       self._deferred_subagent_dispatches.clear()
       self._verified_repair_baselines.clear()
 

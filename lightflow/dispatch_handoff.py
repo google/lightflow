@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 import os
 from typing import Any, NoReturn, Optional
 
@@ -87,16 +87,21 @@ def _verify_dispatched_protected_baselines(
     except engine.EngineError as be:
       if baseline_payload is None:
         baseline_payload = engine.payload_to_dict(passport.payload)
-      err_text = runner.record_subagent_failure(
-          s_name,
-          st_proto,
-          passport,
-          baseline_payload,
-          f"Protected path verification failed: {be}",
-          pending_notifications=prep_rb_notifs,
-          announce=False,
-          clear_pending=True,
-      )
+      try:
+        err_text = runner.record_subagent_failure(
+            s_name,
+            st_proto,
+            passport,
+            baseline_payload,
+            f"Protected path verification failed: {be}",
+            pending_notifications=prep_rb_notifs,
+            announce=False,
+            clear_pending=True,
+        )
+      except engine.RollbackDeferredError:
+        runner.record_stopped_before_python_stage(s_name, is_rollback=True)
+        failed_stages.add(s_name)
+        continue
       baseline_failures.append(f"{s_name}: {err_text}")
       failed_stages.add(s_name)
   remaining = (
@@ -115,6 +120,10 @@ def _try_reuse_existing_bundle(
     *,
     eff_mc: int,
     resume_cmd: str,
+    resume_argv: Sequence[str] = (),
+    resume_cwd: str = "",
+    state_dir: str = "",
+    chain_env: Optional[Mapping[str, str]] = None,
 ) -> Optional[
     tuple[
         subagent_dispatch.SubagentDispatchBundle,
@@ -133,6 +142,10 @@ def _try_reuse_existing_bundle(
       dispatched,
       max_concurrency=eff_mc,
       resume_command=resume_cmd,
+      resume_argv=resume_argv,
+      resume_cwd=resume_cwd,
+      state_dir=state_dir,
+      chain_env=chain_env,
   )
   if existing is None:
     return None
@@ -257,6 +270,8 @@ class DispatchHandoffMixin(state_lib.CLIRunnerHost):
       pm: PassportManager,
       *,
       on_before_ingest: Optional[Callable[[], None]] = None,
+      deferred_rollback_out: Optional[list[str]] = None,
+      deferred_sibling_out: Optional[list[str]] = None,
   ) -> list[str]:
     """Ingests ready per-stage `result_<stage>.json` receipts in topo order."""
     latest_stamp = engine.latest_stamps_by_stage(passport.stamps)
@@ -289,27 +304,71 @@ class DispatchHandoffMixin(state_lib.CLIRunnerHost):
           receipts_by_stage[s_name] = candidate
           break
     ingested: list[str] = []
-    for s_name in ordered_stages:
-      receipt = receipts_by_stage.get(s_name)
-      if receipt is None:
-        continue
-      if not ingested and on_before_ingest is not None:
-        on_before_ingest()
-      stage_notifications: list[tuple[str, str]] = []
-      runner.commit_subagent_result(
-          s_name,
-          passport,
-          status=receipt.status,
-          output=receipt.output,
-          error=receipt.error,
-          conversation_ids=receipt.conversation_ids,
-          elapsed_seconds=receipt.elapsed_seconds,
-          pending_notifications=stage_notifications,
+    ready_stages = [s for s in ordered_stages if s in receipts_by_stage]
+    stop_before_python = runner.stop_before_python
+    if stop_before_python:
+      # Evaluate rollback-bearing stages first so if any receipt defers a
+      # rollback, failing siblings stay DISPATCHED alongside it and host-shell
+      # `resume` ingests all failures atomically without auto-rearming siblings.
+      rb_stages = [
+          s
+          for s in ready_stages
+          if engine.has_rollback_action(runner.get_stage(s))
+      ]
+      non_rb_stages = [
+          s
+          for s in ready_stages
+          if not engine.has_rollback_action(runner.get_stage(s))
+      ]
+      stage_passes: list[tuple[list[str], bool]] = [
+          (rb_stages, True),
+          (non_rb_stages, False),
+      ]
+    else:
+      stage_passes = [(ready_stages, True)]
+
+    deferred_rb_seen = bool(deferred_rollback_out)
+    for stage_list, record_deferred in stage_passes:
+      allow_failure = not (
+          stop_before_python and not record_deferred and deferred_rb_seen
       )
-      pm.save_passport(passport)
-      for title, msg in stage_notifications:
-        engine.send_notification(title, msg)
-      ingested.append(s_name)
+      for s_name in stage_list:
+        receipt = receipts_by_stage[s_name]
+        if not ingested and on_before_ingest is not None:
+          on_before_ingest()
+        stage_notifications: list[tuple[str, str]] = []
+        try:
+          runner.commit_subagent_result(
+              s_name,
+              passport,
+              status=receipt.status,
+              output=receipt.output,
+              error=receipt.error,
+              conversation_ids=receipt.conversation_ids,
+              elapsed_seconds=receipt.elapsed_seconds,
+              allow_failure=allow_failure,
+              pending_notifications=stage_notifications,
+          )
+        except engine.RollbackDeferredError:
+          if record_deferred:
+            deferred_rb_seen = True
+          if (
+              record_deferred
+              and deferred_rollback_out is not None
+              and s_name not in deferred_rollback_out
+          ):
+            deferred_rollback_out.append(s_name)
+          elif (
+              not record_deferred
+              and deferred_sibling_out is not None
+              and s_name not in deferred_sibling_out
+          ):
+            deferred_sibling_out.append(s_name)
+          continue
+        pm.save_passport(passport)
+        for title, msg in stage_notifications:
+          engine.send_notification(title, msg)
+        ingested.append(s_name)
     return ingested
 
   def _fail_dispatch_preparation(
@@ -345,6 +404,23 @@ class DispatchHandoffMixin(state_lib.CLIRunnerHost):
     )
     raise LightflowRunFailedError(headline, already_reported=True)
 
+  def _flush_prep_failures(
+      self,
+      runner: engine.LightflowEngine,
+      passport: schema.Passport,
+      pm: PassportManager,
+      failures: list[str],
+      notifs: list[tuple[str, str]],
+      *,
+      fail_immediately: bool,
+  ) -> None:
+    """Persists prep failures, flushes notifications, and optionally raises."""
+    pm.save_passport(passport)
+    for title, msg in notifs:
+      engine.send_notification(title, msg)
+    if fail_immediately:
+      self._fail_dispatch_preparation(runner, passport, pm, failures)
+
   def _materialize_dispatched_bundle(
       self,
       runner: engine.LightflowEngine,
@@ -353,6 +429,7 @@ class DispatchHandoffMixin(state_lib.CLIRunnerHost):
       dispatched: list[str],
       *,
       max_concurrency: Optional[int],
+      max_poll_wait_seconds: Optional[int] = None,
       fail_immediately: bool = True,
   ) -> Optional[
       tuple[
@@ -383,6 +460,21 @@ class DispatchHandoffMixin(state_lib.CLIRunnerHost):
         pm.workflow_id,
         include_lightflow=not passport.lightflow_path,
     )
+    explicit_state_dir = bool(getattr(runner, "cli_state_dir", None))
+    resume_argv = state_lib.continue_exec_argv(
+        runner,
+        pm.workflow_id,
+        include_lightflow=not passport.lightflow_path,
+        max_concurrency=max_concurrency,
+        max_poll_wait_seconds=max_poll_wait_seconds,
+    )
+    chain_env = subagent_dispatch.active_chain_env(
+        explicit_state_dir=explicit_state_dir
+    )
+    try:
+      resume_cwd = os.getcwd()
+    except OSError:
+      resume_cwd = ""
     eff_mc = engine.effective_max_concurrency(runner.lightflow, max_concurrency)
 
     bundle: Optional[subagent_dispatch.SubagentDispatchBundle] = None
@@ -390,16 +482,31 @@ class DispatchHandoffMixin(state_lib.CLIRunnerHost):
     # Single pre-pass fail-closed check: any dispatched stage with declared
     # protected_paths must already carry a valid, complete pre-dispatch
     # baseline snapshot.
-    dispatched, baseline_failures, baseline_payload, prep_rb_notifs = (
-        _verify_dispatched_protected_baselines(runner, passport, dispatched)
+    stop_before_python = runner.stop_before_python
+    n_dispatched_in = len(dispatched)
+    (
+        dispatched,
+        baseline_failures,
+        baseline_payload,
+        prep_rb_notifs,
+    ) = _verify_dispatched_protected_baselines(runner, passport, dispatched)
+    baseline_deferred = (
+        len(dispatched) + len(baseline_failures) < n_dispatched_in
     )
-    if baseline_failures and not dispatched:
-      pm.save_passport(passport)
-      for title, msg in prep_rb_notifs:
-        engine.send_notification(title, msg)
-      if not fail_immediately:
-        return None
-      self._fail_dispatch_preparation(runner, passport, pm, baseline_failures)
+    if baseline_failures and (
+        not dispatched or (stop_before_python and baseline_deferred)
+    ):
+      self._flush_prep_failures(
+          runner,
+          passport,
+          pm,
+          baseline_failures,
+          prep_rb_notifs,
+          fail_immediately=fail_immediately,
+      )
+      return None
+    if stop_before_python and baseline_deferred:
+      return None
 
     if not baseline_failures:
       reused = _try_reuse_existing_bundle(
@@ -409,6 +516,10 @@ class DispatchHandoffMixin(state_lib.CLIRunnerHost):
           dispatched,
           eff_mc=eff_mc,
           resume_cmd=resume_cmd,
+          resume_argv=resume_argv,
+          resume_cwd=resume_cwd,
+          state_dir=pm.resolved_path,
+          chain_env=chain_env,
       )
       if reused is not None:
         bundle, requests = reused
@@ -427,6 +538,7 @@ class DispatchHandoffMixin(state_lib.CLIRunnerHost):
           else engine.payload_to_dict(passport.payload)
       )
       prep_failures: list[str] = list(baseline_failures)
+      prep_deferred = False
       for s_name in dispatched:
         st_proto = runner.get_stage(s_name)
         req = runner.consume_pending_subagent_request(s_name)
@@ -450,19 +562,37 @@ class DispatchHandoffMixin(state_lib.CLIRunnerHost):
                 stage_statuses=runner.ancestor_stage_statuses(passport, s_name),
             )
           except Exception as e:  # pylint: disable=broad-exception-caught
-            err_text = runner.record_subagent_failure(
-                s_name,
-                st_proto,
-                passport,
-                payload_dict,
-                f"Subagent action dispatch preparation failed: {e}",
-                run_rollback=rep_attempt > 0,
-                pending_notifications=prep_rb_notifs,
-                announce=False,
-            )
+            try:
+              err_text = runner.record_subagent_failure(
+                  s_name,
+                  st_proto,
+                  passport,
+                  payload_dict,
+                  f"Subagent action dispatch preparation failed: {e}",
+                  run_rollback=rep_attempt > 0,
+                  pending_notifications=prep_rb_notifs,
+                  announce=False,
+              )
+            except engine.RollbackDeferredError:
+              runner.record_stopped_before_python_stage(
+                  s_name, is_rollback=True
+              )
+              prep_deferred = True
+              continue
             prep_failures.append(f"{s_name}: {err_text}")
             continue
         requests.append(req)
+      if stop_before_python and prep_deferred:
+        if prep_failures:
+          self._flush_prep_failures(
+              runner,
+              passport,
+              pm,
+              prep_failures,
+              prep_rb_notifs,
+              fail_immediately=fail_immediately,
+          )
+        return None
       target_stages = [req.stage_name for req in requests]
       if target_stages:
         updated = _stamp_coalesced_dispatches(
@@ -480,7 +610,11 @@ class DispatchHandoffMixin(state_lib.CLIRunnerHost):
             max_concurrency=eff_mc,
             resume_command=resume_cmd,
             fresh_batch_dir=True,
-            explicit_state_dir=bool(getattr(runner, "cli_state_dir", None)),
+            explicit_state_dir=explicit_state_dir,
+            resume_argv=resume_argv,
+            resume_cwd=resume_cwd,
+            state_dir=pm.resolved_path,
+            chain_env=chain_env,
         )
       elif prep_failures:
         pm.save_passport(passport)
