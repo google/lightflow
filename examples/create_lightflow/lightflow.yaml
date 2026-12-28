@@ -20,12 +20,14 @@ stages:
       instructions_template: >-
         Step 1 (Align on Design & Contracts): Discuss with the user: (1) which
         stages are deterministic python_action read/compute vs. external
-        write/mutate stages (one side effect per stage so Passport
-        checkpointing prevents duplicate mutations), (2) which stages delegate
-        isolated LLM judgment to a subagent_action (with controlled
-        context_files, toolset, and json_schema), (3) which stages pause at an
-        operator_action gate for the main agent / human operator, and (4) what
-        output dictionary keys each stage produces under
+        write/mutate stages (one side effect per stage with declared `effects`
+        so Passport checkpointing prevents duplicate mutations), (2) which
+        stages delegate isolated LLM judgment to a subagent_action (with
+        controlled context_files, toolset, post_condition, protected_paths, and
+        json_schema), (3) whether independent branches need max_concurrency or
+        iterative review/fix cycles need repeat_until, (4) which stages pause
+        at an operator_action gate for the main agent / human operator, and (5)
+        what output dictionary keys each stage produces under
         payload.outputs.<stage>. Once aligned, resolve this gate.
       json_schema:
         type: object
@@ -110,7 +112,8 @@ stages:
     operator_action:
       instructions_template: >-
         Step 3 (Draft & Explain Manifest): Create lightflow.yaml (with
-        strict_expressions: true) in
+        strict_expressions: true, plus declared effects, post_condition,
+        protected_paths, max_concurrency, or repeat_until where agreed) in
         ${payload.outputs.align_on_design.target_dir} for
         ${payload.outputs.align_on_design.workflow_name}. Ensure every
         payload.outputs.<stage>.<key> expression (including run_if,

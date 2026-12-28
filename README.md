@@ -155,7 +155,7 @@ pip install -e .
 
 ## 60-Second Runnable Quickstart
 
-Run the workflow shown in the demo above. It uses only the standard library (`sqlite3`) and writes to `/tmp`:
+Run the workflow shown in the demo above from a repository clone (the wheel installed via `pip`/`uv tool install` ships the standalone `lightflow` CLI; cloning adds `examples/`, `skills/`, and `create_lightflow`). It uses only the standard library (`sqlite3`) and writes to `/tmp`:
 
 ```bash
 # 1. Dry-run simulation (validates DAG topology, CEL-like expressions & JSON Schemas)
@@ -312,7 +312,7 @@ stages:
 ```
 
 - **Controlled context, outputs & files**: Subagents start with a clean slate by default (`inherit_context: false`; set `true` to pass bounded parent context), and their JSON outputs are always recorded strictly under `payload.outputs.<stage>` (never mirrored into top-level `payload`, even when `max_concurrency: 1`). Large inputs stay on disk via `context_files` (never bloated into `passport.json`), and `secret_keys` are rejected in `prompt`, `prompt_template`, `role_template`, `context_files`, and repair-enabled `post_condition` expressions at compile time and redacted at runtime. Add a stage `post_condition` and `subagent_action.max_repairs` (`0`–`10`) to automatically re-dispatch with redacted failure feedback if a subagent violates its schema or content check, and declare `protected_paths` to fail immediately if a subagent modifies files it shouldn't touch.
-- **Portable across hosts**: When Lightflow reaches ready `subagent_action` stage(s), it writes a SHA-256-pinned dispatch bundle (`dispatch_<id>.json` + `run_<id>.py`) under `$LIGHTFLOW_DISPATCH_DIR` and exits with code **`6`** (`DISPATCHED`). Execute `run_<id>.py` via `run_workflow` in Antigravity (Google's agent IDE/CLI, `agy`) — which automatically chains consecutive subagent batches and stops at the next `operator_action` gate (`exit 2`), failure (`exit 1`), or completion (`exit 0`) — spawn isolated `Agent` subagents in Claude Code and write atomic `result_<stage>.json` receipts + call bare `lightflow resume`, submit manually via `lightflow resume --stage=<name> --payload='{...}'` (or `--status=FAILED --error='...'`), or pass `subagent_executor=...` to `LightflowRunnerCLI` / `LightflowEngine` in Python. See **[`examples/subagent_review_pipeline/`](./examples/subagent_review_pipeline/README.md)** for a full runnable example.
+- **Portable across hosts**: When Lightflow reaches ready `subagent_action` stage(s), it writes a SHA-256-pinned dispatch bundle (`dispatch_<id>.json`, plus an Antigravity `run_workflow` helper `run_<id>.py` that Claude Code / Codex / standalone hosts can safely ignore) under `$LIGHTFLOW_DISPATCH_DIR` and exits with code **`6`** (`DISPATCHED`). Execute `run_<id>.py` via `run_workflow` in Antigravity (Google's agent IDE/CLI, `agy`) — which automatically chains consecutive subagent batches and stops at the next `operator_action` gate (`exit 2`), failure (`exit 1`), or completion (`exit 0`) — spawn isolated `Agent` subagents in Claude Code from `dispatch_<id>.json` and write atomic `result_<stage>.json` receipts + call bare `lightflow resume`, submit manually via `lightflow resume --stage=<name> --payload='{...}'` (or `--status=FAILED --error='...'`), or pass `subagent_executor=...` to `LightflowRunnerCLI` / `LightflowEngine` in Python. See **[`examples/subagent_review_pipeline/`](./examples/subagent_review_pipeline/README.md)** for a full runnable example.
 
 ### Bounded Refinement Loops (`repeat_until`)
 

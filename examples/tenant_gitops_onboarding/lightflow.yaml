@@ -77,8 +77,8 @@ stages:
     run_after:
       - check_admin
     operator_action:
-      instructions: >-
-        'Review resolved specification for tenant "' + payload.outputs.init_spec.alias + '" (namespace: "' + payload.outputs.init_spec.k8s_namespace + '", compliance_tier: "' + payload.outputs.init_spec.compliance_tier + '"). Confirm with requester before opening Change Advisory ticket:'
+      instructions_template: >-
+        Review resolved specification for tenant "${payload.outputs.init_spec.alias}" (namespace: "${payload.outputs.init_spec.k8s_namespace}", compliance_tier: "${payload.outputs.init_spec.compliance_tier}"). Confirm with requester before opening Change Advisory ticket:
       json_schema:
         type: object
         required:
@@ -158,8 +158,8 @@ stages:
       - create_workload_iam_role
     run_if: "payload.outputs.create_workload_iam_role.iam_status == 'QUOTA_EXCEEDED'"
     operator_action:
-      instructions: >-
-        'Cloud IAM role "' + payload.outputs.create_workload_iam_role.iam_role_arn + '" returned QUOTA_EXCEEDED. Approve IAM quota override and OIDC trust exception to continue:'
+      instructions_template: >-
+        Cloud IAM role "${payload.outputs.create_workload_iam_role.iam_role_arn}" returned QUOTA_EXCEEDED. Approve IAM quota override and OIDC trust exception to continue:
       json_schema:
         type: object
         required:

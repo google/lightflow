@@ -1370,6 +1370,61 @@ stages:
           }
       })
 
+    # Valid manifest-local action resolution + dry_run succeeds after edits.
+    with open(
+        os.path.join(scaffold_dir, "actions.py"), "w", encoding="utf-8"
+    ) as f:
+      f.write(
+          "def calc_v2(payload, dry_run=False, **kwargs):\n"
+          "  del payload, kwargs\n"
+          "  return {'total': 42 if dry_run else 99}, 'ok'\n"
+      )
+    good_manifest = os.path.join(scaffold_dir, "good.yaml")
+    with open(good_manifest, "w", encoding="utf-8") as f:
+      f.write(
+          "name: good_wf\n"
+          "strict_expressions: true\n"
+          "actions:\n"
+          "  - id: calc_v2\n"
+          "    python_import: actions.calc_v2\n"
+          "stages:\n"
+          "  - name: s1\n"
+          "    python_action:\n"
+          "      action_id: calc_v2\n"
+      )
+    with contextlib.redirect_stdout(io.StringIO()):
+      ok_delta, _ = cl_actions.validate_manifest_dry_run({
+          "outputs": {
+              "align_on_design": {"target_dir": scaffold_dir},
+              "draft_and_explain_manifest": {"manifest_file": "good.yaml"},
+          }
+      })
+    self.assertEqual(ok_delta["resolved_imports"], ["actions.calc_v2"])
+    self.assertTrue(os.path.isfile(ok_delta["visualizer_html"]))
+
+    # Missing action callable raises TypeError via validate_action_for_dry_run.
+    missing_manifest = os.path.join(scaffold_dir, "missing_fn.yaml")
+    with open(missing_manifest, "w", encoding="utf-8") as f:
+      f.write(
+          "name: missing_fn_wf\n"
+          "actions:\n"
+          "  - id: missing\n"
+          "    python_import: actions.does_not_exist\n"
+          "stages:\n"
+          "  - name: s1\n"
+          "    python_action:\n"
+          "      action_id: missing\n"
+      )
+    with self.assertRaisesRegex(TypeError, "failed to resolve"):
+      cl_actions.validate_manifest_dry_run({
+          "outputs": {
+              "align_on_design": {"target_dir": scaffold_dir},
+              "draft_and_explain_manifest": {
+                  "manifest_file": "missing_fn.yaml"
+              },
+          }
+      })
+
   def _record_notifications(self) -> list[tuple[str, str]]:
     events: list[tuple[str, str]] = []
     engine.register_notification_handler(

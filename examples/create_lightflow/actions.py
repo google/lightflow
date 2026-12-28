@@ -389,6 +389,7 @@ def verify_actions(
         running_payload.update(delta)
         engine.record_stage_outputs(running_payload, name, delta)
     finally:
+      sys.modules.pop(mod_name, None)
       if inserted_path and target_dir in sys.path:
         sys.path.remove(target_dir)
 
@@ -503,40 +504,18 @@ def validate_manifest_dry_run(
       raise ValueError(str(e)) from e
     raise
 
-  inserted_paths: list[str] = []
-  cur_dir = target_dir
-  if cur_dir not in sys.path:
-    sys.path.insert(0, cur_dir)
-    inserted_paths.append(cur_dir)
-  while os.path.isfile(os.path.join(cur_dir, "__init__.py")):
-    parent_dir = os.path.dirname(cur_dir)
-    if not parent_dir or parent_dir == cur_dir:
-      break
-    if parent_dir not in sys.path:
-      sys.path.insert(0, parent_dir)
-      inserted_paths.append(parent_dir)
-    cur_dir = parent_dir
-
+  importlib.invalidate_caches()
   resolved_imports: list[str] = []
-  try:
-    importlib.invalidate_caches()
-    for action_def in wf.actions:
-      module_path, func_name = action_def.python_import.rsplit(".", 1)
-      sys.modules.pop(module_path, None)
-      mod = importlib.import_module(module_path)
-      fn = getattr(mod, func_name, None)
-      if not callable(fn):
-        raise TypeError(
-            f"Action '{action_def.id}' import '{action_def.python_import}' is"
-            " not callable."
-        )
-      resolved_imports.append(action_def.python_import)
+  for action_def in wf.actions:
+    err = wf_engine.validate_action_for_dry_run(action_def.id)
+    if err is not None:
+      raise TypeError(
+          f"Action '{action_def.id}' import '{action_def.python_import}'"
+          f" failed to resolve: {err}"
+      )
+    resolved_imports.append(action_def.python_import)
 
-    dry_run_report = lib.LightflowRunnerCLI().dry_run(lightflow=manifest_path)
-  finally:
-    for p in inserted_paths:
-      if p in sys.path:
-        sys.path.remove(p)
+  dry_run_report = lib.LightflowRunnerCLI().dry_run(lightflow=manifest_path)
 
   dry_run_status = (
       dry_run_report.get("status", "DRY_RUN_COMPLETE")
