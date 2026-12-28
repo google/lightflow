@@ -206,7 +206,7 @@ EXIT_STOPPED_BEFORE_PYTHON = 7
 
 # Re-export JSON CLI output helpers from `json_output` for backwards compat.
 JSON_SCHEMA_VERSION = json_output.JSON_SCHEMA_VERSION
-LIGHTFLOW_VERSION = "0.9.10"
+LIGHTFLOW_VERSION = "0.9.11"
 LAST_PROGRESS_RE = json_output.LAST_PROGRESS_RE
 resume_cmd_with_state_dir = json_output.resume_cmd_with_state_dir
 extract_json_flag = json_output.extract_json_flag
@@ -1541,7 +1541,7 @@ def parse_payload_arg(
         ) from e
     else:
       try:
-        parsed = json.loads(payload)
+        parsed = json.loads(payload.removeprefix("\ufeff"))
       except json.JSONDecodeError as e:
         raise ValueError(
             f"Failed to parse {context_label} JSON: {e}. Tip: you can pass a"

@@ -256,6 +256,7 @@ class LightflowRunnerCLI(
           include_dispatch_dir=status_view_lib.workflow_has_subagent_stages(
               runner.lightflow
           ),
+          state_dir=pm.resolved_path,
       )
     else:
       eff_env_note = ""
@@ -409,6 +410,7 @@ class LightflowRunnerCLI(
             include_dispatch_dir=status_view_lib.workflow_has_subagent_stages(
                 runner.lightflow
             ),
+            state_dir=pm.resolved_path,
         )
         self._record_passport_json_result(
             runner,
@@ -637,6 +639,8 @@ class LightflowRunnerCLI(
     initial_payload = state_lib.parse_payload_arg(
         effective_payload, context_label="--payload", allow_outputs=False
     )
+    if status_view_lib.workflow_has_subagent_stages(workflow_proto):
+      subagent_dispatch.validate_dispatch_root_dir()
 
     with pm.lock(exclusive=True, remove_if_uninitialized=True):
       # 3. Reset database state if force requested (and say what went).
@@ -950,6 +954,7 @@ class LightflowRunnerCLI(
         include_dispatch_dir=status_view_lib.workflow_has_subagent_stages(
             runner.lightflow
         ),
+        state_dir=pm.resolved_path,
     )
     env_suffix = f"\n\n{env_line}" if env_line else ""
     self._record_passport_json_result(
@@ -1316,6 +1321,7 @@ class LightflowRunnerCLI(
         include_dispatch_dir=status_view_lib.workflow_has_subagent_stages(
             runner.lightflow
         ),
+        state_dir=pm.resolved_path,
     )
     stage_list = ", ".join(next_python_stages)
     headline = (
@@ -1502,6 +1508,7 @@ class LightflowRunnerCLI(
           include_dispatch_dir=status_view_lib.workflow_has_subagent_stages(
               runner.lightflow
           ),
+          state_dir=pm.resolved_path,
       )
       resume_cmd = state_lib.continue_command(
           runner,

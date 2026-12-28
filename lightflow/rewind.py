@@ -442,6 +442,7 @@ class RewindMixin(state_lib.CLIRunnerHost):
             include_dispatch_dir=status_view_lib.workflow_has_subagent_stages(
                 runner.lightflow
             ),
+            state_dir=pm.resolved_path,
         )
         _print_rewind_summary(
             workflow_name=workflow_proto.name,

@@ -308,7 +308,12 @@ def effective_stage_protected_paths(
 
 def load_lightflow(path: str) -> schema.Lightflow:
   """Parses the manifest at `path` (YAML, JSON, or textproto)."""
-  return schema.load_lightflow(path)
+  lightflow = schema.load_lightflow(path)
+  if not lightflow.stages:
+    raise EngineError(
+        f"Workflow manifest '{path}' must define at least one stage."
+    )
+  return lightflow
 
 
 def resolve_lightflow_path(lightflow_path: str) -> str:
@@ -847,6 +852,11 @@ class CompilerMixin:
             " workflow.actions."
         )
       action_ids.add(action.id)
+
+    if not self.lightflow.name.strip() and not self.lightflow.stages:
+      raise EngineError(
+          "Workflow manifest is empty: define 'name' and at least one stage."
+      )
 
     stage_names: set[str] = set()
     secret_key_set = set(self.lightflow.secret_keys)

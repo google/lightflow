@@ -111,6 +111,7 @@ class SubagentDispatchRequest:
       env_ro = os.environ.get("LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE", "").strip()
       if (
           env_ro
+          and env_ro.lower() != "self"
           and "\x00" not in env_ro
           and "\n" not in env_ro
           and "\r" not in env_ro
@@ -393,6 +394,16 @@ def dispatch_root_dir(*, create: bool = True) -> str:
   _validate_dispatch_root_path(root)
   if create:
     _ensure_private_dir(root, enforce_private_existing=not bool(env_dir))
+  return root
+
+
+def validate_dispatch_root_dir() -> str:
+  """Validates the active dispatch root without creating directories."""
+  env_dir = os.environ.get("LIGHTFLOW_DISPATCH_DIR", "").strip()
+  root = dispatch_root_dir(create=False)
+  _verify_private_dir_no_create(
+      root, reject_mode_mask=0o002 if env_dir else 0o022
+  )
   return root
 
 
@@ -1030,6 +1041,8 @@ def _normalize_chain_env(
         and not _has_valid_import_prefixes(v)
     ):
       continue
+    if k == "LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE" and v.lower() == "self":
+      continue
     out[k] = v
   return out
 
@@ -1050,13 +1063,20 @@ def active_chain_env(*, explicit_state_dir: bool = False) -> dict[str, str]:
 
 
 def active_env_note(
-    *, explicit_state_dir: bool = False, include_dispatch_dir: bool = True
+    *,
+    explicit_state_dir: bool = False,
+    include_dispatch_dir: bool = True,
+    state_dir: str = "",
 ) -> str:
   """Returns a concise env-preservation hint if custom dirs are set."""
   env_vars: list[str] = []
   if not explicit_state_dir:
     env_vars.append("LIGHTFLOW_STATE_DIR")
-  if include_dispatch_dir:
+  if (
+      include_dispatch_dir
+      and os.environ.get("LIGHTFLOW_DISPATCH_DIR", "").strip()
+      and not (state_dir and read_recorded_dispatch_root(state_dir))
+  ):
     env_vars.append("LIGHTFLOW_DISPATCH_DIR")
   custom_env = [var for var in env_vars if os.environ.get(var, "").strip()]
   if not custom_env:
@@ -1117,7 +1137,9 @@ def _render_runner_script(
     uses_state_dir_flag = explicit_state_dir or has_state_dir_flag(
         resume_command
     )
-    resolved_env_note = active_env_note(explicit_state_dir=uses_state_dir_flag)
+    resolved_env_note = active_env_note(
+        explicit_state_dir=uses_state_dir_flag, state_dir=state_dir
+    )
   resolved_dispatch_dir = (
       dispatch_dir
       if dispatch_dir
@@ -1482,12 +1504,14 @@ def write_dispatch_bundle(
   _ensure_private_dir(batch_dir)
 
   uses_state_dir_flag = explicit_state_dir or has_state_dir_flag(resume_command)
-  resolved_env_note = active_env_note(explicit_state_dir=uses_state_dir_flag)
+  normalized_state_dir = state_dir if _is_valid_abs_path(state_dir) else ""
+  resolved_env_note = active_env_note(
+      explicit_state_dir=uses_state_dir_flag, state_dir=normalized_state_dir
+  )
   normalized_resume_argv = (
       list(resume_argv) if _is_valid_resume_argv(resume_argv) else []
   )
   normalized_resume_cwd = resume_cwd if _is_valid_abs_path(resume_cwd) else ""
-  normalized_state_dir = state_dir if _is_valid_abs_path(state_dir) else ""
   normalized_chain_env = _normalize_chain_env(chain_env)
   manifest_data = {
       "schema_version": 1,
@@ -2150,6 +2174,7 @@ def format_dispatch_handoff(
     resume_command: str,
     max_concurrency: int = 1,
     explicit_state_dir: bool = False,
+    state_dir: str = "",
 ) -> str:
   """Renders the exit-6 CLI handoff banner for `subagent_action` stages."""
   stage_list = ", ".join(bundle.stage_names)
@@ -2193,7 +2218,8 @@ def format_dispatch_handoff(
   )
   env_note = active_env_note(
       explicit_state_dir=explicit_state_dir
-      or has_state_dir_flag(resume_command)
+      or has_state_dir_flag(resume_command),
+      state_dir=state_dir,
   )
   if env_note:
     lines.append("")
@@ -2334,6 +2360,7 @@ def format_status_dispatch_hint(
     receipt_statuses: Optional[dict[str, tuple[str, str]]] = None,
     explicit_state_dir: bool = False,
     mismatch_info: Optional[tuple[str, str, bool]] = None,
+    state_dir: str = "",
 ) -> str:
   """Formats the `status` handoff hint for pending `subagent_action` stages."""
   if not dispatch_id:
@@ -2400,6 +2427,7 @@ def format_status_dispatch_hint(
       explicit_state_dir=explicit_state_dir
       or has_state_dir_flag(resume_command),
       include_dispatch_dir=mismatch_info is None,
+      state_dir=state_dir,
   )
   if env_note:
     lines.append(f"  Note: {env_note} when running the resume command above.")

@@ -400,6 +400,7 @@ def _print_dispatched_subagents_status(
             receipt_statuses=receipt_statuses,
             explicit_state_dir=explicit_sd,
             mismatch_info=mismatch_info,
+            state_dir=pm.resolved_path,
         )
     )
     if has_failures:
@@ -439,12 +440,16 @@ def workflow_has_subagent_stages(workflow: Any) -> bool:
 
 
 def env_preservation_note(
-    *, explicit_state_dir: bool = False, include_dispatch_dir: bool = True
+    *,
+    explicit_state_dir: bool = False,
+    include_dispatch_dir: bool = True,
+    state_dir: str = "",
 ) -> str:
   """Returns a one-line reminder to keep custom Lightflow env vars set."""
   env_note = subagent_dispatch.active_env_note(
       explicit_state_dir=explicit_state_dir,
       include_dispatch_dir=include_dispatch_dir,
+      state_dir=state_dir,
   )
   if not env_note:
     return ""
@@ -512,7 +517,8 @@ def print_failed_subagents_status(
   env_line = ""
   if include_env_note:
     env_line = env_preservation_note(
-        explicit_state_dir=bool(getattr(runner, "cli_state_dir", None))
+        explicit_state_dir=bool(getattr(runner, "cli_state_dir", None)),
+        state_dir=pm.resolved_path,
     )
   env_suffix = f"\n  {env_line}" if env_line else ""
   print(
@@ -574,8 +580,8 @@ def _print_verbose_status(
     )
     if redacted_msg and "\n" in redacted_msg:
       redacted_msg = redacted_msg.replace("\n", "\n    ")
-    msg = f": {redacted_msg}" if redacted_msg else ""
     if engine.is_program_changed_stamp(stamp):
+      msg = f": {redacted_msg}" if redacted_msg else ""
       print(f"  [{time_str}] Program Changed{msg}")
       continue
     if engine.is_subagent_dispatch_stamp(stamp):
@@ -584,6 +590,8 @@ def _print_verbose_status(
       status_name = "Repair"
     else:
       status_name = schema.StampStatus.Name(stamp.status).title()
+    display_msg = redacted_msg.removeprefix(f"{status_name}: ")
+    msg = f": {display_msg}" if display_msg else ""
     # Elapsed time from the stage's most recent PENDING stamp to this
     # terminal stamp, so slow stages stand out in the audit log.
     took = ""
@@ -987,6 +995,7 @@ class StatusViewMixin(state_lib.CLIRunnerHost):
       env_line = env_preservation_note(
           explicit_state_dir=bool(norm_state_dir),
           include_dispatch_dir=has_subagents,
+          state_dir=pm.resolved_path,
       )
       if env_line:
         print(f"\n{env_line}")
@@ -1019,6 +1028,7 @@ class StatusViewMixin(state_lib.CLIRunnerHost):
       footer_env_note = env_preservation_note(
           explicit_state_dir=bool(norm_state_dir),
           include_dispatch_dir=has_subagents,
+          state_dir=pm.resolved_path,
       )
     resume_hint = state_lib.continue_command(
         runner,
@@ -1030,6 +1040,7 @@ class StatusViewMixin(state_lib.CLIRunnerHost):
       json_env_note = env_preservation_note(
           explicit_state_dir=bool(norm_state_dir),
           include_dispatch_dir=has_subagents and dispatch_mismatch_info is None,
+          state_dir=pm.resolved_path,
       )
     self._last_json_result = state_lib.build_run_json_result(
         lightflow_name=lightflow_proto.name,

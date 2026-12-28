@@ -92,7 +92,7 @@ TriggerRule = schema.TriggerRule
 StampReason = schema.StampReason
 StampStatus = schema.StampStatus
 Resolution = schema.Resolution
-load_lightflow = schema.load_lightflow
+load_lightflow = engine.load_lightflow
 parse_lightflow_text = schema.parse_lightflow_text
 
 generate_visualizer_html = visualizer.generate_visualizer_html

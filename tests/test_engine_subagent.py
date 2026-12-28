@@ -2828,6 +2828,59 @@ stages:
       self.assertIn('--status=FAILED "--error=subagent failed"', joined)
       self.assertNotIn("--error='boom happened'", joined)
 
+      # Terminal outputs stay visible past _MAX_LOG_SUMMARY_CHARS in
+      # topological order (even when reverse-alphabetical) and stay strictly
+      # bounded on large DAGs; ENV_NOTE is emitted on a separate line.
+      big_outputs = {
+          "z_early": {"blob": "x" * 2600},
+          "a_final": {"report_path": "/tmp/final.md", "ok": True},
+      }
+      preview = srt._format_outputs_preview(
+          big_outputs, {"z_early": "COMPLETED", "a_final": "COMPLETED"}
+      )
+      self.assertIn("a_final=", preview)
+      self.assertIn("/tmp/final.md", preview)
+      self.assertLess(preview.index("z_early="), preview.index("a_final="))
+      self.assertLessEqual(len(preview), srt._MAX_LOG_SUMMARY_CHARS)
+      many_outputs = {f"s{i:02d}": {"v": "y" * 200} for i in range(40)}
+      many_stages = {f"s{i:02d}": "COMPLETED" for i in range(40)}
+      many_preview = srt._format_outputs_preview(many_outputs, many_stages)
+      self.assertLessEqual(len(many_preview), srt._MAX_LOG_SUMMARY_CHARS)
+      self.assertIn("s39=", many_preview)
+      with mock.patch.dict(
+          os.environ, {"LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE": "SELF"}
+      ):
+        ro_req = sd.SubagentDispatchRequest(
+            stage_name="ro", prompt="p", json_schema={}, toolset="READ_ONLY"
+        )
+        self.assertNotEqual(ro_req.resolved_type_name().lower(), "self")
+        self.assertNotIn(
+            "LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE",
+            sd._normalize_chain_env(
+                {"LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE": "self"}
+            ),
+        )
+      term_logs: list[str] = []
+      with mock.patch.object(srt, "_log", side_effect=term_logs.append):
+        srt._log_terminal_outcome(
+            2,
+            {
+                "paused_gates": [{
+                    "stage": "approve",
+                    "instructions": "Ship?",
+                    "resume_command": "lightflow resume --log_id=r1",
+                }]
+            },
+            1,
+            "preserve active LIGHTFLOW_STATE_DIR",
+        )
+      self.assertIn("  Resume with: lightflow resume --log_id=r1", term_logs)
+      self.assertIn(
+          "  Note: preserve active LIGHTFLOW_STATE_DIR when running the"
+          " resume command above.",
+          term_logs,
+      )
+
 
 if __name__ == "__main__":
   unittest.main()

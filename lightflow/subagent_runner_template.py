@@ -931,8 +931,56 @@ def _truncate_log_text(text: str, limit: int = 400) -> str:
   return text[: max(0, limit - 3)].rstrip() + "..."
 
 
+def _format_outputs_preview(outputs: dict[str, Any], stages: Any = None) -> str:
+  """Formats completion outputs within `_MAX_LOG_SUMMARY_CHARS`, keeping the terminal stage visible."""
+  full = json.dumps(outputs, sort_keys=True, ensure_ascii=False)
+  if len(full) <= _MAX_LOG_SUMMARY_CHARS:
+    return full
+  ordered = (
+      [k for k in stages if isinstance(k, str) and k in outputs]
+      if isinstance(stages, dict)
+      else []
+  )
+  seen = set(ordered)
+  ordered.extend(k for k in sorted(outputs) if k not in seen)
+  if len(ordered) == 1:
+    return _truncate_log_text(full, _MAX_LOG_SUMMARY_CHARS)
+  terminal = ordered[-1]
+  earlier = ordered[:-1]
+  term_raw = json.dumps(outputs[terminal], sort_keys=True, ensure_ascii=False)
+  term_max = max(120, _MAX_LOG_SUMMARY_CHARS // 2 - len(terminal) - 4)
+  term_part = f"{terminal}={_truncate_log_text(term_raw, term_max)}"
+  budget = _MAX_LOG_SUMMARY_CHARS - len(term_part) - 36
+  parts: list[str] = []
+  if budget > 40:
+    per_stage = max(40, min(400, budget // len(earlier)))
+    used = 0
+    for idx, k in enumerate(earlier):
+      entry = f"{k}=" + _truncate_log_text(
+          json.dumps(outputs[k], sort_keys=True, ensure_ascii=False), per_stage
+      )
+      sep = 2 if parts else 0
+      if used + sep + len(entry) > budget:
+        parts.append(f"... (+{len(earlier) - idx} earlier stage(s))")
+        break
+      parts.append(entry)
+      used += sep + len(entry)
+  else:
+    parts.append(f"... (+{len(earlier)} earlier stage(s))")
+  parts.append(term_part)
+  return _truncate_log_text(
+      "{" + ", ".join(parts) + "}", _MAX_LOG_SUMMARY_CHARS
+  )
+
+
+def _log_env_note(env_note: str, *, indent: str = "") -> None:
+  """Logs an env-preservation reminder on its own line for copy-paste safety."""
+  if env_note:
+    _log(f"{indent}Note: {env_note} when running the resume command above.")
+
+
 def _log_terminal_outcome(
-    rc: int, envelope: dict[str, Any], hops: int, env_suffix: str
+    rc: int, envelope: dict[str, Any], hops: int, env_note: str
 ) -> None:
   """Logs a compact, already-redacted summary for terminal chained exits."""
   next_cmd = envelope.get("resume_command") or RESUME_COMMAND
@@ -942,8 +990,9 @@ def _log_terminal_outcome(
       _log(f"Passport: {envelope['passport_path']}")
     outputs = envelope.get("outputs")
     if isinstance(outputs, dict) and outputs:
-      preview = json.dumps(outputs, sort_keys=True, ensure_ascii=False)
-      _log(f"Outputs: {_truncate_log_text(preview, _MAX_LOG_SUMMARY_CHARS)}")
+      _log(
+          f"Outputs: {_format_outputs_preview(outputs, envelope.get('stages'))}"
+      )
     return
   if rc == 7:
     py_list = (
@@ -961,7 +1010,8 @@ def _log_terminal_outcome(
     )
     if g_names:
       _log(f"Also paused at operator gate(s): {g_names}")
-    _log(f"Continue in host shell with: {next_cmd}{env_suffix}")
+    _log(f"Continue in host shell with: {next_cmd}")
+    _log_env_note(env_note)
     return
   if rc == 2:
     _log(
@@ -978,10 +1028,11 @@ def _log_terminal_outcome(
       if gate.get("post_condition"):
         _log(f"  Post-condition: {gate['post_condition']}")
       if gate.get("resume_command"):
-        _log(f"  Resume with: {gate['resume_command']}{env_suffix}")
+        _log(f"  Resume with: {gate['resume_command']}")
         logged_resume = True
     if not logged_resume:
-      _log(f"  Resume with: {next_cmd}{env_suffix}")
+      _log(f"  Resume with: {next_cmd}")
+    _log_env_note(env_note, indent="  ")
     return
   if rc == 5:
     _log(
@@ -996,7 +1047,8 @@ def _log_terminal_outcome(
             or "waiting"
         )
         _log(f"  [{wait_st.get('stage', '')}] {detail}")
-    _log(f"Continue with: {next_cmd}{env_suffix}")
+    _log(f"Continue with: {next_cmd}")
+    _log_env_note(env_note)
     return
   if rc == 1:
     failed = envelope.get("failed_stages") or []
@@ -1019,12 +1071,14 @@ def _log_terminal_outcome(
       )
     if envelope.get("error") and not failed:
       _log(f"  Error: {_truncate_log_text(str(envelope['error']))}")
-    _log(f"Resume with: {next_cmd}{env_suffix}")
+    _log(f"Resume with: {next_cmd}")
+    _log_env_note(env_note)
     return
   _log(
       f"Chained resume returned exit {rc} ({envelope.get('state', 'UNKNOWN')})."
-      f" Resume with: {RESUME_COMMAND}{env_suffix}"
+      f" Resume with: {RESUME_COMMAND}"
   )
+  _log_env_note(env_note)
 
 
 async def _execute_single_batch(
@@ -1088,6 +1142,7 @@ async def _execute_single_batch(
           env_ro = _chain_setting("LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE")
           if (
               env_ro
+              and env_ro.lower() != "self"
               and "\x00" not in env_ro
               and "\n" not in env_ro
               and "\r" not in env_ro
@@ -1236,7 +1291,6 @@ async def _run_batch() -> None:
   cur_mc = max(1, int(MAX_CONCURRENCY))
   seen_dispatch_ids: set[str] = {cur_did} if cur_did else set()
   parent_context_cache: Optional[str] = None
-  suffix = f" ({ENV_NOTE})" if ENV_NOTE else ""
   manifest = _load_verified_manifest(MANIFEST_PATH, MANIFEST_SHA256)
   hops = 0
 
@@ -1261,35 +1315,35 @@ async def _run_batch() -> None:
       if skip_reason:
         _log(f"Skipping auto-chain ({skip_reason}).")
       _log(
-          f"Subagent dispatch {cur_did} finished. Resume with:"
-          f" {RESUME_COMMAND}{suffix}"
+          f"Subagent dispatch {cur_did} finished. Resume with: {RESUME_COMMAND}"
       )
+      _log_env_note(ENV_NOTE)
       return
     stop_before_python = _should_stop_before_python()
     rc, envelope, chain_err = await _invoke_chained_resume(stop_before_python)
     if envelope is None or rc is None:
       _log(
           f"Auto-chain resume failed after {cur_did} ({chain_err})."
-          f" Resume with: {RESUME_COMMAND}{suffix}"
+          f" Resume with: {RESUME_COMMAND}"
       )
+      _log_env_note(ENV_NOTE)
       return
     if rc == 6 and envelope.get("state") == "DISPATCHED":
       if hops >= _MAX_CHAIN_HOPS:
         next_cmd = envelope.get("resume_command") or RESUME_COMMAND
         _log(
             f"Reached max auto-chain hops ({_MAX_CHAIN_HOPS})."
-            f" Continue with: {next_cmd}{suffix}"
+            f" Continue with: {next_cmd}"
         )
+        _log_env_note(ENV_NOTE)
         return
       next_hop, hop_err = _extract_next_hop(
           envelope, dispatch_dir, seen_dispatch_ids
       )
       if next_hop is None:
         next_cmd = envelope.get("resume_command") or RESUME_COMMAND
-        _log(
-            f"Stopped auto-chaining ({hop_err})."
-            f" Continue with: {next_cmd}{suffix}"
-        )
+        _log(f"Stopped auto-chaining ({hop_err}). Continue with: {next_cmd}")
+        _log_env_note(ENV_NOTE)
         return
       cur_did, cur_batch_dir, cur_mc, manifest = next_hop
       seen_dispatch_ids.add(cur_did)
@@ -1305,5 +1359,5 @@ async def _run_batch() -> None:
             f" ({', '.join(next_stage_strs)})..."
         )
       continue
-    _log_terminal_outcome(rc, envelope, hops, suffix)
+    _log_terminal_outcome(rc, envelope, hops, ENV_NOTE)
     return

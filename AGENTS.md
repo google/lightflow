@@ -68,7 +68,10 @@ lightflow rewind --log_id=my_run --from_stage=<stage> [--comment="..."]
         `run_<id>.py` with `python3`). It auto-chains consecutive subagent
         batches; check its `Logs` when it finishes — if completed you are done,
         otherwise follow the printed next step (surface any `exit 2` gate, fix
-        any `exit 1` failure, or run the printed `resume` command).
+        any `exit 1` failure, or run the printed `resume` command). If your host
+        uses a custom read-only subagent name instead of `research`, set
+        `LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE=<type>` (never `self`) before
+        `start`/`resume`.
     -   In **Claude Code (`Agent`) / Codex (`spawn_agent`) / other subagent
         hosts**: read `dispatch_<id>.json`, spawn an isolated subagent per stage
         honoring `toolset` (`READ_WRITE` default; `READ_ONLY` -> `Explore` /

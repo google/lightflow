@@ -1244,6 +1244,24 @@ class NoneFailedTriggerRuleTest(unittest.TestCase):
           eng.build_resume_command("stage with space", op_approved_only),
       )
 
+  def test_empty_and_bom_only_manifests_rejected(self):
+    with self.assertRaisesRegex(engine.EngineError, "empty"):
+      engine.LightflowEngine(schema.Lightflow()).compile()
+    for suffix, raw in (
+        (".yaml", b"\xef\xbb\xbf"),
+        (".yaml", b"\xef\xbb\xbf# comment only\r\n"),
+        (".json", b"{}"),
+        (".yaml", b"name: no_stages\nstages: []\n"),
+    ):
+      with tempfile.NamedTemporaryFile(
+          mode="wb", suffix=suffix, delete=False
+      ) as tf:
+        tf.write(raw)
+        path = tf.name
+      self.addCleanup(lambda p=path: os.path.exists(p) and os.unlink(p))
+      with self.assertRaisesRegex(engine.EngineError, "at least one stage"):
+        engine.load_lightflow(path)
+
 
 if __name__ == "__main__":
   unittest.main()

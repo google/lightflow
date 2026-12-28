@@ -68,11 +68,14 @@ lightflow cleanup --log_id=<id> [--state_dir=<dir>]                             
     autonomously and do **not** run the subagent task inline.
     -   **Execute the handoff**: Never run `run_<id>.py` with `python3`. On
         Antigravity, invoke `run_workflow` on `run_<id>.py` (auto-chains
-        consecutive subagent batches); check its `Logs` when done — if completed
-        you are done, otherwise follow the printed next step. On Claude Code,
-        Codex, or other subagent hosts, read `dispatch_<id>.json` and spawn
-        isolated subagent(s) honoring `toolset`, `context_files`, `workspace`,
-        `model`, and `inherit_context`.
+        consecutive subagent batches; set
+        `LIGHTFLOW_READ_ONLY_SUBAGENT_TYPE=<type>` (never `self`) before
+        `start`/`resume` if your host names its read-only subagent differently
+        from `research`); check its `Logs` when done — if completed you are
+        done, otherwise follow the printed next step. On Claude Code, Codex, or
+        other subagent hosts, read `dispatch_<id>.json` and spawn isolated
+        subagent(s) honoring `toolset`, `context_files`, `workspace`, `model`,
+        and `inherit_context`.
     -   **Return results**: Write atomic `<batch_dir>/result_<stage>.json`
         receipts (`{"dispatch_id": "...", "stage_name": "...", "status":
         "COMPLETED"|"FAILED", "output": {...}|"error": "..."}`) and run bare

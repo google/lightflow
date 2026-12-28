@@ -1656,6 +1656,9 @@ stages:
         },
     )
 
+    # Matching LIGHTFLOW_DISPATCH_DIR populates dispatched bundle paths without
+    # dispatch_root_mismatch and omits the redundant LIGHTFLOW_DISPATCH_DIR
+    # preservation note once `.dispatch_root` is recorded on disk.
     st_match_out = io.StringIO()
     with (
         mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": dir_a}),
@@ -1664,7 +1667,7 @@ stages:
         self.assertRaises(lib.LightflowSubagentDispatchedError),
     ):
       cli.status(log_id="i58_run", state_dir=sd_root)
-    self.assertIn(
+    self.assertNotIn(
         "preserve active LIGHTFLOW_DISPATCH_DIR", st_match_out.getvalue()
     )
     self.assertIsNotNone(cli._last_json_result)
@@ -2967,6 +2970,92 @@ stages:
         ).load_passport()
         assert pp_real is not None
         self.assertEqual(pp_real.payload["outputs"]["sub2"], {"done": True})
+
+  def test_dogfood_v0910_preflight_dispatch_bom_payload_and_verbose_failed(
+      self,
+  ) -> None:
+    self.assertEqual(
+        lib.state_lib.parse_payload_arg('\ufeff{"ok": true}'), {"ok": True}
+    )
+    with self.assertRaises(ValueError):
+      lib.state_lib.parse_payload_arg('\ufeff\ufeff{"ok": true}')
+
+    ran = {"stage1": 0}
+    wf_dir = os.path.join(self.temp_dir, "preflight_oss")
+    os.makedirs(wf_dir, exist_ok=True)
+    with open(
+        os.path.join(wf_dir, "pf_actions.py"), "w", encoding="utf-8"
+    ) as af:
+      af.write("def act(p):\n  return {'ran': True}\n")
+    manifest = os.path.join(wf_dir, "lightflow.yaml")
+    with open(manifest, "w", encoding="utf-8") as mf:
+      mf.write(
+          "name: preflight_wf\n"
+          "actions:\n"
+          "  - id: a1\n"
+          "    python_import: pf_actions.act\n"
+          "stages:\n"
+          "  - name: s1\n"
+          "    python_action:\n"
+          "      action_id: a1\n"
+          "  - name: s2\n"
+          "    run_after: [s1]\n"
+          "    subagent_action:\n"
+          "      prompt_template: 'Review'\n"
+      )
+    cli = lib.LightflowRunnerCLI()
+    sd_root = os.path.join(self.temp_dir, "preflight_sd")
+    with (
+        mock.patch.dict(
+            os.environ, {"LIGHTFLOW_DISPATCH_DIR": "/tmp/bad\ndisp"}
+        ),
+        mock.patch.object(
+            engine.LightflowEngine,
+            "execute",
+            side_effect=lambda *a, **kw: ran.__setitem__("stage1", 1),
+        ),
+    ):
+      with self.assertRaisesRegex(engine.EngineError, "control characters"):
+        cli.start(lightflow=manifest, log_id="preflight_bad", state_dir=sd_root)
+    self.assertEqual(ran["stage1"], 0)
+    bad_file = os.path.join(self.temp_dir, "not_a_dir")
+    with open(bad_file, "w", encoding="utf-8") as bf:
+      bf.write("x")
+    with (
+        mock.patch.dict(os.environ, {"LIGHTFLOW_DISPATCH_DIR": bad_file}),
+        mock.patch.object(
+            engine.LightflowEngine,
+            "execute",
+            side_effect=lambda *a, **kw: ran.__setitem__("stage1", 1),
+        ),
+    ):
+      with self.assertRaisesRegex(
+          engine.EngineError, "regular non-symlink directory"
+      ):
+        cli.start(
+            lightflow=manifest, log_id="preflight_file", state_dir=sd_root
+        )
+    self.assertEqual(ran["stage1"], 0)
+
+    pm = lib.PassportManager("verbose_dedup", state_root=sd_root)
+    pp = schema.Passport(lightflow_name="preflight_wf", lightflow_path=manifest)
+    s1 = pp.stamps.add()
+    s1.stage_name = "s1"
+    s1.status = schema.StampStatus.FAILED
+    s1.message = "root boom"
+    s2 = pp.stamps.add()
+    s2.stage_name = "s2"
+    s2.status = schema.StampStatus.FAILED
+    s2.message = engine.UPSTREAM_FAILED_MESSAGE
+    pm.save_passport(pp)
+    vbuf = io.StringIO()
+    with contextlib.redirect_stdout(vbuf):
+      with self.assertRaises(lib.LightflowRunFailedError):
+        cli.status(log_id="verbose_dedup", state_dir=sd_root, verbose=True)
+    self.assertIn(
+        "Stage 's2' -> Failed: Upstream dependency failed.", vbuf.getvalue()
+    )
+    self.assertNotIn("Failed: Failed:", vbuf.getvalue())
 
 
 if __name__ == "__main__":

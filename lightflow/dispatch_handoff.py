@@ -654,6 +654,7 @@ class DispatchHandoffMixin(state_lib.CLIRunnerHost):
         resume_command=resume_cmd,
         max_concurrency=eff_mc,
         explicit_state_dir=bool(getattr(runner, "cli_state_dir", None)),
+        state_dir=getattr(runner, "state_dir", "") or "",
     )
     if paused:
       banner += (
