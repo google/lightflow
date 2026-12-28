@@ -1247,13 +1247,36 @@ class LightflowEngine(
           if os.path.sep in argv0 or "/" in argv0
           else (shutil.which(argv0) or "")
       )
+      # pip/distlib Windows `.exe` shims strip `.exe` from `sys.argv[0]` before
+      # calling `run_cli()`. Prefer `<candidate>.exe` directly in the same
+      # directory and require `.exe` on Windows (never accepting `.bat`/`.cmd`
+      # via PATHEXT — avoids cmd.exe argument injection / BatBadBut); non-`.exe`
+      # shims fall through to the direct `py_exe` launcher below.
+      if (
+          os.name == "nt"
+          and candidate
+          and not candidate.lower().endswith(".exe")
+      ):
+        exe_candidate = candidate + ".exe"
+        if os.path.isfile(exe_candidate):
+          candidate = exe_candidate
       if (
           candidate
           and os.path.isabs(candidate)
           and os.path.isfile(candidate)
-          and (os.name == "nt" or os.access(candidate, os.X_OK))
+          and (
+              candidate.lower().endswith(".exe")
+              if os.name == "nt"
+              else os.access(candidate, os.X_OK)
+          )
       ):
         return (candidate,)
+      if has_py:
+        if has_runner and (
+            os.environ.get("PYTHONPATH") or not in_site_packages
+        ):
+          return (py_exe, runner_py)
+        return (py_exe, "-m", "lightflow")
     return ()
 
   def record_stopped_before_python_stage(

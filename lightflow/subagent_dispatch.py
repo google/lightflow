@@ -981,7 +981,11 @@ def _is_valid_resume_argv(argv: Sequence[Any]) -> bool:
   ):
     return False
   exe_base = os.path.basename(argv[0]).lower()
-  if not exe_base or exe_base.removesuffix(".exe") in _DISALLOWED_RESUME_EXES:
+  if (
+      not exe_base
+      or exe_base.removesuffix(".exe") in _DISALLOWED_RESUME_EXES
+      or exe_base.endswith((".bat", ".cmd"))
+  ):
     return False
   if (
       len(argv) >= 3

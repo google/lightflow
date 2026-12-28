@@ -851,6 +851,14 @@ class CompilerMixin:
             f"Action ID '{action.id}' is defined more than once under"
             " workflow.actions."
         )
+      if action.python_import and not all(
+          part.isidentifier() for part in action.python_import.split(".")
+      ):
+        raise EngineError(
+            f"Action ID '{action.id}' has an invalid python_import"
+            f" '{action.python_import}'. Use dotted"
+            " 'package.module.function_name' syntax (not 'module:func')."
+        )
       action_ids.add(action.id)
 
     if not self.lightflow.name.strip() and not self.lightflow.stages:

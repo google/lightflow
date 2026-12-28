@@ -2188,6 +2188,7 @@ stages:
           mock.patch.object(srt, "CHAIN_ENV", {}),
           mock.patch.dict(os.environ, {}, clear=False),
       ):
+        os.environ.pop("LIGHTFLOW_CHAIN_PYTHON", None)
         os.environ.pop("LIGHTFLOW_NO_CHAIN", None)
         self.assertEqual(srt._can_chain(True), (True, ""))
         self.assertFalse(srt._can_chain(False)[0])
@@ -2879,6 +2880,34 @@ stages:
           "  Note: preserve active LIGHTFLOW_STATE_DIR when running the"
           " resume command above.",
           term_logs,
+      )
+      with (
+          mock.patch.object(srt, "RESUME_ARGV", []),
+          mock.patch.object(srt, "CHAIN_ENV", {}),
+          mock.patch.dict(os.environ, {}, clear=False),
+      ):
+        os.environ.pop("LIGHTFLOW_CHAIN_PYTHON", None)
+        os.environ.pop("LIGHTFLOW_NO_CHAIN", None)
+        self.assertEqual(srt._can_chain(True), (False, ""))
+      with (
+          mock.patch.object(srt, "RESUME_ARGV", []),
+          mock.patch.object(srt, "CHAIN_ENV", {"LIGHTFLOW_CHAIN_PYTHON": "1"}),
+          mock.patch.dict(os.environ, {}, clear=False),
+      ):
+        os.environ.pop("LIGHTFLOW_CHAIN_PYTHON", None)
+        os.environ.pop("LIGHTFLOW_NO_CHAIN", None)
+        self.assertEqual(
+            srt._can_chain(True), (False, "pinned CLI executable unavailable")
+        )
+      self.assertFalse(
+          sd._is_valid_resume_argv(
+              ["/tmp/lightflow.bat", "resume", "--log_id=r1"]
+          )
+      )
+      self.assertFalse(
+          sd._is_valid_resume_argv(
+              ["/tmp/lightflow.cmd", "resume", "--log_id=r1"]
+          )
       )
 
 

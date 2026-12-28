@@ -602,10 +602,14 @@ def _can_chain(all_receipts_written: bool) -> tuple[bool, str]:
       or not isinstance(RESUME_ARGV, list)
       or not all(isinstance(tok, str) and tok for tok in RESUME_ARGV)
   ):
+    if _chain_setting("LIGHTFLOW_CHAIN_PYTHON"):
+      return False, "pinned CLI executable unavailable"
     return False, ""
   exe = RESUME_ARGV[0]
   if not os.path.isabs(exe) or not os.path.isfile(exe):
     return False, f"runner executable unavailable ({exe})"
+  if os.name == "nt" and exe.lower().endswith((".bat", ".cmd")):
+    return False, f"runner batch shim disallowed on Windows ({exe})"
   if os.name != "nt" and not os.access(exe, os.X_OK):
     return False, f"runner executable not executable ({exe})"
   if not STATE_DIR:

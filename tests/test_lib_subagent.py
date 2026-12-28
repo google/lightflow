@@ -1324,7 +1324,8 @@ stages:
     )
 
     pm = lib.PassportManager("sib_redisp", state_root=cli_state)
-    before_json = open(pm.passport_file, "r", encoding="utf-8").read()
+    with open(pm.passport_file, "r", encoding="utf-8") as pf:
+      before_json = pf.read()
     with self.assertRaisesRegex(
         ValueError, "sibling subagent stage 'sub_a' is still DISPATCHED"
     ):
@@ -1334,7 +1335,8 @@ stages:
           redispatch=True,
           state_dir=cli_state,
       )
-    after_json = open(pm.passport_file, "r", encoding="utf-8").read()
+    with open(pm.passport_file, "r", encoding="utf-8") as pf:
+      after_json = pf.read()
     self.assertEqual(
         before_json,
         after_json,
@@ -2061,7 +2063,12 @@ stages:
         self.assertEqual(eng.resume_exec_argv(), expected)
 
     # 3. Installed console script (direct / PATH) and test-runner exclusions.
-    for bin_name in ("lightflow", "lightflow.exe"):
+    bin_names = (
+        ("lightflow.exe",)
+        if os.name == "nt"
+        else ("lightflow", "lightflow.exe")
+    )
+    for bin_name in bin_names:
       fake_bin = os.path.join(self.temp_dir, bin_name)
       with open(fake_bin, "w", encoding="utf-8") as bf:
         bf.write("#!/bin/sh\nexit 0\n")
@@ -2072,18 +2079,63 @@ stages:
           mock.patch.object(sys, "argv", [fake_bin, "start"]),
       ):
         self.assertEqual(eng.resume_exec_argv(), (os.path.abspath(fake_bin),))
+    which_bin = os.path.join(
+        self.temp_dir, "lightflow.exe" if os.name == "nt" else "lightflow"
+    )
     with (
         mock.patch.dict(sys.modules, {"__main__": plain_main}),
         mock.patch.object(sys, "argv", ["lightflow", "start"]),
+        mock.patch.object(shutil, "which", return_value=which_bin),
+    ):
+      self.assertEqual(eng.resume_exec_argv(), (which_bin,))
+
+    # Windows pip/distlib console-script shim strips `.exe` from sys.argv[0]
+    # while `lightflow.exe` exists in Scripts/ (preferred even if an
+    # extensionless POSIX shim sits beside it); `.bat`/`.cmd` shims and missing
+    # paths fall back safely to the active Python interpreter instead of
+    # invoking cmd.exe.
+    win_scripts = os.path.join(self.temp_dir, "venv_win", "Scripts")
+    os.makedirs(win_scripts, exist_ok=True)
+    win_exe = os.path.join(win_scripts, "lightflow.exe")
+    with open(win_exe, "w", encoding="utf-8") as wf_exe:
+      wf_exe.write("shim")
+    stripped_argv0 = os.path.join(win_scripts, "lightflow")
+    with (
+        mock.patch.object(os, "name", "nt"),
+        mock.patch.dict(sys.modules, {"__main__": plain_main}),
+        mock.patch.object(sys, "argv", [stripped_argv0, "start"]),
         mock.patch.object(
-            shutil,
-            "which",
-            return_value=os.path.join(self.temp_dir, "lightflow"),
+            shutil, "which", side_effect=AssertionError("should not hit PATH")
         ),
     ):
-      self.assertEqual(
-          eng.resume_exec_argv(), (os.path.join(self.temp_dir, "lightflow"),)
-      )
+      self.assertEqual(eng.resume_exec_argv(), (os.path.abspath(win_exe),))
+    with open(stripped_argv0, "w", encoding="utf-8") as wf_posix:
+      wf_posix.write("#!/bin/sh\n")
+    with (
+        mock.patch.object(os, "name", "nt"),
+        mock.patch.dict(sys.modules, {"__main__": plain_main}),
+        mock.patch.object(sys, "argv", [stripped_argv0, "start"]),
+    ):
+      self.assertEqual(eng.resume_exec_argv(), (os.path.abspath(win_exe),))
+    win_bat = os.path.join(self.temp_dir, "bat_scripts", "lightflow.bat")
+    os.makedirs(os.path.dirname(win_bat), exist_ok=True)
+    with open(win_bat, "w", encoding="utf-8") as wf_bat:
+      wf_bat.write("@echo off\n")
+    for nt_argv0, which_ret in (
+        ("lightflow", win_bat),
+        (os.path.join(self.temp_dir, "missing_scripts", "lightflow"), None),
+    ):
+      with (
+          mock.patch.object(os, "name", "nt"),
+          mock.patch.object(sys, "executable", fake_py),
+          mock.patch.object(engine, "__file__", fake_site_eng),
+          mock.patch.dict(sys.modules, {"__main__": plain_main}),
+          mock.patch.object(sys, "argv", [nt_argv0, "start"]),
+          mock.patch.object(shutil, "which", return_value=which_ret),
+          mock.patch.dict(os.environ, {}, clear=False),
+      ):
+        os.environ.pop("PYTHONPATH", None)
+        self.assertEqual(eng.resume_exec_argv(), (fake_py, "-m", "lightflow"))
     for spec_name in ("unittest.__main__", "pytest.__main__"):
       t_main = types.SimpleNamespace(
           __spec__=types.SimpleNamespace(name=spec_name)

@@ -1262,6 +1262,15 @@ class NoneFailedTriggerRuleTest(unittest.TestCase):
       with self.assertRaisesRegex(engine.EngineError, "at least one stage"):
         engine.load_lightflow(path)
 
+    for bad_import in ("actions:fn", "pkg.actions:fn", "actions..fn"):
+      wf_bad = schema.Lightflow.from_dict({
+          "name": "bad_imp_wf",
+          "actions": [{"id": "a1", "python_import": bad_import}],
+          "stages": [{"name": "s1", "python_action": {"action_id": "a1"}}],
+      })
+      with self.assertRaisesRegex(engine.EngineError, "module:func"):
+        engine.LightflowEngine(wf_bad).compile()
+
 
 if __name__ == "__main__":
   unittest.main()
