@@ -356,20 +356,62 @@ def _strip_yaml_comment_outside_quotes(line: str) -> str:
   in_single = False
   in_double = False
   escaped = False
-  for i, ch in enumerate(line):
+  flow_depth = 0
+  can_start_quote = True
+  n = len(line)
+  i = 0
+  while i < n:
+    ch = line[i]
     if escaped:
       escaped = False
+      i += 1
       continue
-    if ch == "\\" and in_double:
-      escaped = True
+    if in_double:
+      if ch == "\\":
+        escaped = True
+      elif ch == '"':
+        in_double = False
+      i += 1
       continue
-    if ch == "'" and not in_double:
-      in_single = not in_single
-    elif ch == '"' and not in_single:
-      in_double = not in_double
-    elif ch == "#" and not in_single and not in_double:
-      if i == 0 or line[i - 1].isspace():
-        return line[:i].rstrip()
+    if in_single:
+      if ch == "'":
+        if i + 1 < n and line[i + 1] == "'":
+          i += 2
+          continue
+        in_single = False
+      i += 1
+      continue
+    if ch == "#" and (i == 0 or line[i - 1].isspace()):
+      return line[:i].rstrip()
+    if ch == "'" and can_start_quote:
+      in_single = True
+      can_start_quote = False
+    elif ch == '"' and can_start_quote:
+      in_double = True
+      can_start_quote = False
+    elif ch in "[{" and can_start_quote:
+      flow_depth += 1
+      can_start_quote = True
+    elif ch in "]}" and flow_depth > 0:
+      flow_depth -= 1
+      can_start_quote = False
+    elif ch == "," and flow_depth > 0:
+      can_start_quote = True
+    elif ch == ":" and (
+        flow_depth > 0 or i + 1 == n or line[i + 1] in (" ", "\t")
+    ):
+      can_start_quote = True
+    elif (
+        ch == "-"
+        and can_start_quote
+        and (i + 1 == n or line[i + 1] in (" ", "\t"))
+    ):
+      can_start_quote = True
+    elif ch in (" ", "\t"):
+      pass
+    else:
+      can_start_quote = False
+    i += 1
   return line
 
 

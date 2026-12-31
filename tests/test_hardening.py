@@ -2202,6 +2202,27 @@ stages:
         parsers._parse_simple_yaml("a: 'C:\\' # comment\n"),
         {"a": "C:\\"},
     )
+    self.assertEqual(
+        parsers._parse_simple_yaml(
+            "description: Don't do this # trailing comment\n"
+            "prose_quote: 5\" screen # trailing comment\n"
+            "mid_quote: foo 'bar # not' # real\n"
+            "comma_prose: hello, 'world # not' # yes\n"
+            "escaped_sq: 'it''s # fine' # comment\n"
+            "flow: [\"a # 1\", 'b # 2'] # comment\n"
+            "items:\n"
+            "  - Don't # comment\n"
+        ),
+        {
+            "description": "Don't do this",
+            "prose_quote": '5" screen',
+            "mid_quote": "foo 'bar",
+            "comma_prose": "hello, 'world",
+            "escaped_sq": "it's # fine",
+            "flow": ["a # 1", "b # 2"],
+            "items": ["Don't"],
+        },
+    )
 
     # 9. In-process subagent_executor persists SUBAGENT_REPAIR audit stamps on
     #    both repaired COMPLETED and repair-exhausted FAILED outcomes.
